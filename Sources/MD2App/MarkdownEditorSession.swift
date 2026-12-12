@@ -61,6 +61,7 @@ final class MarkdownEditorSession: NSObject, NSTextViewDelegate, @preconcurrency
     /// mounted (undo/redo or a checkbox toggle in Read mode).
     var onUnmountedTextChange: ((String) -> Void)?
     var onTableEditingResult: ((MarkdownTableEditing.Rejection?) -> Void)?
+    var onFormatRejection: ((L10nKey) -> Void)?
 
     private(set) var textView: NSTextView?
     /// Keep consumption across re-hosting, just like the text and undo history.

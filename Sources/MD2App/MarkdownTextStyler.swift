@@ -4,70 +4,119 @@ import MD2Core
 /// Parsing runs on a serial background actor. AppKit only receives the changed
 /// attribute range; no full-document regex pass is on the keystroke path.
 struct MarkdownStylePlan: Sendable {
-    enum Kind: Int, Sendable { case code, heading1, heading2, heading3, heading4, heading5, heading6, quote, marker, inlineCode, bold, italic, link, codeText }
+    enum Kind: Int, Sendable { case code, heading1, heading2, heading3, heading4, heading5, heading6, quote, marker, inlineCode, bold, italic, link, codeText, strike }
     struct Span: Hashable, Sendable { let range: NSRange; let kind: Kind }
     let text: String
-    var spans: [Span] = []
+    let spans: [Span]
+    private let passes: [Range<Int>]
+
+    private static let marker = try! NSRegularExpression(pattern: #"^\s*(?:[-*+][ \t]+(?:\[[ xX]\](?:[ \t]+|$))?|[0-9]{1,9}[.)][ \t]+)"#)
+    private static let patterns: [(NSRegularExpression, Kind)] = [
+        (try! NSRegularExpression(pattern: #"`[^`\n]+`"#), .inlineCode),
+        (try! NSRegularExpression(pattern: #"\*\*[^*]+\*\*|__[^_]+__"#), .bold),
+        (try! NSRegularExpression(pattern: #"(?<!\*)\*(?!\s)[^*]+(?<!\s)\*(?!\*)"#), .italic),
+        (try! NSRegularExpression(pattern: #"(?<![\\~])~~(?!~)[^\r\n~]+~~(?!~)"#), .strike),
+        (try! NSRegularExpression(pattern: MarkdownLinkSyntax.inlineLinkPattern(input: .rawSource)), .link)
+    ]
 
     init(_ text: String) {
         self.text = text
         var spans: [Span] = []
         var activeFence: MarkdownFence?
-        text.enumerateSubstrings(in: text.startIndex..<text.endIndex, options: [.byLines]) { line, content, enclosing, _ in
-            let line = line ?? ""
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            let range = NSRange(content, in: text)
-            if let fence = activeFence {
-                if fence.isClosed(by: line) { activeFence = nil }
-                spans.append(Span(range: NSRange(enclosing, in: text), kind: .code))
-                spans.append(Span(range: range, kind: .codeText))
-            } else if let fence = MarkdownFence.opening(in: line) {
-                activeFence = fence
-                spans.append(Span(range: NSRange(enclosing, in: text), kind: .code))
-                spans.append(Span(range: range, kind: .codeText))
-            } else {
+        // TextKit consumes UTF-16. Walk those offsets directly, without
+        // converting Swift indices or compiling regexes for each source line.
+        let source = text as NSString
+        var start = 0
+        while start < source.length {
+            var end = 0, contentsEnd = 0
+            source.getLineStart(nil, end: &end, contentsEnd: &contentsEnd, for: NSRange(location: start, length: 0))
+            defer { start = end }
+            let range = NSRange(location: start, length: contentsEnd - start)
+            if activeFence == nil && range.length == 0 { continue }
+            let line = source.substring(with: range)
+            let first = line.unicodeScalars.first { !CharacterSet.whitespaces.contains($0) }
+            if activeFence != nil || first == "`" || first == "~" {
+                let opening = activeFence == nil ? MarkdownFence.opening(in: line) : nil
+                if activeFence != nil || opening != nil {
+                    if let fence = activeFence {
+                        if first == fence.marker.unicodeScalars.first, fence.isClosed(by: line) { activeFence = nil }
+                    } else {
+                        activeFence = opening
+                    }
+                    // Shorter first keeps both starts and ends monotone.
+                    spans.append(Span(range: range, kind: .codeText))
+                    spans.append(Span(range: NSRange(location: start, length: end - start), kind: .code))
+                    continue
+                }
+            }
+            if first == "#" {
                 let leading = line.drop { $0 == " " || $0 == "\t" }
                 let level = leading.prefix { $0 == "#" }.count
                 if (1...6).contains(level), leading.dropFirst(level).first == " " {
                     spans.append(Span(range: range, kind: Kind(rawValue: level)!))
-                } else {
-                    if trimmed.hasPrefix(">") { spans.append(Span(range: range, kind: .quote)) }
-                    if let marker = line.range(of: #"^\s*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+"#, options: .regularExpression) {
-                        let local = NSRange(marker, in: line)
-                        let task = trimmed.hasPrefix("- [ ] ") || trimmed.lowercased().hasPrefix("- [x] ")
-                        spans.append(Span(range: NSRange(location: range.location + (task ? 0 : local.location), length: task ? min(6, range.length) : local.length), kind: .marker))
-                    }
                 }
+            } else if first == ">" {
+                spans.append(Span(range: range, kind: .quote))
+            } else if let first, first == "-" || first == "*" || first == "+" || (48...57).contains(first.value),
+                      let marker = Self.marker.firstMatch(in: line, range: NSRange(location: 0, length: range.length)) {
+                spans.append(Span(range: NSRange(location: start, length: marker.range.length), kind: .marker))
             }
         }
         let codeRanges = spans.filter { $0.kind == .code }.map(\.range)
-        let patterns: [(String, Kind)] = [
-            (#"`[^`\n]+`"#, .inlineCode),
-            (#"\*\*[^*]+\*\*|__[^_]+__"#, .bold),
-            (#"(?<!\*)\*(?!\s)[^*]+(?<!\s)\*(?!\*)"#, .italic),
-            (MarkdownLinkSyntax.inlineLinkPattern(input: .rawSource), .link)
-        ]
-        for (pattern, kind) in patterns {
-            let regex = try! NSRegularExpression(pattern: pattern)
-            let full = NSRange(location: 0, length: (text as NSString).length)
+        var passes = [spans.indices]
+        var inlineCode = 0..<0
+        for (regex, kind) in Self.patterns {
+            if kind == .strike && !text.utf8.contains(126) { continue }
+            let first = spans.count
+            let full = NSRange(location: 0, length: source.length)
             let matches = kind == .link
                 ? MarkdownLinkSyntax.candidateRanges(in: text).compactMap { regex.firstMatch(in: text, options: .anchored, range: $0) }
                 : regex.matches(in: text, range: full)
             var codeIndex = 0
+            var inlineIndex = inlineCode.lowerBound
             for match in matches {
                 while codeIndex < codeRanges.count, NSMaxRange(codeRanges[codeIndex]) <= match.range.location { codeIndex += 1 }
                 if codeIndex < codeRanges.count, NSIntersectionRange(codeRanges[codeIndex], match.range).length > 0 { continue }
+                if kind == .strike {
+                    while inlineIndex < inlineCode.upperBound, NSMaxRange(spans[inlineIndex].range) <= match.range.location {
+                        inlineIndex += 1
+                    }
+                    if inlineIndex < inlineCode.upperBound, NSLocationInRange(match.range.location, spans[inlineIndex].range) { continue }
+                }
                 spans.append(Span(range: match.range, kind: kind))
             }
+            if kind == .inlineCode { inlineCode = first..<spans.count }
+            passes.append(first..<spans.count)
         }
         self.spans = spans
+        self.passes = passes
+    }
+
+    /// Each syntax pass emits ordered ranges. Seek within each pass separately
+    /// so a small edit or a layout chunk visits local matches in styling order,
+    /// including multi-line spans that began before the changed paragraph.
+    func forEachSpan(intersecting range: NSRange, _ visit: (Span, NSRange) -> Void) {
+        for pass in passes {
+            var low = pass.lowerBound, high = pass.upperBound
+            while low < high {
+                let middle = low + (high - low) / 2
+                if NSMaxRange(spans[middle].range) <= range.location { low = middle + 1 }
+                else { high = middle }
+            }
+            for index in low..<pass.upperBound {
+                let span = spans[index]
+                if span.range.location >= NSMaxRange(range) { break }
+                let clipped = NSIntersectionRange(range, span.range)
+                if clipped.length > 0 { visit(span, clipped) }
+            }
+        }
     }
 
     /// Include text edits and any syntax whose meaning changed beyond the edit
     /// (e.g. deleting a closing fence or a multi-line emphasis delimiter).
     func changedRange(from old: MarkdownStylePlan?) -> NSRange {
+        guard let old else { return NSRange(location: 0, length: text.utf16.count) }
         let newUnits = Array(text.utf16)
-        guard let old else { return NSRange(location: 0, length: newUnits.count) }
         let oldUnits = Array(old.text.utf16)
         var prefix = 0
         while prefix < min(oldUnits.count, newUnits.count), oldUnits[prefix] == newUnits[prefix] { prefix += 1 }
@@ -272,9 +321,7 @@ enum MarkdownTextStyler {
         storage.beginEditing()
         storage.setAttributes([.font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph], range: range)
         for span in autoClosings { storage.addAttribute(.markdownAutoClosing, value: true, range: span) }
-        for span in plan.spans {
-            let clipped = NSIntersectionRange(range, span.range)
-            guard clipped.length > 0 else { continue }
+        plan.forEachSpan(intersecting: range) { span, clipped in
             let attributes: [NSAttributedString.Key: Any]
             switch span.kind {
             case .code: attributes = [.markdownCodeBlock: true]
@@ -286,6 +333,7 @@ enum MarkdownTextStyler {
             case .inlineCode: attributes = [.font: NSFont.monospacedSystemFont(ofSize: 15 * scale, weight: .regular), .backgroundColor: NSColor.textColor.withAlphaComponent(0.08)]
             case .bold: attributes = [.font: NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)]
             case .italic: attributes = [.font: NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)]
+            case .strike: attributes = [.strikethroughStyle: NSUnderlineStyle.single.rawValue]
             case .link: attributes = [.foregroundColor: NSColor.linkColor]
             }
             storage.addAttributes(attributes, range: clipped)

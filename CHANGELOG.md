@@ -4,6 +4,11 @@
 
 ### Added
 
+- Toggle Focus Mode with F8 to keep the current source line or selection at full contrast while writing.
+- Use the Paragraph menu to convert selected lines to quotes, numbered lists, bullets or tasks. The Format menu adds inline code, strikethrough and display math.
+- Hover over a footnote or focus it in the preview to read an excerpt without scrolling away.
+- Press Shift+Cmd+T to reopen files closed during the current session.
+
 - Drag column boundaries in a preview table header to adjust widths, and double-click a boundary to restore automatic sizing.
 
 - Pause synchronized scrolling in a Side by Side window to keep a table in view while writing. Resume from either pane to align the other with it.
@@ -21,6 +26,8 @@
 - Allow remote images for verified Markdown files in the current folder and its subfolders. Favorite folders remember their authorization, and individual files can opt out during the session.
 
 ### Changed
+
+- Apply source styling by looking up only the spans that intersect each updated range. Editor preferences such as Focus Mode no longer trigger a Markdown render across all open documents.
 
 - Use Write or Read in a 720 pt window. The sidebar makes room for the document, and long inline code wraps to fit the preview.
 

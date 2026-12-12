@@ -200,6 +200,23 @@ enum ModeShortcutValidationError: Equatable {
 }
 
 enum ModeShortcutValidator {
+    /// An app update may reserve a shortcut previously assigned to a mode.
+    /// Keep all unaffected assignments, even if they use another mode's default.
+    static func restoring(_ stored: ModeShortcutConfiguration) -> ModeShortcutConfiguration {
+        var result = stored
+        for binding in stored.assignments {
+            guard let error = validate(binding.shortcut, for: binding.mode, in: stored) else { continue }
+            guard case .appCommand = error else { return .default }
+            let standard = ModeShortcutConfiguration.default
+            let candidates = [standard[binding.mode]] + standard.assignments.map(\.shortcut)
+            guard let free = candidates.first(where: {
+                validate($0, for: binding.mode, in: result) == nil
+            }) else { return .default }
+            result[binding.mode] = free
+        }
+        return result
+    }
+
     static func validate(
         _ shortcut: ModeKeyboardShortcut,
         for mode: EditorMode,
@@ -243,6 +260,7 @@ enum ModeShortcutValidator {
         .command("o"): "Open",
         ModeKeyboardShortcut(key: "o", modifiers: [.command, .shift]): "Open Folder",
         ModeKeyboardShortcut(key: "p", modifiers: [.command, .shift]): "Quick Open",
+        ModeKeyboardShortcut(key: "t", modifiers: [.command, .shift]): "Reopen Closed File",
         .command("s"): "Save",
         .command("w"): "Close",
         .command("p"): "Print",

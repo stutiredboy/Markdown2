@@ -53,6 +53,10 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(usesTypewriterScrolling, forKey: Keys.usesTypewriterScrolling) }
     }
 
+    @Published var usesFocusMode: Bool {
+        didSet { defaults.set(usesFocusMode, forKey: Keys.usesFocusMode) }
+    }
+
     @Published var showsOutlineByDefault: Bool {
         didSet {
             defaults.set(showsOutlineByDefault, forKey: Keys.showsOutlineByDefault)
@@ -151,6 +155,13 @@ final class AppSettings: ObservableObject {
         effectiveLanguage == .zhHans ? .simplifiedChinese : .english
     }
 
+    /// Only these preferences change the HTML generated from Markdown.
+    /// Display typography and editor controls are applied by the views.
+    var previewConfiguration: RenderConfig {
+        RenderConfig(citationStyle: citationStyle, numberAllEquations: numberAllEquations,
+                     inlineFeatures: inlineFeatures, alertLanguage: alertLanguage)
+    }
+
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
@@ -174,13 +185,13 @@ final class AppSettings: ObservableObject {
             || defaults.bool(forKey: Keys.preferTabsForDocuments)
 
         if let data = defaults.data(forKey: Keys.modeShortcuts),
-           let decoded = try? JSONDecoder().decode(ModeShortcutConfiguration.self, from: data),
-           ModeShortcutValidator.isValidConfiguration(decoded) {
-            modeShortcuts = decoded
+           let decoded = try? JSONDecoder().decode(ModeShortcutConfiguration.self, from: data) {
+            modeShortcuts = ModeShortcutValidator.restoring(decoded)
         } else {
             modeShortcuts = .default
         }
         usesTypewriterScrolling = defaults.bool(forKey: Keys.usesTypewriterScrolling)
+        usesFocusMode = defaults.bool(forKey: Keys.usesFocusMode)
 
         if defaults.object(forKey: Keys.showsOutlineByDefault) == nil {
             showsOutlineByDefault = true
@@ -372,6 +383,7 @@ private enum Keys {
     static let preferTabsForDocuments = "MD2.PreferTabsForDocuments"
     static let modeShortcuts = "MD2.ModeShortcuts"
     static let usesTypewriterScrolling = "MD2.UsesTypewriterScrolling"
+    static let usesFocusMode = "MD2.UsesFocusMode"
     static let showsOutlineByDefault = "MD2.ShowsOutlineByDefault"
     static let opensBlankDocumentOnLaunch = "MD2.OpensBlankDocumentOnLaunch"
     static let restoresWindowsOnLaunch = "MD2.RestoresWindowsOnLaunch"
@@ -422,6 +434,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case favoriteFolderUnavailable, favoriteFolderMoved, favoriteFolderPermissionDenied, favoriteFolderLink
     case favoriteFolderCannotAdd, favoriteFolderAdded, favoriteFolderRemoved, favoriteFoldersCleared
     case openRecent
+    case reopenClosed
     case clearMenu
     case recentDocumentMissingDetail
     case save
@@ -468,6 +481,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case formulaRevealButton, formulaSourceTitle, formulaSourceDetail, formulaOpenSource
     case formulaEditUnavailable, formulaEditUnavailableDetail, formulaCheckingDraft, formulaReplacementRequiresSource
     case typewriterScrolling
+    case focusMode
     case words
     case chars
     case lines
@@ -530,11 +544,13 @@ enum L10nKey: String, CaseIterable, Sendable {
     case alertAttachmentSaveFailed
     case alertExternalReloadFailedDetail
     case formatMenu, paragraphMenu
+    case formatInlineCode, formatStrike, formatMathBlock
     case formatBold, formatItalic, formatLink, formatCodeBlock, formatTable, formatBody
     case tableOperations, tableInsertRowAbove, tableInsertRowBelow, tableDeleteRow
     case tableInsertColumnBefore, tableInsertColumnAfter, tableDeleteColumn
     case tableUnsupported, tableSelectCell, tableKeepHeader, tableKeepColumn, tableLimitReached
     case formatHeading1, formatHeading2, formatHeading3, formatHeading4, formatHeading5, formatHeading6
+    case formatQuote, formatOrderedList, formatUnorderedList, formatTaskList
     case find
     case findNext
     case findPrevious
@@ -544,6 +560,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case replace
     case replaceAll
     case formattingTargetNotice
+    case formatParagraphUnavailable, formatInlineUnavailable, formatMathUnavailable
     case pasteAsPlainText, pasteAsMarkdown, pasteAsTable
     case pasteLiteralFallbackNotice, pasteUnavailableNotice, pasteLimitNotice, pasteCancelledNotice, pasteUnsafeContextNotice
     case findMatchCase
@@ -712,6 +729,7 @@ enum L10n {
         .favoriteFolderRemoved: "Removed %@ from Favorite Folders.",
         .favoriteFoldersCleared: "Cleared Favorite Folders.",
         .openRecent: "Open Recent",
+        .reopenClosed: "Reopen Closed File",
         .clearMenu: "Clear Menu",
         .recentDocumentMissingDetail: "The file no longer exists at its recorded location.",
         .save: "Save",
@@ -823,6 +841,7 @@ enum L10n {
         .formulaCheckingDraft: "Checking the formula against its Markdown context…",
         .formulaReplacementRequiresSource: "This draft changes how Markdown reads the formula line. Revise the TeX or choose Open Source to edit the Markdown.",
         .typewriterScrolling: "Typewriter Scrolling",
+        .focusMode: "Focus Mode",
         .words: "words",
         .chars: "chars",
         .lines: "lines",
@@ -929,6 +948,9 @@ enum L10n {
         .formatBold: "Bold",
         .formatItalic: "Italic",
         .formatLink: "Link",
+        .formatInlineCode: "Inline Code",
+        .formatStrike: "Strikethrough",
+        .formatMathBlock: "Math Block",
         .formatCodeBlock: "Code Block",
         .formatTable: "Table",
         .tableOperations: "Table Operations",
@@ -950,6 +972,10 @@ enum L10n {
         .formatHeading4: "Heading 4",
         .formatHeading5: "Heading 5",
         .formatHeading6: "Heading 6",
+        .formatQuote: "Quote",
+        .formatOrderedList: "Ordered List",
+        .formatUnorderedList: "Unordered List",
+        .formatTaskList: "Task List",
         .find: "Find…",
         .findNext: "Find Next",
         .findPrevious: "Find Previous",
@@ -967,6 +993,9 @@ enum L10n {
         .pasteUnsafeContextNotice: "Cannot safely paste literal text at this position. Use Paste as Plain Text to insert source text explicitly.",
         .pasteCancelledNotice: "The editing target changed. Paste was canceled.",
         .formattingTargetNotice: "Source selection shown. Select the text to format, then run the command again.",
+        .formatParagraphUnavailable: "Select the full list including nested items, or choose text outside code blocks.",
+        .formatInlineUnavailable: "Select text on one line, keeping the surrounding delimiters intact.",
+        .formatMathUnavailable: "Select only the TeX, without the surrounding dollar signs.",
         .findMatchCase: "Match case",
         .findWholeWord: "Whole word",
         .findRegex: "Regular expression",
@@ -1151,6 +1180,7 @@ enum L10n {
         .favoriteFolderRemoved: "已从收藏夹移除 %@。",
         .favoriteFoldersCleared: "已清空收藏夹。",
         .openRecent: "打开最近使用的",
+        .reopenClosed: "重新打开关闭的文件",
         .clearMenu: "清除菜单",
         .recentDocumentMissingDetail: "文件已不在原来的位置（可能已被移动或删除）。",
         .save: "保存",
@@ -1262,6 +1292,7 @@ enum L10n {
         .formulaCheckingDraft: "正在检查公式所在的 Markdown 上下文…",
         .formulaReplacementRequiresSource: "当前内容会改变 Markdown 对公式所在行的解析。请修改 TeX，或选择「打开源码」编辑 Markdown。",
         .typewriterScrolling: "打字机滚动",
+        .focusMode: "专注模式",
         .words: "字",
         .chars: "字符",
         .lines: "行",
@@ -1368,6 +1399,9 @@ enum L10n {
         .formatBold: "粗体",
         .formatItalic: "斜体",
         .formatLink: "链接",
+        .formatInlineCode: "行内代码",
+        .formatStrike: "删除线",
+        .formatMathBlock: "公式块",
         .formatCodeBlock: "代码块",
         .formatTable: "表格",
         .tableOperations: "表格操作",
@@ -1389,6 +1423,10 @@ enum L10n {
         .formatHeading4: "四级标题",
         .formatHeading5: "五级标题",
         .formatHeading6: "六级标题",
+        .formatQuote: "引用",
+        .formatOrderedList: "有序列表",
+        .formatUnorderedList: "无序列表",
+        .formatTaskList: "任务列表",
         .find: "查找…",
         .findNext: "查找下一个",
         .findPrevious: "查找上一个",
@@ -1406,6 +1444,9 @@ enum L10n {
         .pasteUnsafeContextNotice: "无法在此位置安全地粘贴字面文字。如需插入源码，请显式选择“粘贴为纯文本”。",
         .pasteCancelledNotice: "编辑目标已变化，粘贴已取消。",
         .formattingTargetNotice: "已显示源码选区。请选择要格式化的文字，再次执行命令。",
+        .formatParagraphUnavailable: "请连同子项一起选中完整列表，或选择代码块之外的文字。",
+        .formatInlineUnavailable: "请在同一行内选取文字，并保留两侧完整的格式标记。",
+        .formatMathUnavailable: "请选择公式正文，去掉两侧的美元符号。",
         .findMatchCase: "区分大小写",
         .findWholeWord: "整词",
         .findRegex: "正则表达式",

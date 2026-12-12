@@ -12,6 +12,38 @@ final class MarkdownEditingGUITests: XCTestCase {
     }
 
     @MainActor
+    func testParagraphShortcutsUseOneUndoAndRespectMarkedText() throws {
+        let original = "一🙂\n二"
+        let harness = try EditingWindow(original)
+        defer { harness.close() }
+        let editor = harness.editor
+        for (key, code, expected) in [
+            ("r", UInt16(15), "> 一🙂\n> 二"),
+            ("o", 31, "1. 一🙂\n2. 二"),
+            ("u", 32, "- 一🙂\n- 二"),
+            ("x", 7, "- [ ] 一🙂\n- [ ] 二")
+        ] {
+            editor.setSelectedRange(NSRange(location: 0, length: original.utf16.count))
+            XCTAssertTrue(editor.performKeyEquivalent(with: harness.key(key, code: code, flags: [.command, .option])))
+            harness.spin()
+            XCTAssertEqual(harness.store.text, expected)
+            harness.store.undoManager.undo()
+            harness.spin()
+            XCTAssertEqual(harness.store.text, original)
+            XCTAssertFalse(harness.store.undoManager.canUndo)
+        }
+        editor.setSelectedRange(NSRange(location: original.utf16.count, length: 0))
+        editor.setMarkedText("san", selectedRange: NSRange(location: 3, length: 0),
+                             replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(editor.hasMarkedText())
+        harness.store.requestFormat(.paragraph(.quote))
+        XCTAssertNil(harness.store.formatCommand)
+        XCTAssertFalse(editor.performMarkdownAction(.paragraph(.taskList)))
+        XCTAssertEqual(editor.string, original + "san")
+        XCTAssertEqual(harness.store.text, original)
+    }
+
+    @MainActor
     func testReturnSoftReturnTabAndUndoReachTheDocument() throws {
         let harness = try EditingWindow("- first\n- second")
         defer { harness.close() }
@@ -193,6 +225,47 @@ final class MarkdownEditingGUITests: XCTestCase {
         harness.store.undoManager.undo()
         harness.spin()
         XCTAssertEqual(harness.store.text, original)
+    }
+
+    @MainActor
+    func testRejectedFormatExplainsHowToRetryWithoutChangingCodeOrUndo() throws {
+        let original = "~~~\nexample\n~~~\ntext"
+        let harness = try EditingWindow(original)
+        defer { harness.close() }
+        let editor = harness.editor
+        editor.setSelectedRange((original as NSString).range(of: "example"))
+        harness.store.requestFormat(.paragraph(.taskList))
+        harness.spin(until: { harness.store.formatRejection != nil })
+        XCTAssertEqual(harness.store.formatRejection, .formatParagraphUnavailable)
+        XCTAssertEqual(harness.store.text, original)
+        XCTAssertFalse(harness.store.undoManager.canUndo)
+        editor.setSelectedRange((original as NSString).range(of: "text"))
+        harness.store.requestFormat(.paragraph(.taskList))
+        harness.spin(until: { harness.store.formatRejection == nil })
+        XCTAssertEqual(harness.store.text, "~~~\nexample\n~~~\n- [ ] text")
+        XCTAssertNil(harness.store.formatRejection)
+    }
+
+    @MainActor
+    func testInlineCodeStrikeAndMathShortcutsKeepSelectionAndSeparateUndo() throws {
+        let original = "中文🙂"
+        let harness = try EditingWindow(original)
+        defer { harness.close() }
+        let editor = harness.editor
+        for (key, code, flags, expected) in [
+            ("k", UInt16(40), NSEvent.ModifierFlags([.command, .option]), "`中文🙂`"),
+            ("x", 7, [.command, .shift], "~~中文🙂~~"),
+            ("b", 11, [.command, .option], "$$中文🙂$$")
+        ] {
+            editor.setSelectedRange(NSRange(location: 0, length: original.utf16.count))
+            XCTAssertTrue(editor.performKeyEquivalent(with: harness.key(key, code: code, flags: flags)))
+            harness.spin()
+            XCTAssertEqual(harness.store.text, expected)
+            XCTAssertEqual((editor.string as NSString).substring(with: editor.selectedRange()), original)
+            harness.store.undoManager.undo()
+            harness.spin()
+            XCTAssertEqual(harness.store.text, original)
+        }
     }
 
     @MainActor

@@ -228,6 +228,8 @@ struct MarkdownPreviewView: NSViewRepresentable {
             injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient))
         controller.addUserScript(WKUserScript(source: PreviewTableResize.script,
             injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient))
+        controller.addUserScript(WKUserScript(source: PreviewFootnote.script,
+            injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient))
     }
 
     private static let formulaControlsScript = """

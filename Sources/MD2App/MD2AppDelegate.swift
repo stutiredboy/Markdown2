@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import MD2AppSupport
+import MD2Core
 import SwiftUI
 
 @MainActor
@@ -29,9 +30,10 @@ final class MD2AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// `applicationWillTerminate` to arm the relaunch only once termination is
     /// actually committed (a cancelled unsaved-changes prompt clears it).
     private var pendingLanguageRelaunch = false
-    /// Re-renders open documents when a setting changes. The menu commands need
+    /// Re-render only for preferences that affect HTML. The menu commands need
     /// no help from here: `AppCommands` observes `settings` itself.
     private var settingsObservation: AnyCancellable?
+    private var lastPreviewConfiguration: RenderConfig
     private var documentSubmenuObservation: AnyCancellable?
     private var modeShortcutObservation: AnyCancellable?
     /// Shortcuts that have been registered as mode shortcuts during this run.
@@ -40,6 +42,7 @@ final class MD2AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var knownModeShortcuts = Set<ModeKeyboardShortcut>()
 
     override init() {
+        lastPreviewConfiguration = settings.previewConfiguration
         super.init()
         let notifications = NotificationCenter.default
         for name in [NSMenu.didAddItemNotification, NSMenu.didChangeItemNotification] {
@@ -73,8 +76,12 @@ final class MD2AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // `objectWillChange` fires before the new value commits, so re-render
             // on the next runloop tick to pick up committed settings.
             DispatchQueue.main.async {
-                for documentWindow in self.documentWindows {
-                    documentWindow.store.reRenderForSettingsChange()
+                let configuration = self.settings.previewConfiguration
+                if configuration != self.lastPreviewConfiguration {
+                    self.lastPreviewConfiguration = configuration
+                    for documentWindow in self.documentWindows {
+                        documentWindow.store.reRenderForSettingsChange()
+                    }
                 }
                 self.folderBrowser?.updateLocalizedText()
                 self.folder?.preview?.updateTabTitle()
@@ -1094,6 +1101,11 @@ final class MD2AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         openInNewWindow(url)
     }
 
+    func reopenClosedDocument() {
+        guard let url = recentDocuments.popClosed() else { return }
+        openRecentDocument(url)
+    }
+
     func clearRecentDocuments() {
         recentDocuments.clear()
     }
@@ -1231,7 +1243,15 @@ final class MD2AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let store = documentStore(for: sender) else {
             return true
         }
-        return confirmDiscardOrSaveIfNeeded(for: store) && store.closeDocument(discardRecovery: true)
+        guard confirmDiscardOrSaveIfNeeded(for: store), store.closeDocument(discardRecovery: true) else {
+            return false
+        }
+        // AppKit asks here for explicit closes. Automatic tab retirement and
+        // quitting bypass this path, so skimming a folder leaves no trail.
+        if !isTerminating, let url = store.fileURL, !store.backingFileMissing {
+            recentDocuments.didClose(url)
+        }
+        return true
     }
 
     func windowDidBecomeKey(_ notification: Notification) {

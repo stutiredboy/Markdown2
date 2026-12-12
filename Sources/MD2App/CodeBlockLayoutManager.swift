@@ -13,6 +13,42 @@ extension NSAttributedString.Key {
 /// line and paragraph spacing) across the full container width, so a fenced block
 /// renders as a seamless panel instead of per-line stripes.
 final class CodeBlockLayoutManager: NSLayoutManager {
+    /// Only the glyphs being drawn are affected. The source, syntax attributes,
+    /// native selection and Find backgrounds stay intact.
+    var focusedCharacters: NSRange?
+
+    override func drawGlyphs(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+        guard let focusedCharacters, glyphsToShow.length > 0,
+              let context = NSGraphicsContext.current?.cgContext else {
+            super.drawGlyphs(forGlyphRange: glyphsToShow, at: origin)
+            return
+        }
+        // Intersect before mapping back to glyphs: an off-screen caret or a
+        // Select All must never force layout through the rest of the document.
+        let visible = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
+        let active = NSIntersectionRange(visible, focusedCharacters)
+        guard active.length > 0 else {
+            drawDimmed(glyphsToShow, at: origin, in: context)
+            return
+        }
+        let focused = NSIntersectionRange(glyphsToShow, glyphRange(forCharacterRange: active, actualCharacterRange: nil))
+        guard focused.length > 0 else {
+            drawDimmed(glyphsToShow, at: origin, in: context)
+            return
+        }
+        drawDimmed(NSRange(glyphsToShow.lowerBound..<focused.lowerBound), at: origin, in: context)
+        super.drawGlyphs(forGlyphRange: focused, at: origin)
+        drawDimmed(NSRange(focused.upperBound..<glyphsToShow.upperBound), at: origin, in: context)
+    }
+
+    private func drawDimmed(_ glyphs: NSRange, at origin: NSPoint, in context: CGContext) {
+        guard glyphs.length > 0 else { return }
+        context.saveGState()
+        context.setAlpha(0.62)
+        super.drawGlyphs(forGlyphRange: glyphs, at: origin)
+        context.restoreGState()
+    }
+
     /// Matches the preview's `--code-bg` (light #f6f8fa / dark #27272a) and adapts
     /// to the effective appearance when `setFill()` resolves it during drawing.
     private static let codeBackgroundColor = NSColor(name: nil) { appearance in

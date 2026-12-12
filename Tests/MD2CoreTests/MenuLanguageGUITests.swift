@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import XCTest
 
 @testable import MD2App
@@ -455,6 +456,36 @@ final class MenuLanguageGUITests: XCTestCase {
 
     // MARK: - Shortcuts
 
+    func testFocusModeFunctionKeyAndMenuActIndependentlyOfTypewriterScrolling() throws {
+        let pid = try launch()
+        try waitForCommandTitles(.english, pid: pid)
+        try press(.new, in: .english, pid: pid)
+        try waitForWindow(pid: pid) { Self.firstElement(ofRole: "AXTextArea", in: $0) != nil }
+        func waitForFocus(_ checked: Bool) throws -> AXUIElement {
+            let deadline = Date().addingTimeInterval(5)
+            repeat {
+                let items = Self.children(of: try menuBar(pid: pid))
+                    .flatMap(Self.children(of:)).flatMap(Self.children(of:))
+                if let item = items.first(where: { Self.title(of: $0) == "Focus Mode" }),
+                   (Self.stringValue(kAXMenuItemMarkCharAttribute, of: item)?.isEmpty == false) == checked {
+                    return item
+                }
+                usleep(100_000)
+            } while Date() < deadline
+            throw GuardFailure("Focus Mode did not reach checked=\(checked)")
+        }
+        _ = try waitForFocus(false)
+        for down in [true, false] {
+            let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_F8), keyDown: down))
+            event.flags = .maskSecondaryFn
+            event.postToPid(pid)
+        }
+        let item = try waitForFocus(true)
+        try waitForTypewriterScrolling(checked: false, language: .english, pid: pid)
+        XCTAssertEqual(AXUIElementPerformAction(item, kAXPressAction as CFString), .success)
+        _ = try waitForFocus(false)
+    }
+
     func testTypewriterScrollingIsANativeCheckedCommandInBothLanguages() throws {
         let pid = try launch()
         try waitForCommandTitles(.english, pid: pid)
@@ -635,10 +666,10 @@ final class MenuLanguageGUITests: XCTestCase {
     /// launch from the process localization and still need the relaunch.
     private static var commandKeys: [L10nKey] {
         [
-            .new, .open, .openRecent, .clearMenu, .save, .exportTo, .close, .print,
+            .new, .open, .openRecent, .reopenClosed, .clearMenu, .save, .exportTo, .close, .print,
             .formatMenu, .paragraphMenu,
             .zoomIn, .zoomOut, .resetZoom, .readingWidth,
-            .mode, .write, .read, .sideBySide, .typewriterScrolling,
+            .mode, .write, .read, .sideBySide, .typewriterScrolling, .focusMode,
             .find, .findReplace, .findNext, .findPrevious
         ] + ReadingWidth.allCases.map(\.label) + MarkdownFormatCommand.items.map(\.title)
     }
@@ -726,7 +757,7 @@ final class MenuLanguageGUITests: XCTestCase {
         usleep(300_000)
         defer { AXUIElementPerformAction(fileMenu, kAXCancelAction as CFString) }
         let shown = Self.children(of: fileMenu).map(Self.title(of:))
-        for key in [L10nKey.new, .open, .openRecent, .save, .exportTo, .close, .print] {
+        for key in [L10nKey.new, .open, .openRecent, .reopenClosed, .save, .exportTo, .close, .print] {
             XCTAssertTrue(
                 shown.contains(L10n.text(key, language: language)),
                 "the opened File menu lacks the \(language) title for \(key); it shows \(shown)",

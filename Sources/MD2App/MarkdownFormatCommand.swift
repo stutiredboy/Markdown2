@@ -18,6 +18,12 @@ struct MarkdownFormatCommand: Equatable {
         Item(title: .formatBold, action: .bold, shortcut: .command("b"), conflictName: "Bold"),
         Item(title: .formatItalic, action: .italic, shortcut: .command("i"), conflictName: "Italic"),
         Item(title: .formatLink, action: .link, shortcut: .command("k"), conflictName: "Link"),
+        Item(title: .formatInlineCode, action: .inlineCode,
+             shortcut: ModeKeyboardShortcut(key: "k", modifiers: [.command, .option]), conflictName: "Inline Code"),
+        Item(title: .formatStrike, action: .strikethrough,
+             shortcut: ModeKeyboardShortcut(key: "x", modifiers: [.command, .shift]), conflictName: "Strikethrough"),
+        Item(title: .formatMathBlock, action: .mathBlock,
+             shortcut: ModeKeyboardShortcut(key: "b", modifiers: [.command, .option]), conflictName: "Math Block"),
         Item(title: .formatCodeBlock, action: .codeBlock,
              shortcut: ModeKeyboardShortcut(key: "c", modifiers: [.command, .option]), conflictName: "Code Block"),
         Item(title: .formatTable, action: .table,
@@ -30,7 +36,15 @@ struct MarkdownFormatCommand: Equatable {
         Item(title: .formatHeading3, action: .heading(3), shortcut: headingShortcut(3), conflictName: "Heading 3"),
         Item(title: .formatHeading4, action: .heading(4), shortcut: headingShortcut(4), conflictName: "Heading 4"),
         Item(title: .formatHeading5, action: .heading(5), shortcut: headingShortcut(5), conflictName: "Heading 5"),
-        Item(title: .formatHeading6, action: .heading(6), shortcut: headingShortcut(6), conflictName: "Heading 6")
+        Item(title: .formatHeading6, action: .heading(6), shortcut: headingShortcut(6), conflictName: "Heading 6"),
+        Item(title: .formatQuote, action: .paragraph(.quote),
+             shortcut: ModeKeyboardShortcut(key: "r", modifiers: [.command, .option]), conflictName: "Quote"),
+        Item(title: .formatOrderedList, action: .paragraph(.orderedList),
+             shortcut: ModeKeyboardShortcut(key: "o", modifiers: [.command, .option]), conflictName: "Ordered List"),
+        Item(title: .formatUnorderedList, action: .paragraph(.unorderedList),
+             shortcut: ModeKeyboardShortcut(key: "u", modifiers: [.command, .option]), conflictName: "Unordered List"),
+        Item(title: .formatTaskList, action: .paragraph(.taskList),
+             shortcut: ModeKeyboardShortcut(key: "x", modifiers: [.command, .option]), conflictName: "Task List")
     ]
     static var items: [Item] { formatItems + paragraphItems }
 

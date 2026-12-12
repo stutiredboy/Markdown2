@@ -1480,6 +1480,38 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         try assertOpenedMenuShows([opened, seeded], pid: pid)
     }
 
+    func testReopenClosedFileWorksAfterLastWindowAndClearsWithRecents() throws {
+        let file = try makeDocument("notes/ReopenThis.md")
+        let pid = try launch(recents: [], language: "english", appleLanguages: ["en"])
+        try waitForEntries([], pid: pid)
+        func reopen(enabled: Bool) throws -> AXUIElement {
+            try wait("Reopen Closed File enabled=\(enabled)") {
+                guard let item = try? menuItem(commandCharacter: "T", pid: pid,
+                                               modifiers: Int(AXMenuItemModifiers.shift.rawValue)),
+                      Self.title(of: item) == "Reopen Closed File",
+                      Self.isEnabled(item) == enabled else { return nil }
+                return item
+            }
+        }
+        func close() throws {
+            XCTAssertEqual(AXUIElementPerformAction(try menuItem(commandCharacter: "W", pid: pid),
+                                                    kAXPressAction as CFString), .success)
+            _ = try wait("last document window to close") { Self.windows(pid: pid).isEmpty ? true : nil }
+        }
+        _ = try reopen(enabled: false)
+        try open(file)
+        try waitForEntries([file], pid: pid)
+        _ = try waitForWindow(pid: pid) { Self.title(of: $0).contains("ReopenThis") }
+        try close()
+        XCTAssertEqual(AXUIElementPerformAction(try reopen(enabled: true), kAXPressAction as CFString), .success)
+        _ = try waitForWindow(pid: pid) { Self.title(of: $0).contains("ReopenThis") }
+        _ = try reopen(enabled: false)
+        try close()
+        _ = try reopen(enabled: true)
+        try pressClearMenu(pid: pid)
+        _ = try reopen(enabled: false)
+    }
+
     func testReopeningAnOpenDocumentMovesItToTheTop() throws {
         let first = try makeDocument("notes/First.md")
         let second = try makeDocument("notes/Second.md")

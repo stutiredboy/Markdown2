@@ -21,8 +21,20 @@ private struct RecentDocumentsMenu: View {
                 Divider()
             }
             Button(clearTitle, action: onClear)
-                .disabled(recents.entries.isEmpty)
+                .disabled(recents.entries.isEmpty && recents.closedURLs.isEmpty)
         }
+    }
+}
+
+private struct ReopenClosedCommand: View {
+    let title: String
+    @ObservedObject var recents: RecentDocumentsModel
+    let action: () -> Void
+
+    var body: some View {
+        Button(title, action: action)
+            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .disabled(recents.closedURLs.isEmpty)
     }
 }
 
@@ -209,6 +221,9 @@ private struct AppCommands: Commands {
                 onClear: { appDelegate.clearRecentDocuments() }
             )
 
+            ReopenClosedCommand(title: settings.text(.reopenClosed), recents: appDelegate.recentDocuments,
+                                action: appDelegate.reopenClosedDocument)
+
             Button(settings.text(.openFolder)) {
                 appDelegate.openFolder()
             }
@@ -386,6 +401,8 @@ private struct AppCommands: Commands {
 
             Divider()
             Toggle(settings.text(.typewriterScrolling), isOn: $settings.usesTypewriterScrolling)
+            Toggle(settings.text(.focusMode), isOn: $settings.usesFocusMode)
+                .keyboardShortcut(KeyEquivalent("\u{F70B}"), modifiers: []) // F8
         }
 
         CommandGroup(after: .pasteboard) {

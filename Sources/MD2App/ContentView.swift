@@ -1226,18 +1226,21 @@ struct ContentView: View {
                     .accessibilityIdentifier("tableEditingNotice")
                     .allowsHitTesting(false)
             }
-            if let notice = document.pasteNotice {
+            if let title = document.formatRejection ?? document.pasteNotice?.title {
                 HStack {
-                    Text(settings.text(notice.title)).font(.callout)
+                    Text(settings.text(title)).font(.callout)
                     Spacer()
-                    Button { document.pasteNotice = nil } label: { Image(systemName: "xmark") }
+                    Button {
+                        if document.formatRejection != nil { document.formatRejection = nil }
+                        else { document.pasteNotice = nil }
+                    } label: { Image(systemName: "xmark") }
                         .buttonStyle(.plain)
                         .accessibilityLabel(settings.text(.close))
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.regularMaterial)
-                .accessibilityIdentifier("pasteNotice")
+                .accessibilityIdentifier(document.formatRejection == nil ? "pasteNotice" : "formatEditingNotice")
             }
             if document.showsFormattingTargetNotice {
                 Text(settings.text(.formattingTargetNotice))
@@ -1293,6 +1296,7 @@ struct ContentView: View {
                 onTextEdit: { caretLine in
                     document.showsFormattingTargetNotice = false
                     document.tableEditingRejection = nil
+                    document.formatRejection = nil
                     clickedOutlineHeadingID = nil
                     if inSplit { markEditorEditInSplit(caretLine: caretLine) }
                 },
@@ -1326,6 +1330,8 @@ struct ContentView: View {
                 },
                 showsLineNumbers: settings.showsLineNumbersInEditor,
                 usesTypewriterScrolling: settings.usesTypewriterScrolling,
+                // Keep all search results legible while the source Find bar is open.
+                usesFocusMode: settings.usesFocusMode && !editorFindVisible,
                 session: document.editorSession,
                 formatCommand: document.formatCommand,
                 sourceAccessibilityLabel: settings.text(.markdownSource),

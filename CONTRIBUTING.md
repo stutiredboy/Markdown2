@@ -51,6 +51,12 @@ grant Accessibility access to the terminal or runner hosting the tests.
 bash Scripts/functional_test.sh --gui
 ```
 
+For a focused check of writing commands, Focus Mode, footnotes and reopening
+files, run `bash Scripts/verify_writing.sh` on an unlocked desktop with
+Accessibility access. It enables keyboard navigation for its XCTest process
+only and writes logs and preview snapshots to a fresh `.audit/writing.*`
+directory. See the [writing acceptance record](Docs/Plans/typora-writing/RESULTS.zh-CN.md).
+
 The GUI gate checks skips against the [expected skip list](.github/gui-expected-skips.txt).
 Install [Pandoc](https://pandoc.org/installing.html) to run the DOCX and EPUB
 archive checks locally. CI invokes the export menu both before and after installing

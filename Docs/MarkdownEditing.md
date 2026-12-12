@@ -18,8 +18,26 @@ focused source editor applies formatting.
 | Cmd+B / Cmd+I | Wrap or unwrap the selected text with bold/italic markers. With no selection, insert markers around the caret. |
 | Cmd+K | Wrap/unwrap a link. Use an HTTP(S) or mailto URL from the clipboard when available; otherwise place the caret in the destination. |
 | Option+Cmd+1–6 / Cmd+0 | Set the selected lines' heading level / remove their ATX heading prefix. |
+| Option+Cmd+R | Add a quote prefix to unquoted lines. If all lines are quoted, remove one level. |
+| Option+Cmd+O / Option+Cmd+U | Convert lines to numbered / bulleted lists. Repeat on a uniform list to remove its markers. |
+| Option+Cmd+X | Make selected lines tasks, keeping existing checked states. Repeat on tasks to remove checkboxes and retain bullets. |
+| Option+Cmd+K | Toggle inline code on one source line. Backticks inside the selection use a longer delimiter. |
+| Shift+Cmd+X | Toggle strikethrough on one source line. At an empty caret, type over the selected space between the markers. |
+| Option+Cmd+B | Insert a display math block. A single line of TeX becomes an independently editable `$$…$$` formula. |
 | Option+Cmd+C | Insert a fenced code block, or wrap selected text. Choose a longer fence if the text contains backticks. |
 | Option+Cmd+T | Insert a two-column table template, selecting its first header. |
+
+The Paragraph commands act on the current line or the selected lines. Blank
+lines within a multi-line selection stay blank. Selecting an entire nested list
+lets the editor adjust child indentation when the parent marker changes width.
+Select the children as well if the editor warns that converting just a parent
+could detach them. Code blocks are excluded. Ordered lists keep existing
+checkbox text. Use Task List for interactive checkboxes in the preview.
+
+For math blocks, select the TeX without its delimiters. On a single-line
+formula, repeating the command on the payload removes the surrounding dollar
+signs. A multi-line payload keeps its authored line breaks. Use Undo to reverse
+the entire insertion, including any new line breaks around the block.
 
 In code blocks Return preserves indentation without continuing literal Markdown
 markers. List indentation shares the renderer's column calculation: tabs advance

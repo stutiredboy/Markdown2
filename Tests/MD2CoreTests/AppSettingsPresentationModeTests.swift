@@ -49,6 +49,23 @@ struct AppSettingsPresentationModeTests {
         #expect(!AppSettings(defaults: defaults).usesTypewriterScrolling)
     }
 
+    @Test func focusModeDefaultsOffAndPersistsIndependentlyOfTypewriterScrolling() {
+        let suiteName = "AppSettingsFocusModeTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+        #expect(!settings.usesFocusMode)
+        settings.usesFocusMode = true
+
+        let reopened = AppSettings(defaults: defaults)
+        #expect(reopened.usesFocusMode)
+        #expect(!reopened.usesTypewriterScrolling)
+        reopened.usesTypewriterScrolling = true
+        reopened.usesFocusMode = false
+        #expect(!AppSettings(defaults: defaults).usesFocusMode)
+        #expect(AppSettings(defaults: defaults).usesTypewriterScrolling)
+    }
+
     @Test func windowRestorationDefaultsToSystemAndCanBeOverridden() {
         let suiteName = "AppSettingsRestoreTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!

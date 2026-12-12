@@ -249,6 +249,7 @@ final class DocumentStore: ObservableObject {
     /// Read-mode formatting first reveals the source target without editing it.
     @Published var showsFormattingTargetNotice = false
     @Published var tableEditingRejection: MarkdownTableEditing.Rejection?
+    @Published var formatRejection: L10nKey?
     @Published var pasteNotice: MarkdownPasteNotice?
 
     func requestFormat(_ action: MarkdownEditing.Action) {
@@ -298,7 +299,12 @@ final class DocumentStore: ObservableObject {
             self?.text = text
         }
         session.onTableEditingResult = { [weak self] rejection in
+            self?.formatRejection = nil
             self?.tableEditingRejection = rejection
+        }
+        session.onFormatRejection = { [weak self] key in
+            self?.tableEditingRejection = nil
+            self?.formatRejection = key
         }
         return session
     }()

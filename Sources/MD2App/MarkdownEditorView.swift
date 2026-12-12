@@ -133,6 +133,7 @@ struct MarkdownEditorView: NSViewRepresentable {
     /// re-wrap the document; while it is on, clicking a number selects its line.
     var showsLineNumbers: Bool = false
     var usesTypewriterScrolling: Bool = false
+    var usesFocusMode: Bool = false
     /// The document's editor text system. Every editor the document mounts
     /// re-hosts its one text view, so the undo history — whose actions target
     /// that view — survives mode switches. `nil` gives this editor a private
@@ -167,6 +168,8 @@ struct MarkdownEditorView: NSViewRepresentable {
                 await coordinator?.onInsertImageAttachments(sources, range, source)
             }
             sourceTextView.showsLineNumbers = showsLineNumbers
+            sourceTextView.usesFocusMode = usesFocusMode
+            sourceTextView.refreshFocusMode()
         }
         // Document-level changes reach the kept text view through the session,
         // so it lags the binding only when one bypassed it.
@@ -237,6 +240,7 @@ struct MarkdownEditorView: NSViewRepresentable {
             coord.followScroll(toFractionalLine: line, in: scrollView)
         }
         (textView as? MarkdownSourceTextView)?.showsLineNumbers = showsLineNumbers
+        (textView as? MarkdownSourceTextView)?.usesFocusMode = usesFocusMode
         if let sourceView = textView as? MarkdownSourceTextView, sourceView.typography != typography {
             sourceView.typography = typography
             context.coordinator.scheduleStyle(in: textView)
@@ -737,6 +741,7 @@ struct MarkdownEditorView: NSViewRepresentable {
         /// what an edit would trigger here.
         @MainActor func textWasReplaced(in textView: NSTextView) {
             cancelSelectionReveal()
+            (textView as? MarkdownSourceTextView)?.refreshFocusMode()
             scheduleStyle(in: textView)
             // The replacement can shift every line below it, but TextKit's own
             // display invalidation is glyph-scoped — it never covers the gutter
@@ -1860,8 +1865,9 @@ struct MarkdownEditorView: NSViewRepresentable {
         }
 
         @MainActor func textViewDidChangeSelection(_ notification: Notification) {
-            guard let textView = notification.object as? NSTextView,
-                  !textView.hasMarkedText() else { return }
+            guard let textView = notification.object as? NSTextView else { return }
+            (textView as? MarkdownSourceTextView)?.refreshFocusMode()
+            guard !textView.hasMarkedText() else { return }
 
             MarkdownTextStyler.synchronizeTypingAttributes(in: textView)
             reportSelection(in: textView)
@@ -1933,6 +1939,7 @@ struct MarkdownEditorView: NSViewRepresentable {
         @MainActor func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
             cancelSelectionReveal()
+            (textView as? MarkdownSourceTextView)?.refreshFocusMode()
             // The gutter's numbers depend on line breaks, and marked text returns
             // below without restyling — so composition could otherwise change the
             // text under a gutter that is never asked to redraw. Text redraws are
@@ -2201,10 +2208,19 @@ final class MarkdownSourceTextView: NSTextView {
                 return explicitTable == nil
             }
         }
-        guard isEditable, !hasMarkedText(), selectedRanges.count == 1,
-              let edit = MarkdownEditing.edit(string, selection: selectedRange(), action: action,
+        guard let edit = MarkdownEditing.edit(string, selection: selectedRange(), action: action,
                   clipboard: action == .link ? linkClipboardText() : nil,
-                  autoClosingPositions: trackedCloser(at: selectedRange().location)) else { return false }
+                  autoClosingPositions: trackedCloser(at: selectedRange().location)) else {
+            let notice: L10nKey
+            switch action {
+            case .paragraph: notice = .formatParagraphUnavailable
+            case .inlineCode, .strikethrough: notice = .formatInlineUnavailable
+            case .mathBlock: notice = .formatMathUnavailable
+            default: return false
+            }
+            session?.onFormatRejection?(notice)
+            return true
+        }
         applyMarkdownEdit(edit)
         return true
     }
@@ -2292,6 +2308,44 @@ final class MarkdownSourceTextView: NSTextView {
     /// undo adoption. Set by MarkdownEditorView; never inserts a stale result.
     var onInsertImageAttachments: (([ImageAttachmentSource], NSRange, String) async -> Void)?
 
+    var usesFocusMode = false {
+        didSet {
+            if oldValue != usesFocusMode { refreshFocusMode() }
+        }
+    }
+
+    private var focusedCaretRevision: UInt64?
+
+    /// Expand only the selection endpoints to logical lines, including every
+    /// soft-wrapped row. During disjoint selections leave all ranges readable.
+    func refreshFocusMode() {
+        guard let layout = layoutManager as? CodeBlockLayoutManager else { return }
+        var focus: NSRange?
+        var caretRevision: UInt64?
+        if usesFocusMode, selectedRanges.count == 1, let source = textStorage?.mutableString {
+            let range = selectedRange()
+            if range.location <= source.length, range.length <= source.length - range.location {
+                // Reuse the enclosing line for motion inside a long paragraph.
+                // Invalidate even on same-length substitutions of line breaks.
+                if range.length == 0, let session = delegate as? MarkdownEditorSession {
+                    caretRevision = session.structuredSourceRevision
+                    if caretRevision == focusedCaretRevision, let line = layout.focusedCharacters,
+                       NSLocationInRange(range.location, line) { return }
+                }
+                focus = source.lineRange(for: range)
+            }
+        }
+        focusedCaretRevision = caretRevision
+        guard focus != layout.focusedCharacters else { return }
+        layout.focusedCharacters = focus
+        // Keep this invalidation clear of the gutter. Moving the caret does
+        // not renumber any lines.
+        var body = visibleRect
+        body.origin.x = textContainerInset.width
+        body.size.width = max(0, visibleRect.maxX - body.minX)
+        setNeedsDisplay(body, avoidAdditionalLayout: true)
+    }
+
     /// Whether the source line-number gutter is drawn. Setting it only
     /// invalidates the gutter strip — the text container's geometry is never
     /// touched, so the document cannot re-wrap or shift when it changes.
@@ -2333,7 +2387,7 @@ final class MarkdownSourceTextView: NSTextView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard showsLineNumbers else { return }
+        guard showsLineNumbers, dirtyRect.minX < textContainerInset.width else { return }
         // `NSTextView` clips its drawing to the text container, so the container
         // inset the gutter lives in is outside the clip it leaves behind — and
         // anything painted there is discarded. Re-clip to the rect we were asked

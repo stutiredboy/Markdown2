@@ -61,6 +61,9 @@ struct RecentDocumentEntry: Equatable {
 @MainActor
 final class RecentDocumentsModel: ObservableObject {
     @Published private(set) var entries: [RecentDocumentEntry]
+    /// Session only. Never retain discarded edits or a window's image grants.
+    /// Operations that also change entries already publish once via reload().
+    private(set) var closedURLs: [URL] = []
     private let recorder: RecentDocumentsRecording
 
     init(recorder: RecentDocumentsRecording) {
@@ -73,18 +76,40 @@ final class RecentDocumentsModel: ObservableObject {
 
     /// Adds `url` to the list (or moves it to the front).
     func note(_ url: URL) {
+        forgetClosed(url)
         recorder.note(url)
         reload()
     }
 
+    func didClose(_ url: URL) {
+        let path = url.standardizedFileURL.path
+        objectWillChange.send()
+        closedURLs = [url] + closedURLs.lazy.filter { $0.standardizedFileURL.path != path }.prefix(19)
+    }
+
+    func popClosed() -> URL? {
+        guard !closedURLs.isEmpty else { return nil }
+        objectWillChange.send()
+        return closedURLs.removeFirst()
+    }
+
+    private func forgetClosed(_ url: URL) {
+        let path = url.standardizedFileURL.path
+        if let index = closedURLs.firstIndex(where: { $0.standardizedFileURL.path == path }) {
+            closedURLs.remove(at: index)
+        }
+    }
+
     /// Drops `url`, keeping the order of the remaining entries.
     func remove(_ url: URL) {
+        forgetClosed(url)
         RecentDocumentsList.removeEntry(url, from: recorder)
         reload()
     }
 
     /// Empties the list.
     func clear() {
+        closedURLs = []
         recorder.clear()
         reload()
     }
