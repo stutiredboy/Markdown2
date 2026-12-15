@@ -3,6 +3,52 @@ import XCTest
 
 @MainActor
 final class PreviewFactoryTests: XCTestCase {
+    func testOffscreenFixtureNormalizesOnlyProvenSerialization() throws {
+        let page = URL(string: "md2-doc://document/AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA/index.html")!
+        let fixture = try StyleOrderSyntheticPage(.bare, .light, order: "gj", page: page)
+        for sample in PreviewCopySample.allCases {
+            for theme in DedicatedContentPlan.Theme.allCases {
+                let pinned = Self.independentHTML(sample, theme)
+                let omitted = pinned.replacingOccurrences(of: "orphans: 2; ", with: "")
+                    .replacingOccurrences(of: "widows: 2; ", with: "")
+                let inputs: [String: Any] = ["pinned": pinned, "omitted": omitted, "code": sample == .code]
+                let result = try fixture.call(PreviewCopyDOM.fixtureSerialization + "\n" + """
+                    const current = {code, computed: ["2", "2"], inline: ["2", "2"], independent: ["2", "2"]};
+                    const legacy = {...current, inline: ["", ""], independent: ["", ""]};
+                    const matches = (h, witness) => fixtureMarkup(h, witness) === pinned;
+                    const differentOrder = omitted.replace("text-align: start; text-indent: 0px;",
+                                                           "text-indent: 0px; text-align: start;");
+                    const equivalentFamily = pinned.replace("SF Mono, Menlo, Consolas, monospace",
+                        "&quot;SF Mono&quot;, 'Menlo', Consolas, monospace");
+                    const wrongFamily = pinned.replace("SF Mono, Menlo, Consolas, monospace",
+                        "Menlo, SF Mono, Consolas, monospace");
+                    const quotedGeneric = pinned.replace("Consolas, monospace", "Consolas, &quot;monospace&quot;");
+                    const checks = {
+                        original: matches(pinned, current),
+                        provenOmission: matches(omitted, legacy),
+                        unsupportedOmission: !matches(omitted, current),
+                        partialSupport: !matches(omitted, {...legacy, independent: ["", "2"]}),
+                        missingComputed: !matches(omitted, {...legacy, computed: []}),
+                        wrongComputed: !matches(omitted, {...legacy, computed: ["3", "2"]}),
+                        singleOmission: !matches(pinned.replace("orphans: 2; ", ""), {...legacy, inline: ["", "2"]}),
+                        wrongInline: !matches(pinned.replace("widows: 2;", "widows: 3;"), {...current, inline: ["2", "3"]}),
+                        wrongOrder: !matches(differentOrder, legacy),
+                        quotedFamilyNames: !code || matches(equivalentFamily, current),
+                        wrongFamilyOrder: !code || !matches(wrongFamily, current),
+                        quotedGeneric: !code || !matches(quotedGeneric, current)
+                    };
+                    return Object.keys(checks).filter(key => !checks[key]);
+                    """, inputs) as? [String]
+                XCTAssertEqual(result, [], "sample=\(sample.rawValue) theme=\(theme.rawValue)")
+                let plan = DedicatedContentPlan(sample: sample, page: page, theme: theme)
+                let policy = PreviewCopyRepresentations(text: plan.text, href: plan.href, page: page, styles: [:],
+                                                        rtf: Data([1]), dedicatedContent: plan)
+                XCTAssertNil(policy.dedicatedFailure(.init(type: .html, bytes: Data(pinned.utf8))))
+                XCTAssertEqual(policy.dedicatedFailure(.init(type: .html, bytes: Data(omitted.utf8))), .htmlBytes)
+            }
+        }
+    }
+
     private let page = URL(string: "md2-doc://document/AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA/index.html")!
 
     func testProductionFactoryAndEntryFailClosedBeforeAcquire() throws {

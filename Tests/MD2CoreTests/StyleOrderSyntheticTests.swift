@@ -53,7 +53,8 @@ final class StyleOrderSyntheticPage {
         label = "sample=\(sample.rawValue) theme=\(theme.rawValue) order=\(order)"
         arguments = ["selector": sample.selector, "sample": sample.rawValue, "page": page.absoluteString,
                      "expected": plan.text, "author": author, "typography": typography, "hostStyles": g, "bridgeStyles": j,
-                     "asset": BundledWebAsset.katexCSS.url.absoluteString, "keys": DedicatedContentPlan.fontKeys]
+                     "asset": BundledWebAsset.katexCSS.url.absoluteString, "keys": DedicatedContentPlan.fontKeys,
+                     "offscreenFixture": true]
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let local = SyntheticDocument(page: page, html: html)
@@ -148,16 +149,49 @@ final class StyleOrderSyntheticPage {
 final class StyleOrderSyntheticTests: XCTestCase {
     private static let geometryCheck = """
         const checkGeometry = ({length, selectionRects, characterRects, width, height, sameRange}) => {
-            const rows = selectionRects.filter(r => r.width > 0 && r.height > 0);
+            const area = r => r.width > 0 && r.height > 0;
+            const visible = r => r.left >= 0 && r.right <= width && r.top >= 0 && r.bottom <= height;
+            const rows = selectionRects.filter(area);
+            const atWrapBoundary = (marker, character, index) => {
+                if (!(marker.width === 0 && marker.left === marker.right && marker.height > 0 && visible(marker)))
+                    return false;
+                for (const move of [-1, 1]) {
+                    const nearby = index + move;
+                    if (nearby < 0 || nearby >= length) continue;
+                    const adjacentRects = characterRects(nearby);
+                    if (adjacentRects.length !== 1 || !area(adjacentRects[0]) || !visible(adjacentRects[0])) continue;
+                    const adjacent = adjacentRects[0];
+                    const earlier = move < 0;
+                    const edge = earlier ? "right" : "left";
+                    if ((earlier ? adjacent.top < character.top : adjacent.top > character.top) &&
+                        marker.top === adjacent.top && marker.bottom === adjacent.bottom &&
+                        marker.left === adjacent[edge] &&
+                        rows.some(row => row.top === marker.top && row.bottom === marker.bottom && row[edge] === marker.left))
+                        return true;
+                }
+                return false;
+            };
             let first, previous;
+            let normalizedBoundaries = 0;
             for (let i = 0; i < length; ++i) {
                 const rects = characterRects(i);
-                if (rects.length !== 1)
-                    return { condition: "characterRectCount", index: String(i), count: String(rects.length) };
-                const r = rects[0];
-                if (!(r.width > 0 && r.height > 0)) return { condition: "characterArea", index: String(i) };
-                if (!(r.left >= 0 && r.right <= width && r.top >= 0 && r.bottom <= height))
-                    return { condition: "characterVisibility", index: String(i) };
+                let r;
+                if (rects.length === 1) {
+                    r = rects[0];
+                } else {
+                    const effective = rects.filter(area);
+                    const markers = rects.filter(rect => rect.width === 0 && rect.height > 0);
+                    if (rects.length !== 2 || effective.length !== 1 || markers.length !== 1 ||
+                        !atWrapBoundary(markers[0], effective[0], i)) {
+                        return { condition: "characterRectCount", index: String(i), count: String(rects.length),
+                            positive: String(effective.length), zeroWidth: String(markers.length),
+                            outside: String(rects.filter(rect => !visible(rect)).length) };
+                    }
+                    r = effective[0];
+                    ++normalizedBoundaries;
+                }
+                if (!area(r)) return { condition: "characterArea", index: String(i) };
+                if (!visible(r)) return { condition: "characterVisibility", index: String(i) };
                 if (previous && r.top < previous.top) return { condition: "characterLineOrder", index: String(i) };
                 if (previous && r.top === previous.top && r.left < previous.left)
                     return { condition: "characterHorizontalOrder", index: String(i) };
@@ -169,7 +203,7 @@ final class StyleOrderSyntheticTests: XCTestCase {
             if (previous?.top !== rows.at(-1)?.top) return { condition: "lastSelectionLine" };
             if (!(first.top < previous.top)) return { condition: "endpointLineOrder" };
             if (!sameRange()) return { condition: "rangeIdentity" };
-            return { condition: "ok" };
+            return { condition: "ok", normalizedBoundaries: String(normalizedBoundaries) };
         };
         """
 
@@ -198,7 +232,9 @@ final class StyleOrderSyntheticTests: XCTestCase {
                 let condition = measured?["condition"] ?? "measurementShape"
                 let index = measured?["index"] ?? "none"
                 let count = measured?["count"] ?? "none"
-                XCTAssertEqual(condition, "ok", "\(fixture.label) geometry characterIndex=\(index) count=\(count)")
+                let geometryDetail = ["positive", "zeroWidth", "outside"]
+                    .compactMap { key in measured?[key].map { "\(key)=\($0)" } }.joined(separator: " ")
+                XCTAssertEqual(condition, "ok", "\(fixture.label) geometry characterIndex=\(index) count=\(count) \(geometryDetail)")
                 _ = try fixture.call("window.__md2TestCopy.target.parentNode.prepend(document.createTextNode('x')); return true;", [:])
                 XCTAssertTrue(try fixture.proof("audit") == nil, "\(fixture.label) changed paragraph")
                 _ = try fixture.call("window.__md2TestCopy.target.previousSibling.remove(); return true;", [:])
@@ -217,7 +253,7 @@ final class StyleOrderSyntheticTests: XCTestCase {
                     _ = try fixture.call(setup + restore + "; return true;", [:])
                     XCTAssertTrue(try fixture.proof("audit") == accepted, "\(fixture.label) restoredExample=\(example)")
                 }
-                print("MD2_621_AUTOLINK \(fixture.label) geometry=\(condition) rejectionChecks=\(1 + mutations.count)")
+                print("MD2_621_AUTOLINK \(fixture.label) geometry=\(condition) rejectionChecks=\(1 + mutations.count) normalizedBoundaries=\(measured?["normalizedBoundaries"] ?? "none")")
             }
         }
     }
@@ -289,14 +325,27 @@ final class StyleOrderSyntheticTests: XCTestCase {
                 return { left, top, right: left + 2, bottom: top + 10, width: 2, height: 10 };
             };
             const valid = {
-                length: 85, selectionRects: [rect(0), rect(40)], width: 420, height: 650,
+                length: 85, width: 420, height: 650,
+                selectionRects: [{...rect(0), right: rect(39).right}, {...rect(40), right: rect(84).right}],
                 characterRects: i => [rect(i)], sameRange: () => true
             };
             const run = changes => checkGeometry({...valid, ...changes}).condition;
             const replace = (index, rects) => i => i === index ? rects : [rect(i)];
+            const marker = (adjacent, edge) => ({...adjacent, left: adjacent[edge], right: adjacent[edge], width: 0});
+            const before = marker(rect(39), "right"), after = marker(rect(40), "left");
+            const withBoundary = (i, rects) => {
+                const result = checkGeometry({...valid, characterRects: replace(i, rects)});
+                return result.condition + ":" + result.normalizedBoundaries;
+            };
             return {
                 valid: run({}),
                 rectCount: run({characterRects: replace(4, [rect(4), rect(4)])}),
+                previousLineBoundary: withBoundary(40, [before, rect(40)]),
+                nextLineBoundary: withBoundary(39, [rect(39), after]),
+                sameLineMarker: run({characterRects: replace(4, [rect(4), marker(rect(3), "right")])}),
+                misplacedMarker: run({characterRects: replace(40, [rect(40), {...before, left: 1, right: 1}])}),
+                invisibleMarker: run({characterRects: replace(40, [rect(40), {...before, left: 421, right: 421}])}),
+                noEffectiveRect: run({characterRects: replace(40, [before, after])}),
                 area: run({characterRects: replace(4, [{...rect(4), width: 0}])}),
                 visibility: run({characterRects: replace(4, [{...rect(4), right: 421}])}),
                 lineOrder: run({characterRects: replace(41, [rect(0)])}),
@@ -310,6 +359,9 @@ final class StyleOrderSyntheticTests: XCTestCase {
             """, [:]) as? [String: String]
         let expected: [String: String] = [
             "valid": "ok", "rectCount": "characterRectCount", "area": "characterArea",
+            "previousLineBoundary": "ok:1", "nextLineBoundary": "ok:1",
+            "sameLineMarker": "characterRectCount", "misplacedMarker": "characterRectCount",
+            "invisibleMarker": "characterRectCount", "noEffectiveRect": "characterRectCount",
             "visibility": "characterVisibility", "lineOrder": "characterLineOrder",
             "horizontalOrder": "characterHorizontalOrder", "length": "textLength",
             "firstLine": "firstSelectionLine", "lastLine": "lastSelectionLine",

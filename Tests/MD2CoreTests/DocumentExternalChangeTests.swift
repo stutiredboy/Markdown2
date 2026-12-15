@@ -1,3 +1,4 @@
+import Combine
 import Darwin
 import Foundation
 import MD2Core
@@ -34,6 +35,46 @@ private func waitUntil(
         try? await Task.sleep(nanoseconds: 30_000_000)
     }
     return condition()
+}
+
+/// Observe the request before the edit enqueues the real autosave. Keep the
+/// original timeout and require the published request to be the current draft's.
+@MainActor
+private func observeEncodingRequest(
+    in store: DocumentStore, after change: () throws -> Void
+) async throws -> DocumentStore.EncodingConversionRequest {
+    let previous = store.encodingConversionRequest?.id
+    let (requests, continuation) = AsyncStream.makeStream(of: UUID.self, bufferingPolicy: .bufferingNewest(1))
+    let observation = store.$encodingConversionRequest.sink { request in
+        if let request, request.id != previous { continuation.yield(request.id) }
+    }
+    defer {
+        observation.cancel()
+        continuation.finish()
+    }
+    try change()
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(15))
+    let received = await withTaskGroup(of: UUID?.self) { group in
+        group.addTask {
+            var iterator = requests.makeAsyncIterator()
+            return await iterator.next()
+        }
+        group.addTask {
+            try? await clock.sleep(until: deadline)
+            return nil
+        }
+        let first = await group.next() ?? nil
+        group.cancelAll()
+        return first
+    }
+    let id = try #require(received, """
+        No new autosave encoding request. dirty=\(store.isDirty) conflict=\(store.hasExternalConflict) \
+        backingMissing=\(store.backingFileMissing) executing=\(store.autosaveExecutionID != nil)
+        """)
+    let current = try #require(store.encodingConversionRequest)
+    try #require(current.id == id)
+    return current
 }
 
 @MainActor
@@ -346,6 +387,7 @@ struct DocumentExternalChangeTests {
                                   autosaveDelay: 0.04, recoveryDelay: 30)
         defer { store.closeDocument(discardRecovery: true) }
         store.open(url)
+        try #require(store.fileFormat.encoding == .gbk)
         let view = store.editorSession.loadTextView(text: store.text)
         store.undoManager.groupsByEvent = false
         func edit(to text: String) throws {
@@ -353,17 +395,13 @@ struct DocumentExternalChangeTests {
             defer { store.undoManager.endUndoGrouping() }
             try #require(store.editorSession.applyUndoableEdit(changing: store.text, to: text))
         }
-        try edit(to: "周报🚀")
-        try #require(await waitUntil(timeout: 15) { store.encodingConversionRequest != nil })
-        let requestA = try #require(store.encodingConversionRequest)
+        let requestA = try await observeEncodingRequest(in: store) { try edit(to: "周报🚀") }
 
         var expectedDisk = original
         var requestB: DocumentStore.EncodingConversionRequest?
         switch boundary {
         case .edited:
-            try edit(to: "周报🚀 B")
-            try #require(await waitUntil(timeout: 15) { store.encodingConversionRequest != nil })
-            let next: DocumentStore.EncodingConversionRequest = try #require(store.encodingConversionRequest)
+            let next = try await observeEncodingRequest(in: store) { try edit(to: "周报🚀 B") }
             requestB = next
             #expect(next.id != requestA.id)
         case .reloaded:
@@ -383,9 +421,7 @@ struct DocumentExternalChangeTests {
         case .restored:
             #expect(store.persistRecoveryNow())
             let snapshot = try #require(recovery.load().first)
-            store.restore(snapshot)
-            try #require(await waitUntil(timeout: 15) { store.encodingConversionRequest != nil })
-            let next: DocumentStore.EncodingConversionRequest = try #require(store.encodingConversionRequest)
+            let next = try await observeEncodingRequest(in: store) { store.restore(snapshot) }
             requestB = next
             #expect(next.id != requestA.id)
         }
@@ -422,20 +458,25 @@ struct DocumentExternalChangeTests {
         let draft = "周报🚀"
         try original.write(to: url)
         let recovery = DocumentRecoveryRepository(directory: directory.appendingPathComponent("drafts"))
+        var manualConfirmations = 0
         let store = DocumentStore(fileWatcherFactory: { FakeFileWatcher() }, recoveryRepository: recovery,
-                                  autosaveDelay: automatic ? 0.04 : 30, confirmEncodingConversion: { _ in true })
+                                  autosaveDelay: automatic ? 0.04 : 30, confirmEncodingConversion: { _ in
+                                      manualConfirmations += 1
+                                      return true
+                                  })
         defer { store.closeDocument(discardRecovery: true) }
         store.open(url)
+        try #require(store.fileFormat.encoding == .gbk)
         let before = try DocumentFileFingerprint.read(at: url)
         store.copySaveIO.writeTemporary = { _, _ in throw POSIXError(.ENOSPC) }
-        store.text = draft
         if automatic {
-            try #require(await waitUntil(timeout: 15) { store.encodingConversionRequest != nil })
-            let request = try #require(store.encodingConversionRequest)
+            let request = try await observeEncodingRequest(in: store) { store.text = draft }
             store.resolveEncodingConversion(requestID: request.id, convertToUTF8: true)
         } else {
+            store.text = draft
             #expect(!store.save())
         }
+        #expect(manualConfirmations == (automatic ? 0 : 1))
         #expect(store.isDirty && store.encodingConversionRequest == nil)
         let snapshot = try #require(recovery.load().first)
         #expect(store.fileFormat.encoding == (automatic ? .utf8 : .gbk))

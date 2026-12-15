@@ -3,8 +3,57 @@ import Foundation
 /// Run in the existing page world so the saved Range can be compared by identity.
 /// The second construction below only uses current DOM/CSSOM, never W or H bytes.
 enum PreviewCopyDOM {
-    static let probe = #"""
+    // These rules apply only to the offscreen fixture model. The native copy
+    // probe and the clipboard byte comparator continue to use raw bytes.
+    static let fixtureSerialization = #"""
+    const fixedCodeFonts = ["SF Mono", "Menlo", "Consolas", "monospace"];
+    const fixedCodeFamily = fixedCodeFonts.join(", ");
+    const namedFont = (token, name) => token === name || token === '"' + name + '"' || token === "'" + name + "'";
+    const sameCodeFamily = value => {
+        const tokens = value.split(",").map(token => token.trim());
+        return tokens.length === fixedCodeFonts.length && tokens.every((token, i) =>
+            i === fixedCodeFonts.length - 1 ? token === fixedCodeFonts[i] : namedFont(token, fixedCodeFonts[i]));
+    };
+    const codeFamilyShape = value => value.split(",").map(token => {
+        const family = token.trim();
+        return fixedCodeFonts.slice(0, -1).find(name => namedFont(family, name))?.replaceAll(" ", "")
+            ?? (family === "monospace" ? "genericMonospace" : "other");
+    }).slice(0, 6).join(",");
+    const fixtureMarkup = (html, {code, computed, inline, independent}) => {
+        if (computed.length !== 2 || inline.length !== 2 || independent.length !== 2 ||
+            !computed.every(value => value === "2")) return null;
+        const styleStart = html.indexOf(' style="');
+        const begin = styleStart + ' style="'.length;
+        const end = html.indexOf('"', begin);
+        if (styleStart < 0 || end < 0) return null;
+        let style = html.slice(begin, end);
+        if (code) {
+            const declaration = /(^|; )font-family: ((?:&quot;|&#39;|[^;])+);/.exec(style);
+            if (!declaration ||
+                !sameCodeFamily(declaration[2].replaceAll("&quot;", '"').replaceAll("&#39;", "'"))) return null;
+            const canonical = declaration[1] + "font-family: " + fixedCodeFamily + ";";
+            style = style.slice(0, declaration.index) + canonical + style.slice(declaration.index + declaration[0].length);
+        }
+        if (inline.every(value => value === "2")) return html.slice(0, begin) + style + html.slice(end);
+        // The two fixed defaults can be serialized as absent only if a
+        // separate CSS declaration also refuses each known valid value.
+        if (!inline.every(value => value === "") || !independent.every(value => value === "") ||
+            /(?:^|; )\s*(?:orphans|widows)\s*:/.test(style)) return null;
+        for (const [before, property, after] of [
+            ["letter-spacing: normal;", "orphans", "text-align:"],
+            ["white-space: normal;", "widows", "word-spacing:"]
+        ]) {
+            const parts = style.split(before + " " + after);
+            if (parts.length !== 2) return null;
+            style = parts[0] + before + " " + property + ": 2; " + after + parts[1];
+        }
+        return html.slice(0, begin) + style + html.slice(end);
+    };
+    """#
+
+    static let probe = fixtureSerialization + "\n" + #"""
     const detailed = typeof diagnoseDetails === "boolean" && diagnoseDetails;
+    const fixture = typeof offscreenFixture === "boolean" && offscreenFixture;
     const failure = (phase, predicate) => {
         if (typeof diagnose !== "boolean" || !diagnose) return null;
         return detailed && predicate ? { failure: phase, predicate } : { failure: phase };
@@ -119,7 +168,8 @@ enum PreviewCopyDOM {
     if (bc.backgroundColor !== paper) return failure("computed", "bodyBackgroundColor");
     if (rc.backgroundColor !== paper) return failure("computed", "rootBackgroundColor");
     if (tc.color !== (isLink ? accent : ink)) return failure("computed", "targetColor");
-    if (tc.fontFamily !== (isCode ? mono : system)) return failure("computed", "targetFontFamily");
+    if (tc.fontFamily !== (isCode ? mono : system) && !(fixture && isCode && sameCodeFamily(tc.fontFamily)))
+        return failure("computed", fixture && isCode ? "targetFontFamily:" + codeFamilyShape(tc.fontFamily) : "targetFontFamily");
     if (tc.fontSize !== (isCode ? "14.4px" : "16px")) return failure("computed", "targetFontSize");
     if (tc.textDecorationLine !== "none") return failure("computed", "targetTextDecoration");
     if (tc.webkitTextFillColor !== tc.color) return failure("computed", "targetTextFillColor");
@@ -179,6 +229,22 @@ enum PreviewCopyDOM {
         out.style.setProperty("float", "none");
     }
     out.textContent = range.toString();
+    let modelHTML = out.outerHTML;
+    if (fixture) {
+        const fragmentKeys = ["orphans", "widows"];
+        const computedCounts = fragmentKeys.map(key => computed.getPropertyValue(key));
+        if (!computedCounts.every(value => value === "2"))
+            return failure("computed", "fragmentationDefaults");
+        const reference = document.createElement("span").style;
+        fragmentKeys.forEach(key => reference.setProperty(key, "2"));
+        modelHTML = fixtureMarkup(modelHTML, {
+            code: isCode,
+            computed: computedCounts,
+            inline: fragmentKeys.map(key => out.style.getPropertyValue(key)),
+            independent: fragmentKeys.map(key => reference.getPropertyValue(key))
+        });
+        if (modelHTML === null) return failure("html", "fixtureSerialization");
+    }
     const mode = typeof binding === "string" ? binding : "audit";
     if (mode === "pin") {
         if (window.__md2HostStyleProof || saved.range !== range) return failure("sheetIdentity");
@@ -215,7 +281,7 @@ enum PreviewCopyDOM {
     } else if (mode !== "audit") {
         return failure("sheetIdentity");
     }
-    const proof = { theme: dark ? "dark" : "light", h: out.outerHTML, order: cssOrder };
+    const proof = { theme: dark ? "dark" : "light", h: modelHTML, order: cssOrder };
     if (detailed) {
         proof.computedEmpty = keys.filter(key => computed.getPropertyValue(key) === "").join(",");
         proof.styleEmpty = keys.filter(key => out.style.getPropertyValue(key) === "").join(",");

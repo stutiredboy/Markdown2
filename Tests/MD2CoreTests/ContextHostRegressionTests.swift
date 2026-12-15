@@ -90,7 +90,7 @@ final class ContextHostRegressionTests: XCTestCase {
             "selector": sample.selector, "sample": sample.rawValue, "page": page.absoluteString,
             "expected": plan.text, "author": author, "keys": DedicatedContentPlan.fontKeys,
             "typography": settings.previewCSS, "asset": BundledWebAsset.katexCSS.url.absoluteString,
-            "hostStyles": styles, "bridgeStyles": bridge
+            "hostStyles": styles, "bridgeStyles": bridge, "offscreenFixture": true
         ]
         func inspect(_ binding: String, _ changes: [String: Any] = [:]) throws -> Any {
             let input = args.merging(["binding": binding]) { _, next in next }
