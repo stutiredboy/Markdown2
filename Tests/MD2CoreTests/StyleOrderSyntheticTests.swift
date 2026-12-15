@@ -246,7 +246,7 @@ final class StyleOrderSyntheticPage {
 @MainActor
 final class StyleOrderSyntheticTests: XCTestCase {
     private static let geometryCheck = """
-        const checkGeometry = ({length, selectionRects, characterRects, width, height, sameRange}) => {
+        const checkGeometry = ({length, selectionRects, characterRects, caretRects, width, height, sameRange}) => {
             const area = r => r.width > 0 && r.height > 0;
             const visible = r => r.left >= 0 && r.right <= width && r.top >= 0 && r.bottom <= height;
             const rows = selectionRects.filter(area);
@@ -279,6 +279,19 @@ final class StyleOrderSyntheticTests: XCTestCase {
                     details[side] = "line:" + Number(line) + ",top:" + Number(top) + ",bottom:" + Number(bottom) +
                         ",characterEdge:" + Number(characterEdge) + ",rowBounds:" + rowBounds.length +
                         ",selectionEdge:" + Number(selectionEdge);
+                    if (line && top && bottom) {
+                        details[side + "Offsets"] = "character:" + String(marker.left - adjacent[edge]) +
+                            ",selectionLeft:" + rowBounds.map(row => marker.left - row.left).join("/") +
+                            ",selectionRight:" + rowBounds.map(row => marker.left - row.right).join("/");
+                    }
+                }
+                if (caretRects) {
+                    const endpoint = offset => {
+                        const rects = caretRects(offset);
+                        const onRow = rects.filter(r => r.top === marker.top && r.bottom === marker.bottom);
+                        return rects.length + ":" + onRow.map(r => marker.left - r.left).join("/");
+                    };
+                    details.markerOffsets = "start:" + endpoint(index) + ",end:" + endpoint(index + 1);
                 }
                 return {matched: false, ...details};
             };
@@ -322,7 +335,8 @@ final class StyleOrderSyntheticTests: XCTestCase {
 
     private static func boundaryDetail(_ measurement: [String: String]) -> String {
         ["condition", "index", "count", "positive", "zeroWidth", "outside", "markerShape",
-         "previousBoundary", "nextBoundary", "normalizedBoundaries"]
+         "previousBoundary", "nextBoundary", "previousBoundaryOffsets", "nextBoundaryOffsets",
+         "markerOffsets", "normalizedBoundaries"]
             .compactMap { name in measurement[name].map { "\(name)=\($0)" } }.joined(separator: " ")
     }
 
@@ -335,6 +349,11 @@ final class StyleOrderSyntheticTests: XCTestCase {
                     const part = new Range();
                     part.setStart(text, i); part.setEnd(text, i + 1);
                     return [...part.getClientRects()];
+                },
+                caretRects: i => {
+                    const caret = new Range();
+                    caret.setStart(text, i); caret.collapse(true);
+                    return [...caret.getClientRects()];
                 },
                 sameRange: () => {
                     const selection = getSelection();
@@ -411,14 +430,8 @@ final class StyleOrderSyntheticTests: XCTestCase {
 
     func testFragmentationEvidenceCannotFollowAnOverrideOrAReferenceSwap() throws {
         let page = URL(string: "md2-doc://document/AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA/index.html")!
+        try checkInlineFragmentationOverride(page)
         let cases: [(String, String)] = [
-            ("inline", """
-                const node = document.querySelector("main"), previous = node.getAttribute("style");
-                node.style.setProperty("orphans", current, "important");
-                const attempted = getComputedStyle(node).orphans === current;
-                if (previous === null) node.removeAttribute("style"); else node.setAttribute("style", previous);
-                return attempted;
-                """),
             ("source", """
                 const owner = document.querySelector("head>style"), previous = owner.textContent;
                 owner.textContent += "html{widows:" + current + " !important}";
@@ -492,7 +505,71 @@ final class StyleOrderSyntheticTests: XCTestCase {
             return getComputedStyle(node).orphans === initial;
             """, ["initial": initial]) as? Bool == true)
         XCTAssertTrue(try unpinned.proof("pin") == nil)
-        print("MD2_OFFSCREEN_OBSERVATION model=\(fixture.validation.reference.rawValue) latentRejected=\(cases.count + 1) sameValueRejected=1")
+        print("MD2_OFFSCREEN_OBSERVATION model=\(fixture.validation.reference.rawValue) nonInlineCases=\(cases.count + 1) sameValueCheck=1")
+    }
+
+    private func checkInlineFragmentationOverride(_ page: URL) throws {
+        for path in ["cssom", "authored", "discardedCSSOM", "discarded"] {
+            let fixture = try StyleOrderSyntheticPage(.bare, .light, order: "gj", page: page)
+            let pin = try XCTUnwrap(fixture.proof("pin"), path)
+            XCTAssertTrue(try fixture.proof("check") == pin, path)
+            let current = fixture.validation.reference == .auto ? "auto" : "2"
+            let evidence = try XCTUnwrap(try fixture.call("""
+                const node = document.querySelector("main"), scratch = document.createElement("main");
+                const baseline = node.getAttribute("style");
+                const before = getComputedStyle(node).orphans;
+                const useCSSOM = path === "cssom" || path === "discardedCSSOM";
+                const value = path.startsWith("discarded") ? "md2-invalid-fragment" : current;
+                const authored = "orphans: " + value + " !important";
+                const write = element => {
+                    if (useCSSOM) element.style.setProperty("orphans", value, "important");
+                    else element.setAttribute("style", authored);
+                };
+                write(scratch);
+                const retained = scratch.style.getPropertyValue("orphans") === value &&
+                    scratch.style.getPropertyPriority("orphans") === "important";
+                const dropped = scratch.style.getPropertyValue("orphans") === "" &&
+                    scratch.style.getPropertyPriority("orphans") === "";
+                const observer = new MutationObserver(() => {});
+                observer.observe(node, {attributes: true, attributeOldValue: true, attributeFilter: ["style"]});
+                write(node);
+                const written = node.getAttribute("style");
+                const matchesScratch = written === scratch.getAttribute("style") &&
+                    node.style.getPropertyValue("orphans") === scratch.style.getPropertyValue("orphans") &&
+                    node.style.getPropertyPriority("orphans") === scratch.style.getPropertyPriority("orphans");
+                const sameComputed = getComputedStyle(node).orphans === current;
+                if (written !== baseline) {
+                    if (baseline === null) node.removeAttribute("style"); else node.setAttribute("style", baseline);
+                }
+                const records = observer.takeRecords();
+                observer.disconnect();
+                return {
+                    precise: baseline === null && before === current && sameComputed && matchesScratch &&
+                        retained !== dropped && node.getAttribute("style") === baseline &&
+                        (written === baseline ? records.length === 0 :
+                         records.length === 2 && records[0].oldValue === baseline && records[1].oldValue === written),
+                    retained, dropped, changed: written !== baseline,
+                    rawAuthored: written === authored
+                };
+                """, ["current": current, "path": path]) as? [String: Bool], path)
+            _ = try XCTUnwrap(evidence["precise"] == true ? true : nil, path)
+            let changed = try XCTUnwrap(evidence["changed"], path)
+            let retained = try XCTUnwrap(evidence["retained"], path)
+            if path == "cssom" || path == "discardedCSSOM" {
+                if retained { XCTAssertTrue(changed, path) }
+            } else {
+                XCTAssertTrue(changed && evidence["rawAuthored"] == true, path)
+            }
+            if path.hasPrefix("discarded") { XCTAssertTrue(evidence["dropped"] == true, path) }
+            // Audit sees the restored DOM. The first bound check must still
+            // reject a recorded mutation, and must still accept a CSSOM no-op.
+            XCTAssertTrue(try fixture.proof("audit") == pin, path)
+            let checked = try fixture.proof("check")
+            XCTAssertTrue(changed ? checked == nil : checked == pin, path)
+            XCTAssertTrue(try fixture.proof("pin") == nil, path)
+            print("MD2_OFFSCREEN_INLINE model=\(fixture.validation.reference.rawValue) path=\(path) "
+                + "retained=\(retained) mutated=\(changed) boundRejected=\(checked == nil)")
+        }
     }
 
     func testFixedHTMLDifferenceNamesTheFirstChangeWithoutPrintingValues() throws {
@@ -543,7 +620,8 @@ final class StyleOrderSyntheticTests: XCTestCase {
                 return result.condition + ":" + result.normalizedBoundaries;
             };
             const offEdge = {...before, left: 1, right: 1};
-            const wrongEdge = checkGeometry({...valid, characterRects: replace(40, [rect(40), offEdge])});
+            const wrongEdge = checkGeometry({...valid, characterRects: replace(40, [rect(40), offEdge]),
+                caretRects: i => i === 40 ? [before, after] : [after]});
             const wrongNeighbors = checkGeometry({...valid, characterRects: i => {
                 if (i === 40) return [rect(40), offEdge];
                 if (i === 41) return [rect(41), rect(41)];
@@ -557,6 +635,8 @@ final class StyleOrderSyntheticTests: XCTestCase {
                 sameLineMarker: run({characterRects: replace(4, [rect(4), marker(rect(3), "right")])}),
                 misplacedMarker: wrongEdge.condition,
                 wrongEdgeEvidence: wrongEdge.previousBoundary,
+                wrongEdgeOffsets: wrongEdge.previousBoundaryOffsets,
+                wrongCaretOffsets: wrongEdge.markerOffsets,
                 duplicateNeighborEvidence: wrongNeighbors.nextBoundary,
                 invisibleMarker: run({characterRects: replace(40, [rect(40), {...before, left: 421, right: 421}])}),
                 noEffectiveRect: run({characterRects: replace(40, [before, after])}),
@@ -576,6 +656,8 @@ final class StyleOrderSyntheticTests: XCTestCase {
             "previousLineBoundary": "ok:1", "nextLineBoundary": "ok:1",
             "sameLineMarker": "characterRectCount", "misplacedMarker": "characterRectCount",
             "wrongEdgeEvidence": "line:1,top:1,bottom:1,characterEdge:0,rowBounds:1,selectionEdge:0",
+            "wrongEdgeOffsets": "character:-79,selectionLeft:1,selectionRight:-79",
+            "wrongCaretOffsets": "start:2:-79,end:1:",
             "duplicateNeighborEvidence": "neighborCount:2,effective:2",
             "invisibleMarker": "characterRectCount", "noEffectiveRect": "characterRectCount",
             "visibility": "characterVisibility", "lineOrder": "characterLineOrder",

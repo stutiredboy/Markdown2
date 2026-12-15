@@ -49,6 +49,7 @@ final class PreviewFootnoteGUITests: XCTestCase {
                 const main = document.querySelector('main');
                 window.__md2FootnoteDiagnostic = {
                     body: document.body.textContent, main: main?.innerText, mainText: main?.textContent,
+                    blocks: Array.from(main?.children ?? [], node => [node, node.innerText]),
                     definitions: [...document.querySelectorAll('section.footnotes li')]
                 };
                 return document.body.innerText;
@@ -64,23 +65,35 @@ final class PreviewFootnoteGUITests: XCTestCase {
                 const previous = window.__md2FootnoteDiagnostic;
                 delete window.__md2FootnoteDiagnostic;
                 const main = document.querySelector('main');
+                const blocks = Array.from(main?.children ?? []);
                 const definitions = [...document.querySelectorAll('section.footnotes li')];
+                const sameBlocks = blocks.length === previous.blocks.length &&
+                    blocks.every((node, i) => node === previous.blocks[i][0]);
+                const firstBlockDiff = sameBlocks
+                    ? blocks.findIndex((node, i) => node.innerText !== previous.blocks[i][1]) : -1;
+                const beforeBlock = previous.blocks[firstBlockDiff]?.[1];
+                const afterBlock = blocks[firstBlockDiff]?.innerText;
                 return {body: document.body.innerText,
                     rawBodyMatches: document.body.textContent === previous.body,
                     mainMatches: main?.innerText === previous.main,
                     rawMainMatches: main?.textContent === previous.mainText,
+                    sameBlocks, firstBlockDiff,
+                    blockLengthDelta: typeof beforeBlock === 'string' && typeof afterBlock === 'string'
+                        ? afterBlock.length - beforeBlock.length : 0,
                     definitionsMatch: definitions.length === previous.definitions.length &&
                         definitions.every((node, i) => node === previous.definitions[i]),
                     definitionCount: definitions.length};
             })()
             """, web) as? [String: Any]
         let visibleBody = after?["body"] as? String
-        let comparison = ["rawBodyMatches", "mainMatches", "rawMainMatches", "definitionsMatch"].map { key in
+        let comparison = ["rawBodyMatches", "mainMatches", "rawMainMatches", "sameBlocks", "definitionsMatch"].map { key in
             "\(key)=\((after?[key] as? Bool).map(String.init) ?? "unavailable")"
         }.joined(separator: " ")
         XCTAssertTrue(visibleBody == before,
                       "MD2_FOOTNOTE_TEXT \(FootnoteTextObservation.difference(before: before, after: visibleBody)) "
-                      + "\(comparison) definitionCount=\(after?["definitionCount"] as? Int ?? 0)")
+                      + "\(comparison) definitionCount=\(after?["definitionCount"] as? Int ?? 0) "
+                      + "firstBlockDiff=\(after?["firstBlockDiff"] as? Int ?? -1) "
+                      + "blockLengthDelta=\(after?["blockLengthDelta"] as? Int ?? 0)")
         XCTAssertEqual(try h.js("scrollY", web) as? Double, 0)
         XCTAssertEqual(try h.js("document.elementFromPoint(\(point.x), \(point.y)) === \(second)", web) as? Bool, true)
 
@@ -123,17 +136,25 @@ final class PreviewFootnoteGUITests: XCTestCase {
                         backgroundColor: style.backgroundColor === getComputedStyle(document.body).backgroundColor,
                         ellipsis: tip.getAttribute('aria-label').endsWith('…'),
                         noHorizontalOverflow: document.documentElement.scrollWidth === innerWidth,
-                        viewport: [document.documentElement.clientWidth, innerWidth, document.documentElement.scrollWidth]
+                        viewport: [document.documentElement.clientWidth, innerWidth, document.documentElement.scrollWidth],
+                        verticalOverflow: document.documentElement.scrollHeight > document.documentElement.clientHeight
                     };
                 })()
                 """, web) as? [String: Any]
             let fields = ["leftInset", "rightInset", "bottomInset", "belowReference", "minimumHeight",
                           "textColor", "backgroundColor", "ellipsis", "noHorizontalOverflow"]
             let missing = fields.filter { valid?[$0] as? Bool != true }
-            let unchangedWidth = before.map { $0 == valid?["viewport"] as? [Int] } ?? false
+            let after = valid?["viewport"] as? [Int]
+            let unchangedWidth = before.map { $0 == after } ?? false
+            let deltas = after.flatMap { sizes in
+                sizes.count == 3 ? "innerMinusClient=\(sizes[1] - sizes[0]) scrollMinusClient=\(sizes[2] - sizes[0]) "
+                    + "scrollMinusInner=\(sizes[2] - sizes[1])" : nil
+            } ?? "viewportDeltas=unavailable"
             let theme = appearance == .aqua ? "light" : "dark"
             XCTAssertTrue(missing.isEmpty,
-                          "MD2_FOOTNOTE_LAYOUT theme=\(theme) failed=\(missing.joined(separator: ",")) unchangedWidth=\(unchangedWidth)")
+                          "MD2_FOOTNOTE_LAYOUT theme=\(theme) failed=\(missing.joined(separator: ",")) "
+                          + "unchangedWidth=\(unchangedWidth) \(deltas) "
+                          + "verticalOverflow=\((valid?["verticalOverflow"] as? Bool).map(String.init) ?? "unavailable")")
             try capture("footnote-\(appearance.rawValue)", web)
             let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: h.window.windowNumber, context: nil,

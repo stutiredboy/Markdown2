@@ -396,13 +396,7 @@ final class PreviewScrollTrackProbe {
         let expectsDocumentStart = trial.role == .witness && trial.input.markdown == nil
         let witnessIsValid = witnesses.count == (expectsDocumentStart ? 1 : 0)
             && witnesses.allSatisfy { $0.injectionTime == .atDocumentStart && $0.isForMainFrameOnly }
-        let registered = configured.filter { $0.source != observer }.enumerated().map { index, entry in
-            // The reviewed diagram bootstrap differs only in its two localized
-            // labels. Verify either real generated version before comparing.
-            let localizedViewer = index == 2 && entry.source == PreviewMermaidViewer.script(language: .english)
-            let source = localizedViewer ? PreviewMermaidViewer.script(language: .zhHans) : entry.source
-            return [String(index), String(entry.injectionTime.rawValue), entry.isForMainFrameOnly ? "main" : "all", source]
-        }
+        let registered = PreviewScrollTrackGroup.nativeRegistration(configured.filter { $0.source != observer })
         let dom = PreviewScrollTrackGroup.digest(Data(rendered.utf8))
         let native = PreviewScrollTrackGroup.digest(try JSONEncoder().encode(registered))
         let expected = trial.input.reviewedInventory
@@ -587,12 +581,20 @@ final class PreviewScrollTrackProbe {
         let proof = page?["proof"] as? [String: Any]
         let events = proof?["events"] as? [Int]
         let eventCounts = events.flatMap { $0.count == 7 ? $0.map(String.init).joined(separator: ",") : nil }
+        let scrollEndAPI = (page?["scrollEndAPI"] as? [Bool]).flatMap {
+            $0.count == 3 ? $0.map { $0 ? "1" : "0" }.joined(separator: ",") : nil
+        }
+        let scrollEndTargets = (proof?["scrollEndTargets"] as? [Int]).flatMap {
+            $0.count == 4 ? $0.map(String.init).joined(separator: ",") : nil
+        }
         let target = (page?["lastDown"] as? [Any]).flatMap { $0.count > 2 ? $0[2] as? String : nil }
         let targetTag = target.map { ["BUTTON", "MAIN", "BODY", "HTML"].contains($0) ? $0 : "other" } ?? "none"
         sampleDetails = "displayTick=\(tick) displayAdvance=\(display.count - tick) visible=\(visible) "
             + "ready=\(page?["ready"] as? String == "complete") lastDownTag=\(targetTag) "
             + "downs=\(page?["downs"] as? Int ?? 0) webFrames=\(page?["frames"] as? Int ?? 0) "
             + "eventCounts=\(eventCounts ?? "notAvailable") "
+            + "scrollEndAPIDocWindowElement=\(scrollEndAPI ?? "notAvailable") "
+            + "scrollEndTargetDocWindowOtherUntrusted=\(scrollEndTargets ?? "notAvailable") "
             + "invalidEvents=\((proof?["invalid"] as? Int).map(String.init) ?? "notAvailable")"
         guard window.isVisible, window.windowNumber == windowNumber, web.window === window, !web.isLoading,
               window.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber == screenNumber,
@@ -681,6 +683,8 @@ final class PreviewScrollTrackProbe {
           let trial = null;
           const kinds = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'scroll', 'scrollend'];
           const counts = kinds.map(() => 0), coordinates = [];
+          const scrollEndAPI = [document, window, document.documentElement].map(target => 'onscrollend' in target);
+          const scrollEndTargets = [0, 0, 0, 0];
           let invalid = 0;
           kinds.forEach((kind, index) => addEventListener(kind, event => {
             if (trial === null) return;
@@ -689,6 +693,10 @@ final class PreviewScrollTrackProbe {
                 || (index > 0 && index < 5 && counts[index - 1] !== 1)
                 || (index >= 5 && counts[0] !== 1)) invalid++;
             counts[index]++;
+            if (index === 6) {
+              const target = event.target === document ? 0 : event.target === window ? 1 : 2;
+              scrollEndTargets[event.isTrusted ? target : 3]++;
+            }
             if (index === 0 || index === 2) coordinates.push(event.clientX, event.clientY);
             if (trial === 'sealed' && index < 5) event.stopImmediatePropagation();
           }, {capture: true, passive: true}));
@@ -697,7 +705,7 @@ final class PreviewScrollTrackProbe {
             return [r.x + scrollX, r.y + scrollY, r.width, r.height];
           };
           const proof = () => trial === null ? null : ({
-            events: [...counts], coordinates: [...coordinates], invalid,
+            events: [...counts], coordinates: [...coordinates], invalid, scrollEndTargets: [...scrollEndTargets],
             hidden: getComputedStyle(document.documentElement).scrollbarWidth === 'none',
             writes: trial === 'witness' ? window.__md2TrackWrites?.() : null,
             layout: JSON.stringify([document.body.innerText, box(document.body),
@@ -706,7 +714,7 @@ final class PreviewScrollTrackProbe {
           const snapshot = () => ({
             token: '\(pageToken)', url: location.href, ready: document.readyState, geometry: geometry(),
             frames, stable, frameGeometry, lastFrameTime, scrolls, lastScrollY, downs, lastDown, events: [...events],
-            visibility: document.visibilityState, proof: proof()
+            visibility: document.visibilityState, scrollEndAPI, proof: proof()
           });
           window.__md2TrackProbe = {
             snapshot, arm: role => { trial = role; return snapshot(); },

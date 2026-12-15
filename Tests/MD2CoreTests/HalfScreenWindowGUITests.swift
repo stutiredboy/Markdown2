@@ -14,6 +14,7 @@ final class HalfScreenWindowGUITests: XCTestCase {
     @MainActor private func checkHalfScreen(_ trial: PreviewScrollTrackGroup.Trial) throws -> PreviewScrollTrackGroup.Sample {
         let h = InteractionTestWindow()
         defer { h.close() }
+        h.settings.language = PreviewScrollTrackGroup.reviewedPreviewLanguage
         h.settings.showsOutlineByDefault = true
         h.store.text = "# Document\n\n" + String(repeating: "A paragraph for scrolling.\n\n", count: 120)
         h.window.styleMask.insert(.resizable)

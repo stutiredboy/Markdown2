@@ -166,6 +166,22 @@ final class PreviewCopyPolicyTests: XCTestCase {
         XCTAssertEqual(requests, 0)
     }
 
+    func testOrdinaryFirstResultRefusesDedicatedShapeBeforeReadingBytes() {
+        let ordinary = policy(dedicated: false)
+        let top = PreviewCopyRepresentations.board166, row = PreviewCopyRepresentations.row166
+        // A reviewed dedicated sample and its counts cannot authorize the ordinary path.
+        XCTAssertEqual(top.count, 11)
+        XCTAssertEqual(row.count, 6)
+        XCTAssertGreaterThan(top.count, PreviewCopyRepresentations.types.count)
+        var requests = 0
+        XCTAssertThrowsError(try ordinary.capture(reference: nil, generation: { 1 },
+            metadata: { (top, [row]) }, types: { $0 },
+            data: { _, _ in requests += 1; return nil }, check: {})) {
+            XCTAssertEqual($0 as? ClipboardFault, .unapproved)
+        }
+        XCTAssertEqual(requests, 0)
+    }
+
     func testCompleteSixRepresentationsFreezeTheFirstBytes() throws {
         let row = PreviewCopyRepresentations.row166
         let board = PreviewCopyRepresentations.board166

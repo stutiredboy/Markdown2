@@ -2,11 +2,16 @@ import AppKit
 import CryptoKit
 import WebKit
 import XCTest
+@testable import MD2App
 
 /// The five page instances establish a result only for the reviewed inputs.
 /// A successful comparison does not observe WebKit's internal dispatch.
 @MainActor
 struct PreviewScrollTrackGroup {
+    // The reviewed inventory includes the exact simplified Chinese image
+    // fallback labels as well as the localized diagram bootstrap.
+    static let reviewedPreviewLanguage: AppLanguage = .zhHans
+
     enum Role: String, CaseIterable {
         case hidden, sealed, witness, option, ordinary
     }
@@ -124,6 +129,15 @@ struct PreviewScrollTrackGroup {
 
     static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func nativeRegistration(_ entries: [WKUserScript]) -> [[String]] {
+        entries.enumerated().map { index, entry in
+            // The existing review admits the two exact diagram label variants.
+            let localizedViewer = index == 2 && entry.source == PreviewMermaidViewer.script(language: .english)
+            let source = localizedViewer ? PreviewMermaidViewer.script(language: .zhHans) : entry.source
+            return [String(index), String(entry.injectionTime.rawValue), entry.isForMainFrameOnly ? "main" : "all", source]
+        }
     }
 
     // Only the witness page gets forwarding proxies. Install before any fixture

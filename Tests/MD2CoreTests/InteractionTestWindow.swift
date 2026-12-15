@@ -16,13 +16,13 @@ enum PreviewFindRanges {
 }
 
 enum PageWaitObservation {
-    case narrow(PreviewCopySample)
+    case narrow(PreviewCopySample, activationRequested: Bool = false)
     case footnoteBottom
     case footnoteAbove
 
     var label: String {
         switch self {
-        case .narrow(let sample): "narrow-\(sample.rawValue)"
+        case .narrow(let sample, _): "narrow-\(sample.rawValue)"
         case .footnoteBottom: "footnoteBottom"
         case .footnoteAbove: "footnoteAbove"
         }
@@ -30,7 +30,7 @@ enum PageWaitObservation {
 
     var fields: [(name: String, expression: String)] {
         switch self {
-        case .narrow(let sample):
+        case .narrow(let sample, _):
             [
                 ("width420", "innerWidth === 420"),
                 ("bodyFont16", "!!document.body && getComputedStyle(document.body).fontSize === '16px'"),
@@ -190,6 +190,11 @@ final class InteractionTestWindow {
                 if let observation {
                     lastObservation = "\(observation.summary(values ?? [:])) matches=\(matches) loaded=\(loaded) "
                         + "loading=\(loading) sameWindow=\(sameWindow) keyWindow=\(keyWindow)"
+                    if case .narrow(_, let activationRequested) = observation, !satisfied {
+                        lastObservation += " activationRequested=\(activationRequested) appActive=\(NSApp.isActive)"
+                            + " ownWindowVisible=\(window.isVisible) canBecomeKey=\(window.canBecomeKey)"
+                            + " otherAppWindowKey=\(NSApp.keyWindow.map { $0 !== window } ?? false)"
+                    }
                 }
             } catch {
                 lastError = error

@@ -127,6 +127,7 @@ final class FindBarLayoutGUITests: XCTestCase {
         let h = InteractionTestWindow()
         defer { h.close() }
         h.settings.newDocumentMode = mode
+        if isLong { h.settings.language = PreviewScrollTrackGroup.reviewedPreviewLanguage }
         h.window.appearance = NSAppearance(named: mode == .read ? .aqua : .darkAqua)
         h.store.text = isLong
             ? filler + "# Middle section\n\nNeedle in this section.\n\n" + filler

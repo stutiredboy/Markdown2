@@ -339,10 +339,11 @@ final class NarrowPreviewGUITests: XCTestCase {
                 authorize: { _ in try gate.authorizeWindow() },
                 activate: { _ in NSApp.activate(ignoringOtherApps: true) })
         } else {
-            if !host.window.isKeyWindow { NSApp.activate(ignoringOtherApps: true) }
+            let shouldActivate = !host.window.isKeyWindow
+            if shouldActivate { NSApp.activate(ignoringOtherApps: true) }
             let sample = PreviewCopySample.allCases.first { $0.selector == target }
             try host.waitForPage(predicate, in: web, context: "420 CSS px preview and 16 px body in the key test window",
-                                 requireKeyWindow: true, observation: sample.map { .narrow($0) })
+                                 requireKeyWindow: true, observation: sample.map { .narrow($0, activationRequested: shouldActivate) })
         }
         try Self.setPreviewResponder(authorize: gate.map { $0.authorizeWindow },
                                      request: { host.window.makeFirstResponder(web) },
