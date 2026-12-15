@@ -156,6 +156,7 @@ final class PreviewScrollTrackProbe {
     private var trialInput: PreviewScrollTrackGroup.Input?
     private var trialRole: PreviewScrollTrackGroup.Role?
     private var inventoryObservation = "notReached"
+    private var hiddenViewportChange: String?
     private var hoverObservation = "notReached"
     private var clickObservation = "notReached"
     private var sampleDetails = ""
@@ -190,6 +191,7 @@ final class PreviewScrollTrackProbe {
         observingTrial = trial != nil
         trialInput = trial?.input
         trialRole = trial?.role
+        hiddenViewportChange = nil
         let coordinator = web.navigationDelegate as? MarkdownPreviewView.Coordinator
         navigation = coordinator?.documentLoader.currentNavigation
         if let trial {
@@ -207,14 +209,10 @@ final class PreviewScrollTrackProbe {
                 }
             }
             if trial.role == .hidden {
-                _ = try evaluate("""
-                    (() => {
-                      const style = document.createElement('style');
-                      style.textContent = ':root { scrollbar-width: none !important }';
-                      document.head.appendChild(style);
-                      return true;
-                    })()
-                    """, at: .initial, step: "hideTrack")
+                let widths = try evaluate(Self.hideTrackScript, at: .initial, step: "hideTrack") as? [[Double]]
+                if let widths, widths.count == 2 {
+                    hiddenViewportChange = PreviewScrollTrackGroup.viewportDifference(widths[1], widths[0])
+                }
             }
         }
         let inventory = try trial.map { try reviewInput($0) }
@@ -543,7 +541,7 @@ final class PreviewScrollTrackProbe {
             throw fail(.click, .pageChanged)
         }
         return .init(token: token, window: trial.windows.identity(of: window), windowNumber: windowNumber,
-                     viewport: before.geometry.dom, point: fresh.point,
+                     viewport: before.geometry.dom, hiddenViewportChange: hiddenViewportChange, point: fresh.point,
                      windowPoint: down.locationInWindow, windowSize: window.frame.size, screen: screenNumber,
                      layout: layout, receiver: String(describing: type(of: fresh.hit)), y: after.geometry.y,
                      evidence: interaction)
@@ -717,11 +715,26 @@ final class PreviewScrollTrackProbe {
         }
         """
 
+    private static let viewportRead = """
+        () => [scrollY, document.documentElement.scrollHeight, document.documentElement.clientHeight,
+               innerWidth, document.documentElement.clientWidth, innerHeight]
+        """
+
+    static let hideTrackScript = """
+        (() => {
+          const viewport = \(viewportRead);
+          const before = viewport();
+          const style = document.createElement('style');
+          style.textContent = ':root { scrollbar-width: none !important }';
+          document.head.appendChild(style);
+          return [before, viewport()];
+        })()
+        """
+
     private var observerScript: String {
         """
         (() => {
-          const geometry = () => [scrollY, document.documentElement.scrollHeight,
-              document.documentElement.clientHeight, innerWidth, document.documentElement.clientWidth, innerHeight];
+          const geometry = \(Self.viewportRead);
           let frames = 0, stable = 0, scrolls = 0, downs = 0, frameGeometry = [], lastFrameTime = 0;
           let lastDown = null, lastScrollY = null;
           const events = [];

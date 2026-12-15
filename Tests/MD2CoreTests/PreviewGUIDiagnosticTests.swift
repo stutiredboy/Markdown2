@@ -123,6 +123,17 @@ final class PreviewGUIDiagnosticTests: XCTestCase {
     }
 
     @MainActor func testTrackReadinessRequiresEveryExistingSampleCondition() {
+        let before = [160.0, 6000, 610, 720, 703, 610]
+        let after = [160.0, 5980, 610, 720, 720, 610]
+        XCTAssertEqual(PreviewScrollTrackGroup.viewportDifference(after, before), "scrollHeight:-20.0,clientWidth:17.0")
+        XCTAssertEqual(PreviewScrollTrackGroup.viewportDifference(before, before), "none")
+        XCTAssertEqual(PreviewScrollTrackGroup.viewportDifference([], before), "unavailable")
+        let oldLayout = #"["fixture A",[0,0,703,6000],[0,0,680,5900],1,1]"#
+        let newLayout = #"["fixture B",[0,0,720,5980],[0,0,680,5900],1,1]"#
+        XCTAssertEqual(PreviewScrollTrackGroup.layoutDifferences(newLayout, oldLayout), ["visibleText", "bodyBox"])
+        XCTAssertEqual(PreviewScrollTrackGroup.layoutDifferences(oldLayout, oldLayout), [])
+        XCTAssertEqual(PreviewScrollTrackGroup.layoutDifferences("fixture A", oldLayout), ["unavailable"])
+
         func evidence(samples: Int = 32, stable: Int = 3, beyond: Bool = true,
                       scrollDelta: Int = 1, samePosition: Bool = true,
                       scrollEvents: Int = 1, scrollEnds: Int = 1) -> PreviewScrollTrackProbe.ClickReadiness {

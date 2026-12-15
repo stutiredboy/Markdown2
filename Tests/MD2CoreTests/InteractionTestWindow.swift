@@ -19,12 +19,14 @@ enum PageWaitObservation {
     case narrow(PreviewCopySample, activationRequested: Bool = false)
     case footnoteBottom
     case footnoteAbove
+    case mermaidKeyboardPan
 
     var label: String {
         switch self {
         case .narrow(let sample, _): "narrow-\(sample.rawValue)"
         case .footnoteBottom: "footnoteBottom"
         case .footnoteAbove: "footnoteAbove"
+        case .mermaidKeyboardPan: "mermaidKeyboardPan"
         }
     }
 
@@ -47,6 +49,14 @@ enum PageWaitObservation {
                 ("tooltipExists", "!!tooltip"),
                 ("aboveReference", "!!tooltip && referenceBox !== undefined && tooltip.getBoundingClientRect().bottom < referenceBox.top")
             ]
+        case .mermaidKeyboardPan:
+            [
+                ("canvasExists", "!!diagramCanvas"),
+                ("canvasFocused", "!!diagramCanvas && document.activeElement === diagramCanvas"),
+                ("originalSVG", "diagramCanvas?.contains(window.originalDiagram) === true"),
+                ("horizontalRoom", "!!diagramCanvas && diagramCanvas.scrollWidth > diagramCanvas.clientWidth"),
+                ("panned", "!!diagramCanvas && diagramCanvas.scrollLeft > 0")
+            ]
         }
     }
 
@@ -59,6 +69,7 @@ enum PageWaitObservation {
                 try {
                     const referenceBox = document.querySelector('sup.footnote-ref a')?.getBoundingClientRect();
                     const tooltip = document.querySelector('body > .md2-footnote-tooltip');
+                    const diagramCanvas = document.querySelector('.md2-diagram-canvas');
                     return {matches, ready, \(expressions)};
                 } catch (_) { return {matches, ready}; }
             })()

@@ -94,6 +94,7 @@ struct PreviewScrollTrackGroup {
         let window: WindowIdentities.Identity
         let windowNumber: Int
         let viewport: [Double]
+        let hiddenViewportChange: String?
         let point: CGPoint
         let windowPoint: CGPoint
         let windowSize: CGSize
@@ -126,7 +127,10 @@ struct PreviewScrollTrackGroup {
                 guard geometry.isEmpty, !repeatedPage, !repeatedWindow else {
                     throw rejection(.hitChanged, "\(input.rawValue) \(role.rawValue) "
                                     + "differences=\(geometry) repeatedPage=\(repeatedPage) "
-                                    + "repeatedWindow=\(repeatedWindow) repeatedWindowNumber=\(repeatedNumber)")
+                                    + "repeatedWindow=\(repeatedWindow) repeatedWindowNumber=\(repeatedNumber) "
+                                    + "viewportDelta=\(viewportDifference(sample.viewport, hidden.viewport)) "
+                                    + "layoutFields=\(layoutDifferences(sample.layout, hidden.layout)) "
+                                    + "hideTrackDelta=\(hidden.hiddenViewportChange ?? "unavailable")")
                 }
                 if repeatedNumber {
                     print("MD2_TRACK_WINDOW input=\(input.rawValue) role=\(role.rawValue) recycledNumber=true distinctHost=true")
@@ -154,6 +158,25 @@ struct PreviewScrollTrackGroup {
             throw rejection(.trackUnproven, "\(input.rawValue) lacks distinct page and centered-jump responses")
         }
         print("Scroll track verified \(input.rawValue): H=\(hidden.y) S=\(sealed.y) W=\(witness.y) O=\(option.y) A=\(ordinary.y)")
+    }
+
+    static func viewportDifference(_ current: [Double], _ previous: [Double]) -> String {
+        let fields = ["scrollY", "scrollHeight", "clientHeight", "innerWidth", "clientWidth", "innerHeight"]
+        guard current.count == fields.count, previous.count == fields.count else { return "unavailable" }
+        let changes = fields.indices.compactMap { i in
+            current[i] == previous[i] ? nil : "\(fields[i]):\(current[i] - previous[i])"
+        }
+        return changes.isEmpty ? "none" : changes.joined(separator: ",")
+    }
+
+    static func layoutDifferences(_ current: String, _ previous: String) -> [String] {
+        let fields = ["visibleText", "bodyBox", "mainBox", "pixelRatio", "scale"]
+        func values(_ layout: String) -> [Any]? {
+            (try? JSONSerialization.jsonObject(with: Data(layout.utf8))) as? [Any]
+        }
+        guard let a = values(current), let b = values(previous),
+              a.count == fields.count, b.count == fields.count else { return ["unavailable"] }
+        return fields.indices.compactMap { i in (a[i] as? NSObject)?.isEqual(b[i]) == true ? nil : fields[i] }
     }
 
     static func rejection(_ cause: PreviewScrollTrackProbe.Cause, _ details: String) -> PreviewScrollTrackProbe.Failure {

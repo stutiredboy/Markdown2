@@ -190,17 +190,20 @@ final class NativeWritingPolishGUITests: XCTestCase {
         try switchMode(to: .read, in: harness)
         try waitForHiddenPreviewQuery(in: harness)
         let web = try XCTUnwrap(activePreview(in: harness))
-        XCTAssertEqual(try harness.js("""
+        let previewScroll = try harness.js("""
             (() => {
                 const target = Array.from(document.querySelectorAll('main > p')).find(
                     paragraph => paragraph.textContent === 'Ordinary draft paragraph 72.');
-                if (!target) return false;
+                if (!target) return null;
                 const before = scrollY;
                 const band = Math.min(64, innerHeight * 0.25);
-                scrollTo(0, target.getBoundingClientRect().top + scrollY - band + 4);
-                return scrollY > before + 300;
+                const requested = target.getBoundingClientRect().top + scrollY - band + 4;
+                scrollTo(0, requested);
+                return [before, requested, scrollY];
             })()
-            """, web) as? Bool, true)
+            """, web) as? [Double]
+        let scrollWitness = previewScroll?.count == 3 ? previewScroll : nil
+        XCTAssertTrue(scrollWitness.map { $0[2] > $0[0] + 300 } == true)
         // Request the switch straight away, before a debounced scroll report
         // can substitute for the fresh position of the live page.
         var route: [(line: Int?, editorPosition: Bool)] = []
@@ -217,7 +220,8 @@ final class NativeWritingPolishGUITests: XCTestCase {
             let targetLine = destination.location == NSNotFound ? nil
                 : nativeSource.substring(to: destination.location).components(separatedBy: "\n").count
             print("MD2_READ_NAVIGATION observations=\(route.count) matchedTarget=\(targetLine != nil && route.contains { $0.line == targetLine }) "
-                  + "anchorLines=\(route.map { $0.line ?? -1 }) nativePositions=\(route.map { $0.editorPosition })")
+                  + "anchorLines=\(route.map { $0.line ?? -1 }) nativePositions=\(route.map { $0.editorPosition }) "
+                  + "previewScrollBeforeRequestedObserved=\(scrollWitness ?? [])")
             throw error
         }
         readObservation.cancel()

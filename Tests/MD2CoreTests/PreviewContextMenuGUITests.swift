@@ -72,7 +72,7 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             try useNativeMenu(on: "document.querySelector('main img')", in: webView,
                               action: .openImage, copyIdentifiers: ["WKMenuItemIdentifierCopyImage", "WKMenuItemIdentifierCopyLink"])
             XCTAssertTrue(spin(5) { opened == [image] },
-                          "Open Image must resolve the image resource to its file, not the enclosing link: \(opened)")
+                          "Open Image must resolve the image resource to its file, not the enclosing link")
             try assertContextEvent(in: webView, link: outerLink.absoluteString, image: imageSource)
 
             // The very same linked image also retains its ordinary Open Link.
@@ -82,7 +82,7 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             try assertContextEvent(in: webView, link: outerLink.absoluteString, image: imageSource, count: 2)
             XCTAssertEqual(webView.url, page)
         }
-        XCTAssertEqual(opened, [image, outerLink])
+        XCTAssertTrue(opened == [image, outerLink], "Open Image and Open Link must preserve the two exact destinations")
     }
 
     @MainActor func testCancellingNativeMenuDoesNotAuthorizeScriptedNavigation() throws {
@@ -439,8 +439,13 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
     @MainActor private func assertContextEvent(in webView: WKWebView, link: String, image: String,
                                               count: Int = 1, file: StaticString = #filePath, line: UInt = #line) throws {
         let expected = Array(repeating: ["trusted": "true", "link": link, "image": image], count: count)
-        XCTAssertEqual(try evaluate("window.__contextMenuEvents", in: webView) as? [[String: String]], expected,
-                       "the real context click missed or was not trusted", file: file, line: line)
+        let events = try evaluate("window.__contextMenuEvents", in: webView) as? [[String: String]]
+        XCTAssertTrue(events == expected,
+                      "real context event count=\(events?.count ?? -1) expectedCount=\(count) "
+                      + "trusted=\(events?.map { $0["trusted"] == "true" } ?? []) "
+                      + "linkMatches=\(events?.map { $0["link"] == link } ?? []) "
+                      + "imageMatches=\(events?.map { $0["image"] == image } ?? [])",
+                      file: file, line: line)
     }
 
     /// No synthetic DOM event or manually constructed NSMenu can satisfy this:

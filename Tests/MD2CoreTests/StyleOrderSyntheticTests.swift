@@ -246,10 +246,64 @@ final class StyleOrderSyntheticPage {
 @MainActor
 final class StyleOrderSyntheticTests: XCTestCase {
     private static let geometryCheck = """
-        const checkGeometry = ({length, selectionRects, characterRects, caretRects, textSliceRects, width, height, sameRange}) => {
+        const checkGeometry = ({length, selectionRects, characterRects, caretRects, textSliceRects,
+                                width, height, sameRange, lineStart}) => {
             const area = r => r.width > 0 && r.height > 0;
             const visible = r => r.left >= 0 && r.right <= width && r.top >= 0 && r.bottom <= height;
             const rows = selectionRects.filter(area);
+            const rect = r => [r.left, r.right, r.top, r.bottom, r.width, r.height];
+            const same = (actual, expected) => Array.isArray(actual) && actual.length === expected.length
+                && actual.every((row, i) => Array.isArray(row) && row.length === expected[i].length
+                    && row.every((value, j) => value === expected[i][j]));
+            const onRow = (r, row) => r.top === row.top && r.bottom === row.bottom;
+            const checkedLineStart = (marker, current, b) => {
+                if (!lineStart?.stable || !sameRange() || lineStart.boundary?.b !== b
+                    || lineStart.boundary?.side !== "previous" || !lineStart.ranges
+                    || b < 1 || b + 1 >= length || rows.length !== 2 || selectionRects.length !== 2)
+                    return false;
+
+                const [before, after] = rows;
+                const consistent = r => visible(r) && r.height > 0 && r.height === r.bottom - r.top
+                    && r.width === r.right - r.left;
+                if (!rows.every(consistent) || before.bottom > after.top || !onRow(marker, before)
+                    || marker.width !== 0 || marker.left !== marker.right || !consistent(marker))
+                    return false;
+                const letters = [];
+                for (let i = 0; i < length; ++i) {
+                    const parts = characterRects(i);
+                    const drawn = i === b ? parts.filter(area) : parts;
+                    if (drawn.length !== 1 || !area(drawn[0]) || !consistent(drawn[0])
+                        || !onRow(drawn[0], i < b ? before : after))
+                        return false;
+                    letters.push(drawn[0]);
+                }
+
+                const left = letters[b - 1], following = letters[b + 1], last = letters[length - 1];
+                // The marker has no ink. Its x must be on the last glyph of
+                // the prior line; its identity comes from changing the Range
+                // start, not from declaring any two measured edges equal.
+                if (!(letters[0].left === before.left && left.left < marker.left
+                    && marker.left <= left.right && left.right <= before.right
+                    && current.left === after.left && current.left < following.left
+                    && following.left <= current.right && last.right <= after.right))
+                    return false;
+
+                const caret = r => [r.left, r.left, r.top, r.bottom, 0, r.height];
+                const {ranges} = lineStart;
+                const remainder = [following.left, last.right, after.top, after.bottom,
+                    last.right - following.left, after.height];
+                return same(lineStart.fullText, rows.map(rect))
+                    && same(ranges.left, [rect(left)])
+                    && same(characterRects(b).map(rect), [rect(marker), rect(current)])
+                    && same(ranges.right, [rect(marker), rect(current)])
+                    && same(ranges.crossing, [rect(left), rect(current)])
+                    && same(ranges.prefix, [rect(before)])
+                    && same(ranges.suffix, [rect(marker), rect(after)])
+                    && same(ranges.suffixAfter, [remainder])
+                    && same(ranges.caretBefore, [caret(left)])
+                    && same(ranges.caret, [caret(current)])
+                    && same(ranges.caretAfter, [caret(following)]);
+            };
             const wrapBoundary = (marker, character, index) => {
                 if (!(marker.width === 0 && marker.left === marker.right && marker.height > 0 && visible(marker)))
                     return {matched: false, markerShape: "invalid"};
@@ -307,6 +361,7 @@ final class StyleOrderSyntheticTests: XCTestCase {
             };
             let first, previous;
             let normalizedBoundaries = 0;
+            let checkedLineStarts = 0;
             for (let i = 0; i < length; ++i) {
                 const rects = characterRects(i);
                 let r;
@@ -318,13 +373,16 @@ final class StyleOrderSyntheticTests: XCTestCase {
                     const boundary = rects.length === 2 && effective.length === 1 && markers.length === 1
                         ? wrapBoundary(markers[0], effective[0], i) : {matched: false};
                     const {matched, ...detail} = boundary;
-                    if (!matched) {
+                    const proved = !matched && rects.length === 2 && effective.length === 1 && markers.length === 1
+                        && checkedLineStart(markers[0], effective[0], i);
+                    if (!matched && !proved) {
                         return { condition: "characterRectCount", index: String(i), count: String(rects.length),
                             positive: String(effective.length), zeroWidth: String(markers.length),
                             outside: String(rects.filter(rect => !visible(rect)).length), ...detail };
                     }
                     r = effective[0];
                     ++normalizedBoundaries;
+                    if (proved) ++checkedLineStarts;
                 }
                 if (!area(r)) return { condition: "characterArea", index: String(i) };
                 if (!visible(r)) return { condition: "characterVisibility", index: String(i) };
@@ -339,14 +397,15 @@ final class StyleOrderSyntheticTests: XCTestCase {
             if (previous?.top !== rows.at(-1)?.top) return { condition: "lastSelectionLine" };
             if (!(first.top < previous.top)) return { condition: "endpointLineOrder" };
             if (!sameRange()) return { condition: "rangeIdentity" };
-            return { condition: "ok", normalizedBoundaries: String(normalizedBoundaries) };
+            return { condition: "ok", normalizedBoundaries: String(normalizedBoundaries),
+                checkedLineStarts: String(checkedLineStarts) };
         };
         """
 
     private static func boundaryDetail(_ measurement: [String: String]) -> String {
         ["condition", "index", "count", "positive", "zeroWidth", "outside", "markerShape",
          "previousBoundary", "nextBoundary", "previousBoundaryOffsets", "nextBoundaryOffsets",
-         "markerOffsets", "textSliceEdges", "normalizedBoundaries"]
+         "markerOffsets", "textSliceEdges", "normalizedBoundaries", "checkedLineStarts"]
             .compactMap { name in measurement[name].map { "\(name)=\($0)" } }.joined(separator: " ")
     }
 
@@ -418,17 +477,11 @@ final class StyleOrderSyntheticTests: XCTestCase {
             return textSlices.get(key);
         };
         const characterRects = i => i >= 0 && i < text.length ? slice(i, i + 1) : [];
-        const measured = checkGeometry({length: text.length, selectionRects, characterRects,
-            caretRects: i => slice(i, i), textSliceRects: slice, width: viewBefore[0], height: viewBefore[1],
-            sameRange: () => {
-                const selection = getSelection();
-                return selection && selection.rangeCount > 0 && selection.getRangeAt(0) === range;
-            }
-        });
         const characters = Array.from({length: text.length}, (_, i) => characterRects(i));
-        let boundary = measured.condition === "characterRectCount"
-            ? markerBoundary(Number(measured.index), characterRects, viewBefore[0], viewBefore[1]) : null;
-        if (measured.condition === "ok") {
+        const firstExtra = characters.findIndex(rects => rects.length !== 1);
+        let boundary = firstExtra < 0 ? null
+            : markerBoundary(firstExtra, characterRects, viewBefore[0], viewBefore[1]);
+        if (firstExtra < 0) {
             const b = characters.findIndex((rects, i) => i > 0 && rects.some(r => r.width > 0 &&
                 characters[i - 1].some(previous => previous.width > 0 && previous.top < r.top)));
             if (b > 0) boundary = {b, side: "lineTransition"};
@@ -442,9 +495,19 @@ final class StyleOrderSyntheticTests: XCTestCase {
         const stableRects = same(selection, lastSelection), stableViewport = same(viewBefore, viewAfter);
         const stableStyle = same(stylesBefore, styles());
         const stable = ownedBefore && ownedAfter && stableRects && stableViewport && stableStyle;
+        const noZoomOrTransform = stylesBefore.every(s =>
+            (s[9] === "1" || s[9] === "normal") && s[10] === "none");
+        const measured = checkGeometry({length: text.length, selectionRects, characterRects,
+            caretRects: i => slice(i, i), textSliceRects: slice, width: viewBefore[0], height: viewBefore[1],
+            lineStart: {boundary, ranges, fullText, stable: stable && noZoomOrTransform},
+            sameRange: () => {
+                const selection = getSelection();
+                return selection && selection.rangeCount > 0 && selection.getRangeAt(0) === range;
+            }
+        });
         const evidence = {condition: measured.condition, ownedBefore, ownedAfter, stableRects,
-            stableViewport, stableStyle, noZoomOrTransform: stylesBefore.every(s =>
-                (s[9] === "1" || s[9] === "normal") && s[10] === "none"),
+            stableViewport, stableStyle, noZoomOrTransform,
+            checkedLineStarts: Number(measured.checkedLineStarts ?? 0),
             viewport: viewBefore, viewportAfter: viewAfter, selection, lastSelection, fullText, element,
             characters: characters.map(rawRects), boundary, ranges};
         return {...measured, stable: String(stable), observation: JSON.stringify(evidence)};
@@ -504,7 +567,7 @@ final class StyleOrderSyntheticTests: XCTestCase {
                     _ = try fixture.call(setup + restore + "; return true;", [:])
                     XCTAssertTrue(try fixture.proof("audit") == accepted, "\(fixture.label) restoredExample=\(example)")
                 }
-                print("MD2_621_AUTOLINK \(fixture.label) geometry=\(condition) rejectionChecks=\(1 + mutations.count) normalizedBoundaries=\(measured?["normalizedBoundaries"] ?? "none")")
+                print("MD2_621_AUTOLINK \(fixture.label) geometry=\(condition) rejectionChecks=\(1 + mutations.count) normalizedBoundaries=\(measured?["normalizedBoundaries"] ?? "none") checkedLineStarts=\(measured?["checkedLineStarts"] ?? "none")")
             }
         }
     }
@@ -838,6 +901,88 @@ final class StyleOrderSyntheticTests: XCTestCase {
             "line:1,top:1,bottom:1,characterEdge:1,rowBounds:1,selectionEdge:0"
         ].joined(separator: ";"))
         XCTAssertEqual(fractional?["suffixAndCaret"] as? Bool, true)
+
+        let lineStarts = try fixture.call(Self.geometryCheck + "\n" + """
+            const keys = ["left", "right", "top", "bottom", "width", "height"];
+            const rect = (left, right, top) => [left, right, top, top + 10, right - left, 10];
+            const caret = r => rect(r[0], r[0], r[2]);
+            const fixture = (b, x) => {
+                const chars = Array.from({length: 85}, (_, i) => {
+                    const left = x + 2 * (i < b ? i : i - b);
+                    return [rect(left, left + 2, i < b ? 3 : 17)];
+                });
+                const [left] = chars[b - 1], [right] = chars[b], [following] = chars[b + 1], [last] = chars.at(-1);
+                const markerX = left[1] - 0.5;
+                const marker = rect(markerX, markerX, left[2]);
+                const prefix = rect(x, left[1] + 0.125, left[2]), suffix = rect(x, last[1] + 0.125, right[2]);
+                chars[b] = [marker, right];
+                return {stable: true, hasRange: true, boundary: {b, side: "previous"},
+                    selection: [prefix, suffix], fullText: [prefix, suffix], chars, ranges: {
+                        left: [left], right: [marker, right], crossing: [left, right], prefix: [prefix],
+                        suffix: [marker, suffix], suffixAfter: [rect(following[0], last[1], right[2])],
+                        caretBefore: [caret(left)], caret: [caret(right)], caretAfter: [caret(following)]
+                    }};
+            };
+            const run = info => {
+                const objects = values => (values ?? []).map(r => Object.fromEntries(keys.map((key, i) => [key, r[i]])));
+                const {b} = info.boundary ?? {};
+                return checkGeometry({length: info.chars.length, selectionRects: objects(info.selection),
+                    characterRects: i => objects(info.chars[i]), width: 420, height: 650,
+                    sameRange: () => info.hasRange, lineStart: info});
+            };
+            const result = {}, record = (name, info) => {
+                const measured = run(info);
+                result[name] = measured.condition === "ok" ? "ok:" + measured.checkedLineStarts : measured.condition;
+            };
+            const example = () => fixture(29, 5.375);
+            record("earlierBreak", example());
+            record("laterBreak", fixture(51, 7.625));
+            for (const key of Object.keys(example().ranges)) {
+                const missing = example();
+                delete missing.ranges[key];
+                record("missing-" + key, missing);
+                const displaced = example(), r = [...displaced.ranges[key][0]];
+                r[0] += 1/64; r[1] += 1/64;
+                displaced.ranges[key][0] = r;
+                record("displaced-" + key, displaced);
+            }
+            const invalid = {
+                unstable: e => { e.stable = false; },
+                differentRange: e => { e.hasRange = false; },
+                noBoundary: e => { delete e.boundary; },
+                offByOne: e => { e.boundary.b++; },
+                wrongSide: e => { e.boundary.side = "next"; },
+                duplicateNeighbor: e => { e.chars[28] = [...e.chars[28], ...e.chars[28]]; },
+                duplicateRow: e => { e.selection = [e.selection[0], ...e.selection]; },
+                fullTextDrift: e => { e.fullText = e.fullText.slice(1); },
+                wrongMarkerRow: e => { e.chars[29][0] = caret(e.chars[29][1]); },
+                markerOutsideLastGlyph: e => {
+                    const mark = rect(e.chars[28][0][0] - 1, e.chars[28][0][0] - 1, e.chars[28][0][2]);
+                    e.chars[29][0] = mark; e.ranges.right[0] = mark; e.ranges.suffix[0] = mark;
+                },
+                crossingIncludesMarker: e => { e.ranges.crossing = [e.chars[29][0], ...e.ranges.crossing]; },
+                suffixOmitsMarker: e => { e.ranges.suffix = e.ranges.suffix.slice(1); },
+                suffixAfterRetainsMarker: e => { e.ranges.suffixAfter = [...e.ranges.suffix]; },
+                foldedOnPreviousRow: e => { e.ranges.caret = [...e.ranges.caretBefore]; }
+            };
+            for (const [name, damage] of Object.entries(invalid)) {
+                const info = example();
+                damage(info);
+                record(name, info);
+            }
+            return result;
+            """, [:]) as? [String: String]
+        var expectedStarts = ["earlierBreak": "ok:1", "laterBreak": "ok:1"]
+        for key in ["left", "right", "crossing", "prefix", "suffix", "suffixAfter", "caretBefore", "caret", "caretAfter"] {
+            expectedStarts["missing-\(key)"] = "characterRectCount"
+            expectedStarts["displaced-\(key)"] = "characterRectCount"
+        }
+        for key in ["unstable", "differentRange", "noBoundary", "offByOne", "wrongSide", "duplicateNeighbor",
+                    "duplicateRow", "fullTextDrift", "wrongMarkerRow", "markerOutsideLastGlyph", "crossingIncludesMarker",
+                    "suffixOmitsMarker", "suffixAfterRetainsMarker", "foldedOnPreviousRow"] {
+            expectedStarts[key] = "characterRectCount"
+        }
+        XCTAssertEqual(lineStarts, expectedStarts)
     }
 
     func testDetailedProbeKeepsLegacyRejectionAndProofShapes() throws {
