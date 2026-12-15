@@ -150,3 +150,132 @@ struct WritingWorkflowTests {
         #expect(ModeShortcutValidator.validate(reopen, for: .write, in: .default) == .appCommand(commandName: "Reopen Closed File"))
     }
 }
+
+extension WritingWorkflowTests {
+    @Test func strikeRespectsResolvedTokenScopes() throws {
+        for (source, selected) in [
+            ("https://example.com/abc", "bc"),
+            ("<https://example.com/abc>", "bc"),
+            ("[label][]\n\n[label]: /doc", "lab"),
+            ("<b>xx</b>", "<b>xx"),
+            ("![alt](i.png){#fig:one}", "![alt](i.png){#fig:one}"),
+            ("[label](url)", "bel]("),
+            ("# Title", "# Title")
+        ] {
+            let range = (source as NSString).range(of: selected)
+            #expect(MarkdownEditing.edit(source, selection: range, action: .strikethrough) == nil,
+                    Comment(rawValue: source))
+        }
+        for (source, selected, rendered) in [
+            ("[label](url)", "bel", "<a href=\"url\">la<del>bel</del></a>"),
+            ("~~[label](url)~~", "bel", "<del><a href=\"url\">la<del>bel</del></a></del>"),
+            ("[label][key]\n\n[key]: /doc", "lab", "<a href=\"/doc\"><del>lab</del>el</a>"),
+            ("<b>xx</b>", "<b>xx</b>", "<del><b>xx</b></del>"),
+            ("![alt](i.png){#fig:one}", "alt", "Figure 1: <del>alt</del>"),
+            ("![alt](i.png)", "![alt](i.png)", "<del><img src=\"i.png\" alt=\"alt\"></del>")
+        ] {
+            let range = (source as NSString).range(of: selected)
+            let adding = try #require(MarkdownEditing.edit(source, selection: range, action: .strikethrough),
+                                      Comment(rawValue: source))
+            let changed = (source as NSString).replacingCharacters(in: adding.range, with: adding.replacement)
+            #expect((changed as NSString).substring(with: adding.selection) == selected)
+            #expect(MarkdownRenderer().render(changed).body.contains(rendered), Comment(rawValue: changed))
+            let removing = try #require(MarkdownEditing.edit(changed, selection: adding.selection, action: .strikethrough))
+            #expect((changed as NSString).replacingCharacters(in: removing.range, with: removing.replacement).utf8.elementsEqual(source.utf8))
+            #expect(removing.selection == range)
+            if source.hasPrefix("~~[") {
+                #expect(MarkdownRenderer.inlineSyntaxRanges(changed).strike == [
+                    NSRange(location: 0, length: 20), NSRange(location: 5, length: 7)
+                ])
+            }
+        }
+    }
+
+    @Test func codeRangeFastPathDifferential() {
+        let marks = ["`code`", "``a`b``", "`unfinished", "\\`escaped`", "~~literal~~"]
+        for newline in ["\n", "\r", "\r\n"] {
+            for prefix in ["中文 " , "👩‍💻 ", "# ", "- ", "> ", "    ", "1. ", "<code>", "["] {
+                for mark in marks {
+                    for tail in ["next", "> next", "`next`", "| next", "下一段 ~"] {
+                        let input = prefix + mark + newline + tail
+                        let fast = MarkdownRenderer.inlineSyntaxRanges(input)
+                        let traced = MarkdownRenderer.inlineSyntaxRanges(input, checkingContext: true)
+                        #expect(fast.inlineCode == traced.inlineCode && fast.strike == traced.strike, Comment(rawValue: input))
+                    }
+                }
+            }
+        }
+        let sample = "👩‍💻\r\n中e\u{301} `x`"
+        #expect(MarkdownRenderer.inlineSyntaxRanges(sample).inlineCode == [NSRange(location: 11, length: 3)])
+        let across = "`a\r\nb`"
+        #expect(MarkdownRenderer.inlineSyntaxRanges(across).inlineCode == [NSRange(location: 0, length: 6)])
+    }
+
+    @Test func commonCodeSpansAgreeWithFullStructureWalk() {
+        for source in [
+            "# Heading with `code`\r\n\r\n中文😀 **bold** and ``a`b``.\r\n\r\n- a `token`\r\n",
+            "normal `multi\nline` text",
+            "> quote with `code`\n> ~~~\n> `literal`\n> ~~~",
+            "~~~\n`literal`\n~~~",
+            "```\n`literal`\n```",
+            "--- \nkey: `opaque`\n---\n\ntext `code`",
+            "[$x$ and `code`](https://example.com)",
+            "left ``outer `inner` end`` right\rlist item `x`"
+        ] {
+            let common = MarkdownRenderer.inlineSyntaxRanges(source)
+            let complete = MarkdownRenderer.inlineSyntaxRanges(source, checkingContext: true)
+            #expect(common.inlineCode == complete.inlineCode, Comment(rawValue: source))
+        }
+    }
+
+    @Test func mathBlockRequiresStandaloneSource() throws {
+        for (source, token) in [
+            ("- x\n  - nested", "x"),
+            ("> quoted\n> x\n> text", "x"),
+            ("~~~\nliteral\n~~~\n# after", "literal"),
+            ("~~~\nliteral", "literal"),
+            ("    literal", "literal"),
+            ("text \u{60}literal\u{60}", "literal"),
+            ("| h | j |\n| --- | --- |\n| x | y |", "x"),
+            ("---\ntitle: literal\n---", "literal"),
+            ("前\r\n😀x", "\r")
+        ] {
+            let selected = (source as NSString).range(of: token, options: .literal)
+            #expect(MarkdownEditing.edit(source, selection: selected, action: .mathBlock) == nil)
+        }
+        let source = "前\r\n😀x"
+        let edit = try #require(MarkdownEditing.edit(source, selection: NSRange(location: 3, length: 3), action: .mathBlock))
+        let output = (source as NSString).replacingCharacters(in: edit.range, with: edit.replacement)
+        #expect(output.utf8.elementsEqual("前\r\n$$😀x$$".utf8))
+        #expect(edit.selection == NSRange(location: 5, length: 3))
+        let mapped = MarkdownRenderer().render(output, includeDisplayFormulaEdits: true).displayFormulaEdits[2]
+        #expect(mapped?.range == edit.selection)
+        let reverse = try #require(MarkdownEditing.edit(output, selection: edit.selection, action: .mathBlock))
+        #expect((output as NSString).replacingCharacters(in: reverse.range, with: reverse.replacement) == source)
+    }
+
+    @Test func strikeRequiresUnescapedMatchedDelimiters() throws {
+        for slashes in 1...3 {
+            let source = "old" + String(repeating: "\\", count: slashes)
+            let range = NSRange(location: 0, length: source.utf16.count)
+            let edit = MarkdownEditing.edit(source, selection: range, action: .strikethrough)
+            if slashes.isMultiple(of: 2) {
+                let added = try #require(edit)
+                #expect(MarkdownRenderer().render(added.replacement).body.contains("<del>"))
+                for selection in [added.selection, NSRange(location: 0, length: added.replacement.utf16.count)] {
+                    let removed = try #require(MarkdownEditing.edit(added.replacement, selection: selection, action: .strikethrough))
+                    #expect(removed.replacement == source)
+                }
+            } else {
+                #expect(edit == nil)
+            }
+        }
+        for text in ["x~y", "[label](https://example.com)", "<em>text</em>", "\u{60}\u{60}literal ~~\u{60}\u{60}"] {
+            let edit = try #require(MarkdownEditing.edit(text, selection: NSRange(location: 0, length: text.utf16.count),
+                                                        action: .strikethrough))
+            #expect(MarkdownRenderer().render(edit.replacement).body.contains("<del>"))
+        }
+        let code = "\u{60}\u{60}a\u{60}b ~~lit~~\u{60}\u{60}"
+        #expect(MarkdownEditing.edit(code, selection: (code as NSString).range(of: "lit"), action: .strikethrough) == nil)
+    }
+}

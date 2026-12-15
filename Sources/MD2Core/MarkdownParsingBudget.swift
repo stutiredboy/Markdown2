@@ -5,8 +5,9 @@ import Foundation
 /// very wide container can otherwise repeatedly rescan arbitrarily much text.
 /// This is deliberately local state, never retained on the Sendable renderer.
 final class MarkdownParsingBudget {
-    private static let maximumDepth = 64
-    private var remainingWork = 16 * 1_024 * 1_024
+    static let maximumDepth = 64
+    static let maximumWork = 16 * 1_024 * 1_024
+    private var remainingWork = MarkdownParsingBudget.maximumWork
     private var depth = 0
     private(set) var exhausted = false
 

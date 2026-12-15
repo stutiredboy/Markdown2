@@ -884,33 +884,19 @@ struct FolderTestApplication {
     }
 
     private func pastePickerPath(_ path: String, in location: AXUIElement) throws {
-        let board = NSPasteboard.general
-        let saved = board.pasteboardItems?.map { item in
-            item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
-        } ?? []
-        var writtenChangeCount = board.clearContents()
-        defer {
-            if board.changeCount == writtenChangeCount {
-                board.clearContents()
-                if !saved.isEmpty {
-                    board.writeObjects(saved.map { entries in
-                        let item = NSPasteboardItem()
-                        for (type, data) in entries { item.setData(data, forType: type) }
-                        return item
-                    })
+        try NativeTestClipboard.run(#function) { scope, live in
+            try scope.replace(with: ClipboardRecipe.appKit(live, allowing: NativeTestClipboard.textTypes) {
+                $0.setString(path, forType: .string)
+            })
+            try scope.consume {
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                      pickerFieldHasFocus(location) else {
+                    throw FolderTestError("The Go to Folder field lost focus before paste")
                 }
+                try postKey(UInt16(kVK_ANSI_V), flags: .maskCommand, toWindowServer: true)
+                try waitForPickerPath(path, in: location)
             }
         }
-        guard board.setString(path, forType: .string) else {
-            throw FolderTestError("Could not put the folder path on the pasteboard")
-        }
-        writtenChangeCount = board.changeCount
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              pickerFieldHasFocus(location) else {
-            throw FolderTestError("The Go to Folder field lost focus before paste")
-        }
-        try postKey(UInt16(kVK_ANSI_V), flags: .maskCommand, toWindowServer: true)
-        try waitForPickerPath(path, in: location)
     }
 
     private func waitForPickerPath(_ path: String, in location: AXUIElement) throws {
@@ -1264,6 +1250,28 @@ struct FolderTestApplication {
         // A background app can accept PID-directed text while ignoring its menu shortcut.
         try activateForInput()
         try postKey(UInt16(key), flags: flags)
+    }
+
+    func favoriteFocusSample(_ phase: NativeReadiness.Phase, browser: AXUIElement,
+                             search: AXUIElement, star: AXUIElement) -> NativeReadiness {
+        var sample = NativeReadiness(phase: phase)
+        sample.add(.live, !process.isTerminated && kill(pid, 0) == 0)
+        sample.add(.frontmost, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid)
+        sample.add(.focusedWindow, focusedWindow.map { CFEqual($0, browser) } == true)
+        sample.add(.mounted, descendant(browser) { CFEqual($0, star) } != nil)
+        sample.add(.menuItem, (attribute(kAXEnabledAttribute, of: star) as? Bool) == true)
+        let target = phase == .favoriteBefore ? search : star
+        var focused: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(accessibility, kAXFocusedUIElementAttribute as CFString, &focused)
+        sample.add(.focusRead, .ax(status))
+        sample.add(.focus, focused.map { CFGetTypeID($0) == AXUIElementGetTypeID() && CFEqual($0, target) } == true)
+        // AppKit does not expose another application's effective key-view
+        // loop or its receipt of a PID-directed CGEvent through these APIs.
+        sample.add(.keyboard, .unknown)
+        sample.add(.keyView, .unknown)
+        sample.add(.delivered, .unknown)
+        sample.add(.modifiers, true) // The one requested Shift modifier below.
+        return sample
     }
 
     func type(_ text: String) throws {

@@ -45,7 +45,10 @@ extension XCTestCase {
             }
         }
         let diagnostics = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
-        print("Native child \(method):\n\(diagnostics)")
+        if let directory = environment["MD2_INTERACTION_EVIDENCE_DIR"] {
+            let evidence = URL(fileURLWithPath: directory).appendingPathComponent("native-\(className)-\(selector).log")
+            try Data(diagnostics.utf8).write(to: evidence, options: .atomic)
+        }
         XCTAssertTrue(completed, "Native child exceeded 120s; log: \(log.path)")
         XCTAssertTrue(terminated, "Native child did not terminate; pid: \(process.processIdentifier), log: \(log.path)")
         guard terminated else { return true }
@@ -58,6 +61,13 @@ extension XCTestCase {
         XCTAssertTrue(passed, "Expected native case did not pass (missing, skipped, or failed); log: \(log.path)")
         if completed, process.terminationReason == .exit, process.terminationStatus == 0, markerCount == 1, passed {
             try? FileManager.default.removeItem(at: log)
+        } else {
+            // Keep the independent XCTest stream available without mixing its
+            // suite records with the parent's stdout and stderr.
+            let attachment = XCTAttachment(string: diagnostics)
+            attachment.name = "Native child \(className)/\(selector)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
         }
         return true
     }

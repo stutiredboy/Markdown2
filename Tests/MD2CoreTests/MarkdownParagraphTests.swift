@@ -159,3 +159,26 @@ struct MarkdownParagraphTests {
         }
     }
 }
+
+extension MarkdownParagraphTests {
+    @Test func interleavedContainersPreserveAncestorsOrRefuse() throws {
+        let original = "- first\n  > quoted\n  - child"
+        #expect(MarkdownEditing.edit(original, selection: NSRange(location: 2, length: 16),
+                                    action: .paragraph(.orderedList)) == nil)
+        for (style, expected) in [
+            (Style.orderedList, "1. first\n   > 1. quoted\n   1. child"),
+            (.quote, "> - first\n>   > quoted\n>   - child")
+        ] {
+            let (converted, _) = try apply(style, to: original)
+            #expect(converted.utf8.elementsEqual(expected.utf8))
+            let html = MarkdownRenderer().render(converted).body as NSString
+            let first = html.range(of: "<li data-md2-source-line=\"1\" data-md2-source-end-line=\"3\">first")
+            let quote = html.range(of: "<blockquote data-md2-source-line=\"2\"")
+            let child = html.range(of: "<li data-md2-source-line=\"3\">child</li>")
+            #expect(first.location != NSNotFound && quote.location != NSNotFound && child.location != NSNotFound)
+            #expect(first.location < quote.location && quote.location < child.location)
+        }
+        let quoted = "> - first\n>   > quoted\n>   - child"
+        #expect(try apply(.orderedList, to: quoted).0 == "> 1. first\n>    > 1. quoted\n>    1. child")
+    }
+}

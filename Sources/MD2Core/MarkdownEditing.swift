@@ -392,6 +392,7 @@ public enum MarkdownEditing {
         // Assemble in source order. Inserting thousands of markers into a
         // mutable string backwards would repeatedly move the processed suffix.
         var replacement = ""
+        replacement.reserveCapacity(range.length + changes.count * 4)
         var cursor = first.range.location
         for change in changes {
             replacement += source.substring(with: NSRange(location: cursor, length: change.range.location - cursor))
@@ -502,33 +503,98 @@ public enum MarkdownEditing {
     }
 
     private static func strike(_ source: NSString, _ selection: NSRange) -> Edit? {
-        let text = source.substring(with: selection)
-        guard !text.contains(where: \.isNewline), !isEscaped(source, at: selection.location) else { return nil }
+        let text = source as String
+        guard hasCompleteCharacters(source, selection), text.utf8.count <= MarkdownParsingBudget.maximumWork else { return nil }
+        let selected = source.substring(with: selection)
         let start = selection.location, end = NSMaxRange(selection)
+        guard !selected.contains(where: \.isNewline), !isEscaped(source, at: start) else { return nil }
+        let syntax = MarkdownRenderer.inlineSyntaxRanges(text, checkingContext: true)
+        guard syntax.complete, !syntax.literal.contains(where: { intersects($0, selection) }) else { return nil }
         let adjacent = (start > 0 && source.character(at: start - 1) == 126)
             || (end < source.length && source.character(at: end) == 126)
-        // An empty pair of markers (~~~~) opens a code fence at line start.
-        // Select the spacer so typing the first character replaces it.
-        if selection.length == 0 {
-            guard !adjacent else { return nil }
-            return replacing(selection, with: "~~ ~~", selection: NSRange(location: start + 2, length: 1))
+        let unwrapping: NSRange?
+        if selection.length >= 5, syntax.strike.contains(selection), !adjacent,
+           !selected.hasPrefix("~~~"), !selected.hasSuffix("~~~") {
+            unwrapping = selection
+        } else if selection.length > 0, start >= 2, end + 2 <= source.length {
+            let around = NSRange(location: start - 2, length: selection.length + 4)
+            if syntax.strike.contains(around),
+               (start == 2 || source.character(at: start - 3) != 126),
+               (end + 2 == source.length || source.character(at: end + 2) != 126) {
+                unwrapping = around
+            } else { unwrapping = nil }
+        } else { unwrapping = nil }
+
+        if let unwrapping {
+            guard selectionRespectsInlineTokens(unwrapping, tokens: syntax.tokens) else { return nil }
+            let payload = source.substring(with: NSRange(location: unwrapping.location + 2, length: unwrapping.length - 4))
+            let candidate = source.replacingCharacters(in: unwrapping, with: payload)
+            guard preservesInlineContext(syntax, in: candidate, changing: unwrapping, allowsPlaceholder: false) else { return nil }
+            return replacing(unwrapping, with: payload,
+                             selection: NSRange(location: unwrapping.location, length: payload.utf16.count))
         }
-        if adjacent {
-            guard start >= 2, end + 2 <= source.length,
-                  !isEscaped(source, at: start - 2),
-                  source.substring(with: NSRange(location: start - 2, length: 2)) == "~~",
-                  source.substring(with: NSRange(location: end, length: 2)) == "~~",
-                  (start == 2 || source.character(at: start - 3) != 126),
-                  (end + 2 == source.length || source.character(at: end + 2) != 126) else { return nil }
+
+        guard !adjacent, !selected.hasPrefix("~"), !selected.hasSuffix("~"),
+              !isEscaped(source, at: end),
+              selectionRespectsInlineTokens(selection, tokens: syntax.tokens) else { return nil }
+        let payload = selection.length == 0 ? " " : selected
+        let replacement = "~~" + payload + "~~"
+        let candidate = source.replacingCharacters(in: selection, with: replacement)
+        let expected = NSRange(location: start, length: replacement.utf16.count)
+        guard preservesInlineContext(syntax, in: candidate, changing: selection, allowsPlaceholder: selection.length == 0,
+                                     expectedStrike: expected) else { return nil }
+        return replacing(selection, with: replacement,
+                         selection: NSRange(location: start + 2, length: payload.utf16.count))
+    }
+
+    private static func preservesInlineContext(_ original: MarkdownInlineSyntaxRanges, in candidate: String,
+                                               changing selection: NSRange, allowsPlaceholder: Bool,
+                                               expectedStrike: NSRange? = nil) -> Bool {
+        let updated = MarkdownRenderer.inlineSyntaxRanges(candidate, checkingContext: true)
+        guard updated.complete, original.rows.count == updated.rows.count,
+              original.tokens.compactMap(\.signature) == updated.tokens.compactMap(\.signature) else { return false }
+        if let expectedStrike, updated.strike.filter({ $0 == expectedStrike }).count != 1 { return false }
+        let oldRow = original.rows.firstIndex(where: { $0.bodyOffset >= selection.location })
+        for (index, pair) in zip(original.rows, updated.rows).enumerated() {
+            let (before, after) = pair
+            if before.kind == after.kind, before.parent == after.parent, before.blockStart == after.blockStart { continue }
+            if allowsPlaceholder, index == oldRow, before.kind == .blank, after.kind == .paragraph,
+               before.parent == after.parent, before.blockStart == after.blockStart { continue }
+            return false
         }
-        // Only unwrap a single span. Stripping just the outermost markers of
-        // two adjacent spans would cross out the intervening prose instead.
-        if text.hasPrefix("~") || text.hasSuffix("~") || text.contains("~~") {
-            guard !adjacent, text.hasPrefix("~~"), text.hasSuffix("~~"), text.utf16.count > 4,
-                  !text.hasPrefix("~~~"), !text.hasSuffix("~~~"),
-                  !text.dropFirst(2).dropLast(2).contains("~~") else { return nil }
+        return true
+    }
+
+    private static func selectionRespectsInlineTokens(_ selection: NSRange, tokens: [MarkdownInlineSyntaxRanges.Token]) -> Bool {
+        var rawTags: [String] = []
+        for token in tokens where intersects(token.span, selection) {
+            if let editable = token.editable,
+               selection.length > 0 ? NSIntersectionRange(editable, selection) == selection
+                   : NSLocationInRange(selection.location, editable) { continue }
+            guard NSIntersectionRange(token.span, selection) == token.span, !token.isBlock else { return false }
+            guard let tag = token.rawTag else { continue }
+            let closing = tag.hasPrefix("</")
+            let name = String(tag.dropFirst(closing ? 2 : 1).prefix(while: \.isLetter)).lowercased()
+            if name == "br" || name == "img" || tag.hasSuffix("/>") { continue }
+            if closing {
+                guard rawTags.popLast() == name else { return false }
+            } else {
+                rawTags.append(name)
+            }
         }
-        return wrap(source, selection, marker: "~~")
+        return rawTags.isEmpty
+    }
+
+    private static func intersects(_ span: NSRange, _ edit: NSRange) -> Bool {
+        edit.length == 0 ? NSLocationInRange(edit.location, span) : NSIntersectionRange(span, edit).length > 0
+    }
+
+    private static func hasCompleteCharacters(_ source: NSString, _ selection: NSRange) -> Bool {
+        for offset in [selection.location, NSMaxRange(selection)] where offset > 0 && offset < source.length {
+            if source.character(at: offset - 1) == 13, source.character(at: offset) == 10 { return false }
+            if source.rangeOfComposedCharacterSequence(at: offset).location != offset { return false }
+        }
+        return true
     }
 
     /// Choose a code delimiter wider than any literal run in the selection.
@@ -580,27 +646,84 @@ public enum MarkdownEditing {
     }
 
     private static func mathBlock(_ source: NSString, _ selection: NSRange) -> Edit? {
+        let text = source as String
+        guard hasCompleteCharacters(source, selection) else { return nil }
         let selected = source.substring(with: selection)
         guard !selected.contains("$$") else { return nil }
-        let newline = lineEnding(source, for: line(source, at: selection.location))
+        let lines = MarkdownSourceLine.scan(text)
+        guard let structure = MarkdownRenderer.sourceStructure(lines) else { return nil }
         let start = selection.location, end = NSMaxRange(selection)
-        if start >= 2, end + 2 <= source.length,
-           source.substring(with: NSRange(location: start - 2, length: 2)) == "$$",
-           source.substring(with: NSRange(location: end, length: 2)) == "$$",
-           (start == 2 || [10, 13].contains(source.character(at: start - 3))),
-           (end + 2 == source.length || [10, 13].contains(source.character(at: end + 2))) {
-            return replacing(NSRange(location: start - 2, length: selection.length + 4), with: selected,
+        let first = MarkdownSourceLine.index(of: start, in: lines)
+        let last = MarkdownSourceLine.index(of: max(start, end - 1), in: lines)
+        let localEnding = lines[first].ending
+        let previousEnding = first > 0 ? lines[first - 1].ending : ""
+        let newline = !localEnding.isEmpty ? localEnding : (previousEnding.isEmpty ? "\\n" : previousEnding)
+        let reverse = first == last && start >= 2 && end + 2 <= source.length
+            && source.substring(with: NSRange(location: start - 2, length: 2)) == "$$"
+            && source.substring(with: NSRange(location: end, length: 2)) == "$$"
+            && start - 2 == lines[first].offset
+            && end + 2 == lines[first].offset + lines[first].body.utf16.count
+        let edit: Edit
+        if reverse {
+            guard structure.rows[first].kind == .formula, structure.rows[first].parent == nil,
+                  structure.rows[first].blockStart == first else { return nil }
+            edit = replacing(NSRange(location: start - 2, length: selection.length + 4), with: selected,
                              selection: NSRange(location: start - 2, length: selection.length))
+        } else {
+            guard (first...last).allSatisfy({
+                let row = structure.rows[$0]
+                return row.parent == nil && (row.kind == .paragraph || row.kind == .blank)
+            }) else { return nil }
+            if source.range(of: "`", options: .literal, range: selection).location != NSNotFound
+                || MarkdownRenderer.inlineSyntaxRanges(text).inlineCode.contains(where: {
+                    NSIntersectionRange($0, selection).length > 0 || (selection.length == 0 && NSLocationInRange(start, $0))
+                }) { return nil }
+            let before = start > 0 && ![10, 13].contains(source.character(at: start - 1)) ? newline : ""
+            let after = end < source.length && ![10, 13].contains(source.character(at: end)) ? newline : ""
+            let multiline = selected.contains(where: \.isNewline)
+            let validated = DisplayFormulaEdit.validatedReplacement(selected)
+            if !multiline, !selected.isEmpty, validated == nil { return nil }
+            let open = before + "$$" + (multiline ? newline : "")
+            let close = (multiline && selected.last?.isNewline != true ? newline : "") + "$$"
+            let trailing = selected.last?.isNewline == true ? newline : after
+            edit = replacing(selection, with: open + selected + close + trailing,
+                             selection: NSRange(location: start + open.utf16.count, length: selection.length))
         }
-        let before = start > 0 && ![10, 13].contains(source.character(at: start - 1)) ? newline : ""
-        let after = end < source.length && ![10, 13].contains(source.character(at: end)) ? newline : ""
-        // Single-line formulas stay editable directly from Preview.
-        let multiline = selected.contains(where: \.isNewline)
-        let open = before + "$$" + (multiline ? newline : "")
-        let close = (multiline && selected.last?.isNewline != true ? newline : "") + "$$"
-        let trailing = selected.last?.isNewline == true ? newline : after
-        return replacing(selection, with: open + selected + close + trailing,
-                         selection: NSRange(location: start + open.utf16.count, length: selection.length))
+        let candidate = source.replacingCharacters(in: edit.range, with: edit.replacement)
+        let output = MarkdownSourceLine.scan(candidate)
+        guard let verified = MarkdownRenderer.sourceStructure(output) else { return nil }
+        let changeInRows = output.count - lines.count
+        for oldRow in lines.indices where oldRow < first || oldRow > last {
+            let newRow = oldRow < first ? oldRow : oldRow + changeInRows
+            guard output.indices.contains(newRow),
+                  structure.rows[oldRow].kind == verified.rows[newRow].kind,
+                  output[newRow].body.utf8.elementsEqual(lines[oldRow].body.utf8) else { return nil }
+        }
+        if reverse {
+            guard verified.rows[first].kind == .paragraph || verified.rows[first].kind == .blank,
+                  verified.rows[first].parent == nil else { return nil }
+        } else {
+            let formulaStart = first + (start == lines[first].offset ? 0 : 1)
+            let formulaEnd = MarkdownSourceLine.index(of: NSMaxRange(edit.range) + edit.replacement.utf16.count
+                - edit.range.length - 1, in: output)
+            guard verified.rows[formulaStart].blockStart == formulaStart,
+                  verified.rows[formulaStart].kind == .formula, verified.rows[formulaStart].parent == nil else { return nil }
+            for row in first...max(formulaEnd, last + changeInRows) {
+                let current = verified.rows[row]
+                if current.kind == .formula {
+                    guard current.blockStart == formulaStart, current.parent == nil else { return nil }
+                } else if current.kind != .paragraph && current.kind != .blank || current.parent != nil {
+                    return nil
+                }
+            }
+            if !selected.isEmpty, !selected.contains(where: \.isNewline) {
+                let map = DisplayFormulaSourceMap(markdown: candidate)
+                map.record(line: output[formulaStart].body, number: formulaStart + 1, tex: selected)
+                guard let mapped = map.edits[formulaStart + 1],
+                      NSIntersectionRange(mapped.range, edit.selection) == mapped.range else { return nil }
+            }
+        }
+        return edit
     }
 
     private static func link(_ source: NSString, _ selection: NSRange, clipboard: String?) -> Edit {
@@ -718,51 +841,84 @@ public enum MarkdownEditing {
 }
 
 private extension MarkdownEditing {
-    /// One marker per source line. A quote wraps the whole line, while list
-    /// commands work inside leading quotes and leave the rest of the body alone.
-    private struct ParagraphLine {
+    struct ParagraphLine {
+        let row: Int
         let start: Int
-        let quote: NSRange
-        let quoteDepth: Int
-        let indent: Int
-        let indentation: NSRange
+        let indentations: [NSRange]
+        let quotes: [NSRange]
         let marker: NSRange
         let delimiter: String
         let checkbox: String?
+        let indent: Int
         let contentColumn: Int
 
-        init?(_ line: Line, prefix: Prefix) {
-            let source = prefix.source
-            start = line.range.location
-            let quotes = prefix.markers.prefix(while: \.quote)
-            quoteDepth = quotes.count
-            let leading = line.body.utf16.prefix { $0 == 32 || $0 == 9 }.count
-            quote = NSRange(location: line.range.location + leading, length: quotes.first?.range.length ?? 0)
-            let list = prefix.markers.dropFirst(quoteDepth).first
-            let offset = list?.range.location ?? prefix.end
-            let indentStart = quotes.last.map { NSMaxRange($0.range) } ?? 0
-            indentation = NSRange(location: start + indentStart, length: offset - indentStart)
-            indent = MarkdownIndentation.width(source.substring(with: NSRange(location: indentStart, length: offset - indentStart)))
-            let raw = list.map { source.substring(with: $0.range) } ?? ""
-            delimiter = String(raw.prefix { $0 != " " && $0 != "\t" })
-            let gap = raw.dropFirst(delimiter.count).prefix { $0 == " " || $0 == "\t" }
-            // Excess marker padding starts indented code, not a wider gap.
-            guard MarkdownIndentation.width(String(gap), startingAt: indent + delimiter.count) <= 4 else { return nil }
-            marker = NSRange(location: line.range.location + offset, length: delimiter.utf16.count + gap.utf16.count)
-            contentColumn = indent + (list?.continuation.count ?? 2)
-            // Recognize bare checkboxes as well. Converting "[X] done" into
-            // a task must not prepend an unchecked box to the checked one.
-            let body = source.substring(from: offset + marker.length)
-            checkbox = body.range(of: #"^\[[ xX]\](?:[ \t]|$)"#, options: .regularExpression)
-                .map { String(body[$0]) }
+        init?(_ line: MarkdownSourceLine, row: Int) {
+            self.row = row
+            start = line.offset
+            let source = line.body as NSString
+            var position = 0
+            var indentations: [NSRange] = []
+            var quotes: [NSRange] = []
+            while true {
+                let previous = position
+                while position < source.length, source.character(at: position) == 32 || source.character(at: position) == 9 {
+                    position += 1
+                }
+                indentations.append(NSRange(location: start + previous, length: position - previous))
+                guard position < source.length, source.character(at: position) == 62 else { break }
+                let begin = position
+                position += 1
+                if position < source.length, source.character(at: position) == 32 || source.character(at: position) == 9 {
+                    position += 1
+                }
+                quotes.append(NSRange(location: start + begin, length: position - begin))
+            }
+            self.indentations = indentations
+            self.quotes = quotes
+            let bodyStart = position
+            let indentRange = indentations.last!
+            let indentText = source.substring(with: NSRange(location: indentRange.location - start, length: indentRange.length))
+            indent = MarkdownIndentation.width(indentText)
+            if position < source.length {
+                let first = source.character(at: position)
+                if first == 45 || first == 42 || first == 43 {
+                    position += 1
+                } else {
+                    while position < source.length, (48...57).contains(source.character(at: position)) { position += 1 }
+                    if position > bodyStart, position - bodyStart <= 9, position < source.length,
+                       source.character(at: position) == 46 || source.character(at: position) == 41 {
+                        position += 1
+                    } else { position = bodyStart }
+                }
+            }
+            let delimiterEnd = position
+            while position < source.length, source.character(at: position) == 32 || source.character(at: position) == 9 {
+                position += 1
+            }
+            if position == delimiterEnd || MarkdownLine.isHorizontalRule(line.body) { position = bodyStart }
+            delimiter = position > bodyStart
+                ? source.substring(with: NSRange(location: bodyStart, length: delimiterEnd - bodyStart)) : ""
+            let gap = position > bodyStart
+                ? source.substring(with: NSRange(location: delimiterEnd, length: position - delimiterEnd)) : ""
+            guard MarkdownIndentation.width(gap, startingAt: indent + delimiter.utf16.count) <= 4 else { return nil }
+            marker = NSRange(location: start + bodyStart, length: position - bodyStart)
+            contentColumn = MarkdownIndentation.contentColumn(markerIndent: indent, delimiterWidth: delimiter.utf16.count, gap: gap)
+            var checkbox: String?
+            if position + 3 <= source.length, source.character(at: position) == 91, source.character(at: position + 2) == 93,
+               [32, 88, 120].contains(source.character(at: position + 1)),
+               position + 3 == source.length || [32, 9].contains(source.character(at: position + 3)) {
+                let length = min(4, source.length - position)
+                checkbox = source.substring(with: NSRange(location: position, length: length))
+            }
+            self.checkbox = checkbox
         }
 
-        var ordered: Bool { delimiter.first?.isNumber == true }
+        var ordered: Bool { delimiter.utf8.first.map { (48...57).contains($0) } ?? false }
         var bullet: Bool { !delimiter.isEmpty && !ordered }
 
         func matches(_ style: ParagraphStyle) -> Bool {
             switch style {
-            case .quote: return quote.length > 0
+            case .quote: return !quotes.isEmpty
             case .orderedList: return ordered
             case .unorderedList: return bullet
             case .taskList: return bullet && checkbox != nil
@@ -771,114 +927,211 @@ private extension MarkdownEditing {
     }
 
     static func paragraph(_ source: NSString, _ selection: NSRange, style: ParagraphStyle) -> Edit? {
-        let lines = selectedLines(source, selection)
-        guard let first = lines.first else { return nil }
-        let parent = enclosingList(source, current: first)
-        // Scan preceding fences once. Reject a selection that crosses a fence
-        // (including a closing marker) rather than editing a partial block.
-        guard codeContext(source, through: first.range.location, current: first, parent: parent) == nil else { return nil }
+        let text = source as String
+        guard hasCompleteCharacters(source, selection), text.utf8.count <= MarkdownParsingBudget.maximumWork else { return nil }
+        let lines = MarkdownSourceLine.scan(text)
+        let first = MarkdownSourceLine.index(of: selection.location, in: lines)
+        let last = MarkdownSourceLine.index(of: max(selection.location, NSMaxRange(selection) - 1), in: lines)
+        if first == 0, selection.length == source.length,
+           let flat = flatListEdit(lines, selection: selection, style: style) { return flat }
+        guard let structure = MarkdownRenderer.sourceStructure(lines) else { return nil }
         var items: [ParagraphLine] = []
-        // Track parent columns while walking the selection. Searching back
-        // through previous siblings for every indented item is quadratic.
-        var containers: [ParagraphLine] = []
-        if let parent, let container = ParagraphLine(parent, prefix: parent.prefix) {
-            containers.append(container)
-        }
-        for line in lines {
-            if lines.count > 1 && line.body.trimmingCharacters(in: .whitespaces).isEmpty { continue }
-            let prefix = line.prefix
-            guard MarkdownFence.opening(in: prefix.source.substring(from: prefix.end)) == nil,
-                  let item = ParagraphLine(line, prefix: prefix) else { return nil }
-            while let last = containers.last,
-                  last.quoteDepth != item.quoteDepth || item.indent < last.contentColumn {
-                containers.removeLast()
+        items.reserveCapacity(last - first + 1)
+        for index in first...last {
+            let original = lines[index]
+            if first != last, original.body.trimmedMarkdownLine.isEmpty { continue }
+            let role = structure.rows[index].kind
+            guard role == .paragraph || role == .item || role == .blank || role == .heading || role == .rule,
+                  let item = ParagraphLine(original, row: index) else { return nil }
+            if role == .item {
+                let body = (original.body as NSString).substring(from: NSMaxRange(item.marker) - item.start)
+                // Preserve the established refusal for inline fence-looking
+                // item text until the complete container can be edited safely.
+                if MarkdownFence.opening(in: body) != nil { return nil }
             }
-            if item.indent >= 4 {
-                guard let container = containers.last, item.indent < container.contentColumn + 4 else { return nil }
-            }
-            if item.marker.length > 0 { containers.append(item) }
             items.append(item)
         }
-
-        let remove = items.allSatisfy { $0.matches(style) }
-        let quoteOffset = items.lazy.map { $0.quote.location - $0.start }.min() ?? 0
-        var changes: [Change] = []
-        // The renderer measures child indentation relative to the parent's
-        // content column. Preserve that distance in both directions, including
-        // a wide ordered marker shrinking to a bullet after a blank line.
-        struct Level {
-            let contentColumn: Int
-            let newContentColumn: Int
-            let number: Int
-            let protectedFrom: Int?
-        }
-        var levels: [Level] = []
-        var previousDepth: Int?
-        for item in items {
-            if previousDepth != item.quoteDepth { levels.removeAll() }
-            previousDepth = item.quoteDepth
-            var sibling: Level?
-            while let last = levels.last, item.indent < last.contentColumn {
-                sibling = levels.removeLast()
+        guard !items.isEmpty else { return nil }
+        let paths = items.map { structure.ancestors(of: $0.row) }
+        for path in paths {
+            for node in path {
+                let ancestor = structure.containers[node]
+                guard case .item = ancestor.kind else { continue }
+                let original = lines[ancestor.line]
+                guard let marker = ParagraphLine(original, row: ancestor.line) else { return nil }
+                let body = (original.body as NSString).substring(from: NSMaxRange(marker.marker) - marker.start)
+                if MarkdownFence.opening(in: body) != nil { return nil }
             }
-            let number = sibling.map { nextOrderedMarkerNumber($0.number) }
-                ?? (Int(item.delimiter.dropLast()) ?? 1)
-            let shift = levels.last.map { $0.newContentColumn - $0.contentColumn } ?? 0
+        }
+        var common = paths[0]
+        for path in paths.dropFirst() {
+            let shared = zip(common, path).prefix { $0 == $1 }.count
+            if shared < common.count { common.removeSubrange(shared...) }
+        }
+        let unselectedList = common.lastIndex {
+            if case .item = structure.containers[$0].kind { return !(first...last).contains(structure.containers[$0].line) }
+            return false
+        }
+        let quoteTarget = unselectedList.map { $0 + 1 } ?? 0
+        func hasTargetQuote(_ path: [Int]) -> Bool {
+            guard quoteTarget < path.count else { return false }
+            return structure.containers[path[quoteTarget]].kind == .quote
+        }
+        let removing = style == .quote
+            ? paths.allSatisfy(hasTargetQuote)
+            : items.allSatisfy { $0.matches(style) }
+        let quoteBase = common.prefix(quoteTarget).filter { structure.containers[$0].kind == .quote }.count
+        let listBaseColumn: Int = if let unselectedList,
+                                      case .item(let column) = structure.containers[common[unselectedList]].kind { column }
+                                  else { 0 }
+        let quoteOffset = items.map { item -> Int in
+            let whitespace = item.indentations[min(quoteBase, item.indentations.count - 1)]
+            let before = source.substring(with: whitespace)
+            let retained = MarkdownIndentation.width(before) <= listBaseColumn
+                ? whitespace.length
+                : whitespace.length - MarkdownIndentation.dropping(before, columns: listBaseColumn).utf16.count
+            return max(0, retained)
+        }.min() ?? 0
+
+        var numbers: [Int?: Int] = [:]
+        var updatedColumns: [Int: Int] = [:]
+        var removedItems: Set<Int> = []
+        var quoteEdits: [Int: Bool] = [:]
+        var changes: [Change] = []
+        changes.reserveCapacity(items.count)
+        for (item, path) in zip(items, paths) {
+            if style == .quote {
+                let existing = hasTargetQuote(path)
+                if removing, existing, quoteBase < item.quotes.count {
+                    changes.append(Change(range: item.quotes[quoteBase], text: ""))
+                    quoteEdits[item.row] = false
+                } else if !removing, !existing {
+                    let offset = item.indentations[min(quoteBase, item.indentations.count - 1)].location + quoteOffset
+                    changes.append(Change(range: NSRange(location: offset, length: 0), text: "> "))
+                    quoteEdits[item.row] = true
+                }
+                continue
+            }
+            var quoteDepth = 0
+            var shift = 0
+            for node in path {
+                switch structure.containers[node].kind {
+                case .item(let column):
+                    shift = (updatedColumns[structure.containers[node].line] ?? column) - column
+                case .quote:
+                    if shift != 0 {
+                        guard quoteDepth < item.indentations.count,
+                              let change = shiftedIndent(item.indentations[quoteDepth], in: source, by: shift) else { return nil }
+                        changes.append(change)
+                    }
+                    shift = 0
+                    quoteDepth += 1
+                }
+            }
+            if shift != 0 {
+                guard let change = shiftedIndent(item.indentations.last!, in: source, by: shift) else { return nil }
+                changes.append(change)
+            }
             let indent = item.indent + shift
             var newColumn = item.contentColumn + shift
-            if shift != 0 {
-                changes.append(Change(range: item.indentation, text: String(repeating: " ", count: indent)))
-            }
-            if style == .quote {
-                if remove {
-                    changes.append(Change(range: item.quote, text: ""))
-                } else if !item.matches(style) {
-                    // Preserve relative indentation *inside* the quotation.
-                    changes.append(Change(range: NSRange(location: item.start + quoteOffset, length: 0), text: "> "))
-                }
-            } else if style == .taskList {
-                if remove, let checkbox = item.checkbox {
+            let parent = structure.rows[item.row].parent
+            if style == .taskList {
+                if removing, let checkbox = item.checkbox {
                     changes.append(Change(range: NSRange(location: NSMaxRange(item.marker), length: checkbox.utf16.count), text: ""))
                 } else if !item.matches(style) {
                     let bullet = item.bullet ? item.delimiter : "-"
                     changes.append(Change(range: item.marker, text: bullet + (item.checkbox == nil ? " [ ] " : " ")))
                     newColumn = indent + 2
                 }
-            } else if remove {
-                // A checked item retains its authored status even without a bullet.
+            } else if removing {
                 changes.append(Change(range: item.marker, text: ""))
                 newColumn = indent
+                removedItems.insert(item.row)
             } else {
-                let delimiter = style == .orderedList ? "\(number)." : (item.bullet ? item.delimiter : "-")
-                changes.append(Change(range: item.marker, text: delimiter + " "))
-                newColumn = indent + delimiter.count + 1
+                let number = numbers[parent].map(nextOrderedMarkerNumber) ?? (Int(item.delimiter.dropLast()) ?? 1)
+                numbers[parent] = number
+                let marker = style == .orderedList ? "\(number)." : (item.bullet ? item.delimiter : "-")
+                changes.append(Change(range: item.marker, text: marker + " "))
+                newColumn = indent + marker.utf16.count + 1
             }
-            let affectsChildren = item.marker.length > 0 &&
-                (item.contentColumn != newColumn || (style == .quote && (remove || !item.matches(style))))
-            let threshold = newColumn > indent ? min(item.contentColumn, newColumn) : item.contentColumn
-            levels.append(Level(contentColumn: item.contentColumn, newContentColumn: newColumn,
-                                number: number, protectedFrom: affectsChildren ? threshold : nil))
+            if structure.rows[item.row].kind == .item { updatedColumns[item.row] = newColumn }
         }
 
-        // Do not move text outside the selected lines or silently detach an
-        // unselected child/continuation. Selecting the entire group is safe.
-        if let threshold = levels.compactMap(\.protectedFrom).min(),
-           let depth = previousDepth, let last = lines.last {
-            var position = NSMaxRange(last.range)
-            while position < source.length {
-                let next = line(source, at: position)
-                position = NSMaxRange(next.range)
-                let prefix = next.prefix
-                let quotes = prefix.markers.prefix(while: \.quote).prefix(depth)
-                guard quotes.count == depth else { break }
-                let start = quotes.last.map { NSMaxRange($0.range) } ?? 0
-                let body = prefix.source.substring(from: start)
-                if body.trimmingCharacters(in: .whitespaces).isEmpty { continue }
-                if MarkdownIndentation.width(body) >= threshold { return nil }
-                break
+        guard let edit = changedLines(source, selection, changes: changes) else { return nil }
+        if first == last, structure.rows[first].kind == .blank { return edit }
+        let candidate = source.replacingCharacters(in: edit.range, with: edit.replacement)
+        let candidates = MarkdownSourceLine.scan(candidate)
+        guard candidates.count == lines.count, let updated = MarkdownRenderer.sourceStructure(candidates) else { return nil }
+        var pairedQuotes: [Int: Int] = [:]
+        var reversedQuotes: [Int: Int] = [:]
+        for row in lines.indices {
+            let selected = (first...last).contains(row)
+            guard selected || (structure.rows[row].kind == updated.rows[row].kind
+                               && candidates[row].body.utf8.elementsEqual(lines[row].body.utf8)) else { return nil }
+            if structure.rows[row].kind == .blank, updated.rows[row].kind == .blank,
+               lines[row].body.trimmedMarkdownLine.isEmpty, quoteEdits[row] == nil { continue }
+            var before = structure.ancestors(of: row)
+            var after = updated.ancestors(of: row)
+            if let added = quoteEdits[row] {
+                if added {
+                    guard quoteTarget < after.count, updated.containers[after[quoteTarget]].kind == .quote else { return nil }
+                    after.remove(at: quoteTarget)
+                } else {
+                    guard quoteTarget < before.count, structure.containers[before[quoteTarget]].kind == .quote else { return nil }
+                    before.remove(at: quoteTarget)
+                }
+            }
+            before.removeAll { node in
+                if selected, case .item = structure.containers[node].kind { return removedItems.contains(structure.containers[node].line) }
+                return false
+            }
+            guard before.count == after.count else { return nil }
+            for (oldNode, newNode) in zip(before, after) {
+                switch (structure.containers[oldNode].kind, updated.containers[newNode].kind) {
+                case (.item, .item):
+                    guard structure.containers[oldNode].line == updated.containers[newNode].line else { return nil }
+                case (.quote, .quote):
+                    guard pairedQuotes[oldNode] == nil || pairedQuotes[oldNode] == newNode,
+                          reversedQuotes[newNode] == nil || reversedQuotes[newNode] == oldNode else { return nil }
+                    pairedQuotes[oldNode] = newNode
+                    reversedQuotes[newNode] = oldNode
+                default: return nil
+                }
             }
         }
-        return changedLines(source, selection, changes: changes)
+        return edit
+    }
+
+    private static func shiftedIndent(_ range: NSRange, in source: NSString, by delta: Int) -> Change? {
+        let original = source.substring(with: range)
+        let width = MarkdownIndentation.width(original)
+        guard width + delta >= 0 else { return nil }
+        let adjusted: String
+        if delta > 0, !original.contains("\t") { adjusted = String(repeating: " ", count: delta) + original }
+        else { adjusted = String(repeating: " ", count: width + delta) }
+        return Change(range: range, text: adjusted)
+    }
+
+    /// Flat, unindented bullet runs stay root siblings after replacing their
+    /// markers. Their first content scalar excludes thematic rules and their
+    /// source contains no table delimiters. No container rescan is needed.
+    static func flatListEdit(_ lines: [MarkdownSourceLine], selection: NSRange, style: ParagraphStyle) -> Edit? {
+        guard style == .orderedList || style == .taskList else { return nil }
+        var replacement = ""
+        replacement.reserveCapacity(selection.length + lines.count * 5)
+        var number = 0
+        for line in lines {
+            if line.body.isEmpty, line.ending.isEmpty { continue }
+            guard line.body.hasPrefix("- "), let first = line.body.unicodeScalars.dropFirst(2).first,
+                  CharacterSet.letters.contains(first), !line.body.utf8.contains(124) else { return nil }
+            number += 1
+            replacement += style == .taskList ? "- [ ] " : "\(number). "
+            replacement += line.body.dropFirst(2)
+            replacement += line.ending
+        }
+        guard number > 0 else { return nil }
+        return replacing(selection, with: replacement, selection: NSRange(
+            location: style == .taskList ? 6 : 3, length: replacement.utf16.count - (style == .taskList ? 6 : 3)))
     }
 }
 

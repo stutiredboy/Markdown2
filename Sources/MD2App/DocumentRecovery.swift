@@ -32,10 +32,14 @@ struct DocumentFileIdentity: Codable, Sendable {
 
     var isFolderFile: Bool { folderEntry != nil }
 
-    init(url: URL) {
+    init(url: URL, liveHandle: FileHandle? = nil) {
         bookmark = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
-        let descriptor = open(url.path, O_EVTONLY)
-        if descriptor >= 0 { handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true) }
+        if let liveHandle {
+            handle = liveHandle
+        } else {
+            let descriptor = open(url.path, O_EVTONLY | O_CLOEXEC)
+            if descriptor >= 0 { handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true) }
+        }
     }
 
     init(copyReference: DocumentCopyFileReference) {
@@ -52,50 +56,77 @@ struct DocumentFileIdentity: Codable, Sendable {
     }
 
     func reopenFolderFile(at url: URL) -> DocumentCopyFileReference? {
-        guard isFolderFile,
-              let reference = try? DocumentCopyFileReference.open(at: url, noFollowAncestors: true),
-              matchesFolderEntry(reference) else { return nil }
+        try? verifiedFolderFile(at: url)
+    }
+
+    func verifiedFolderFile(at url: URL) throws -> DocumentCopyFileReference {
+        guard isFolderFile else { throw DocumentFileAccessError.identityChanged }
+        let reference = try DocumentCopyFileReference.open(at: url, noFollowAncestors: true)
+        guard matchesFolderEntry(reference) else { throw DocumentFileAccessError.identityChanged }
         return reference
     }
 
     func resolve(fallback: URL) -> URL? {
+        try? resolveVerified(fallback: fallback)
+    }
+
+    func resolveVerified(fallback: URL) throws -> URL {
         if let copyReference {
-            guard let resolved = copyReference.currentURL() else { return nil }
-            if isFolderFile { return reopenFolderFile(at: resolved) == nil ? nil : resolved }
+            let resolved = try copyReference.verifiedCurrentURL()
+            if isFolderFile {
+                _ = try verifiedFolderFile(at: resolved)
+                return resolved
+            }
             return resolved.resolvingSymlinksInPath() == fallback.resolvingSymlinksInPath() ? fallback : resolved
         }
-        if isFolderFile { return reopenFolderFile(at: fallback) == nil ? nil : fallback }
-        if let liveURL = liveURL() { return usableURL(liveURL, fallback: fallback) }
+        if isFolderFile {
+            _ = try verifiedFolderFile(at: fallback)
+            return fallback
+        }
+        if let liveURL = try liveURL() { return try usableURL(liveURL, fallback: fallback) }
         if let bookmark {
             var stale = false
             if let resolved = try? URL(resolvingBookmarkData: bookmark,
                                       options: [.withoutUI, .withoutMounting],
-                                      relativeTo: nil, bookmarkDataIsStale: &stale),
-               FileManager.default.fileExists(atPath: resolved.path) {
-                return usableURL(resolved, fallback: fallback)
+                                      relativeTo: nil, bookmarkDataIsStale: &stale) {
+                do {
+                    _ = try DocumentStableRead.pathInfo(resolved, followingSymlink: true)
+                    return try usableURL(resolved, fallback: fallback)
+                } catch DocumentFileAccessError.missing {
+                    if resolved.pathComponents.contains(".Trash") || resolved.pathComponents.contains(".Trashes") {
+                        throw DocumentFileAccessError.missing
+                    }
+                }
             }
         }
         // Atomic replacement intentionally changes the inode at the same path.
-        return FileManager.default.fileExists(atPath: fallback.path) ? fallback : nil
+        _ = try DocumentStableRead.pathInfo(fallback, followingSymlink: false)
+        return try usableURL(fallback, fallback: fallback)
     }
 
-    private func usableURL(_ resolved: URL, fallback: URL) -> URL? {
+    private func usableURL(_ resolved: URL, fallback: URL) throws -> URL {
         // Moving to Trash is deletion, not a new save destination.
         guard !resolved.pathComponents.contains(".Trash"),
-              !resolved.pathComponents.contains(".Trashes") else { return nil }
+              !resolved.pathComponents.contains(".Trashes") else { throw DocumentFileAccessError.missing }
         return resolved.resolvingSymlinksInPath() == fallback.resolvingSymlinksInPath() ? fallback : resolved
     }
 
-    private func liveURL() -> URL? {
+    private func liveURL() throws -> URL? {
         guard let handle else { return nil }
-        var info = stat()
-        guard fstat(handle.fileDescriptor, &info) == 0, info.st_nlink > 0 else { return nil }
+        let info = try DocumentStableRead.fileInfo(handle.fileDescriptor)
+        guard info.st_nlink > 0 else { return nil }
         var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        guard fcntl(handle.fileDescriptor, F_GETPATH, &path) == 0 else { return nil }
+        while fcntl(handle.fileDescriptor, F_GETPATH, &path) != 0 {
+            let code = errno
+            if code != EINTR { throw DocumentFileAccessError.system(code) }
+        }
         let bytes = path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
         let url = URL(fileURLWithPath: String(decoding: bytes, as: UTF8.self))
-        var current = stat()
-        guard stat(url.path, &current) == 0, current.st_ino == info.st_ino, current.st_dev == info.st_dev else { return nil }
+        let current: stat
+        do {
+            current = try DocumentStableRead.pathInfo(url, followingSymlink: true)
+        } catch DocumentFileAccessError.missing { return nil }
+        guard DocumentCopyFileIdentity(current) == DocumentCopyFileIdentity(info) else { return nil }
         return url
     }
 }
@@ -112,9 +143,11 @@ struct DocumentRecoverySnapshot: Codable, Sendable {
     var windowFrame: String?
     var updatedAt = Date()
     var linkedSave: DocumentLinkedSaveIntent?
+    var requiresConflictReview: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case version, id, text, fileURL, identity, format, fingerprint, isDirty, windowFrame, updatedAt, linkedSave
+        case requiresConflictReview
     }
 
     init(id: UUID, text: String, fileURL: URL?, identity: DocumentFileIdentity?,
@@ -143,6 +176,7 @@ struct DocumentRecoverySnapshot: Codable, Sendable {
         windowFrame = try values.decodeIfPresent(String.self, forKey: .windowFrame)
         updatedAt = try values.decode(Date.self, forKey: .updatedAt)
         linkedSave = try values.decodeIfPresent(DocumentLinkedSaveIntent.self, forKey: .linkedSave)
+        requiresConflictReview = try values.decodeIfPresent(Bool.self, forKey: .requiresConflictReview)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -158,6 +192,7 @@ struct DocumentRecoverySnapshot: Codable, Sendable {
         try values.encodeIfPresent(windowFrame, forKey: .windowFrame)
         try values.encode(updatedAt, forKey: .updatedAt)
         try values.encodeIfPresent(linkedSave, forKey: .linkedSave)
+        try values.encodeIfPresent(requiresConflictReview, forKey: .requiresConflictReview)
     }
 }
 

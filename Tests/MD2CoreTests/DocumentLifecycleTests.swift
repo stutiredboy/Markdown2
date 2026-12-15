@@ -124,7 +124,8 @@ struct DocumentRecoveryTests {
         store.text += "🚀"
         #expect(try await waitForDocumentState { store.encodingConversionRequest != nil })
         #expect(try Data(contentsOf: url) == original)
-        store.resolveEncodingConversion(convertToUTF8: false)
+        let request = try #require(store.encodingConversionRequest)
+        store.resolveEncodingConversion(requestID: request.id, convertToUTF8: false)
         #expect(store.isDirty)
         #expect(store.fileFormat.encoding == .gbk)
         #expect(store.persistRecoveryNow())
@@ -135,7 +136,7 @@ struct DocumentRecoveryTests {
         let restored = DocumentStore(recoveryRepository: repository)
         restored.restore(snapshot)
         #expect(restored.text == "周报🚀")
-        restored.resolveEncodingConversion(convertToUTF8: true)
+        restored.convertRecoveredDraftToUTF8()
         #expect(try String(contentsOf: url, encoding: .utf8) == "周报🚀")
         #expect(restored.fileFormat.encoding == .utf8)
         restored.closeDocument(discardRecovery: true)

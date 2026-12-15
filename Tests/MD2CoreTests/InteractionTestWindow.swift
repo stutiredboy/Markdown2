@@ -21,6 +21,7 @@ final class InteractionTestWindow {
     let window: NSWindow
     let suite = "FindInteractionGUITests-\(UUID().uuidString)"
     let settings: AppSettings
+    private var exercisedPreviewTrack = false
     init(store: DocumentStore = DocumentStore(), window: NSWindow? = nil) {
         _ = NSApplication.shared
         self.store = store
@@ -103,18 +104,27 @@ final class InteractionTestWindow {
     /// still contain about:blank or an outgoing render. Never run find ourselves
     /// to satisfy the condition: the product must restore its own query.
     func waitForPage(_ predicate: String, in web: WKWebView, context: String,
-                     requireLoaded: Bool = true, file: StaticString = #filePath, line: UInt = #line) throws {
+                     requireLoaded: Bool = true, requireKeyWindow: Bool = false,
+                     supervisedCheck: (() throws -> Void)? = nil,
+                     file: StaticString = #filePath, line: UInt = #line) throws {
         var satisfied = false
         var lastError: Error?
+        var stopped: Error?
         spin(until: {
+            do { try supervisedCheck?() } catch { stopped = error; return true }
+            if requireKeyWindow { deliverTrackWindowEvents() }
             do {
                 let matches = try js(predicate, web) as? Bool == true
                 let loaded = (web.navigationDelegate as? MarkdownPreviewView.Coordinator)?.isLoaded == true
                 satisfied = matches && (!requireLoaded || (loaded && !web.isLoading))
+                    && (!requireKeyWindow || (web.window === window && window.isKeyWindow))
             } catch { lastError = error }
             return satisfied
         })
+        if let stopped { throw stopped }
+        try supervisedCheck?()
         guard !satisfied else { return }
+        if supervisedCheck != nil { throw ClipboardFault.context }
         let page = try? js("""
             JSON.stringify({url:location.href,ready:document.readyState,
               text:document.querySelector('main')?.textContent.slice(0,600),
@@ -128,20 +138,84 @@ final class InteractionTestWindow {
             file: file, line: line)
     }
 
-    func clickPreviewScrollTrack(in web: WKWebView) throws {
-        // Wake the transient system scrollbar on Macs configured to hide it.
-        // The track click must then advance past the current reading position.
-        _ = try js("scrollBy(0, -8); true", web)
-        let location = web.convert(NSPoint(x: web.bounds.maxX - 5, y: web.bounds.height * 0.85), to: nil)
-        for kind: NSEvent.EventType in [.mouseMoved, .leftMouseDown, .leftMouseUp] {
-            let event = try XCTUnwrap(NSEvent.mouseEvent(with: kind, location: location, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                context: nil, eventNumber: 0, clickCount: kind == .mouseMoved ? 0 : 1, pressure: kind == .leftMouseDown ? 1 : 0))
-            switch kind {
-            case .mouseMoved: web.mouseMoved(with: event)
-            case .leftMouseDown: web.mouseDown(with: event)
-            default: web.mouseUp(with: event)
+
+    private struct PreviewMountPage: Equatable {
+        let coordinator: MarkdownPreviewView.Coordinator
+        let navigation: WKNavigation
+        let url: URL
+
+        static func == (left: Self, right: Self) -> Bool {
+            left.coordinator === right.coordinator && left.navigation === right.navigation && left.url == right.url
+        }
+    }
+
+    func waitForSupervisedPreview(_ predicate: String, in web: WKWebView, check: () throws -> Void,
+                                  authorize: (SupervisedPreviewMountActivation) throws -> Void,
+                                  activate: (SupervisedPreviewMountActivation) -> Void) throws {
+        let mount = SupervisedPreviewMount<PreviewMountPage>()
+
+        func state() -> SupervisedPreviewMount<PreviewMountPage>.WindowState {
+            let coordinator = web.navigationDelegate as? MarkdownPreviewView.Coordinator
+            let page: PreviewMountPage?
+            if let coordinator, let navigation = coordinator.documentLoader.currentNavigation,
+               let url = coordinator.documentLoader.documentPageURL {
+                page = PreviewMountPage(coordinator: coordinator, navigation: navigation, url: url)
+            } else {
+                page = nil
             }
+            return .init(page: page, owned: web.window === window, visible: window.isVisible,
+                         ready: coordinator?.isLoaded == true && !web.isLoading && web.url == page?.url,
+                         key: window.isKeyWindow)
+        }
+
+        func advance(_ deadline: ContinuousClock.Instant) {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { return }
+            let parts = remaining.components
+            let delay = min(0.01, Double(parts.seconds) + Double(parts.attoseconds) / 1e18)
+            _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(delay))
+        }
+
+        try mount.activateInitiallyIfNeeded(state: state, check: check, authorize: authorize, activate: activate)
+        try mount.waitForKey(state: state, evaluate: { deadline in
+            deliverTrackWindowEvents()
+            try check()
+            guard ContinuousClock.now < deadline else { throw ClipboardFault.expired }
+            var reply: Result<Any, Error>?
+            web.evaluateJavaScript(predicate, in: nil, in: .page) { reply = $0 }
+            while reply == nil, ContinuousClock.now < deadline {
+                try check()
+                advance(deadline)
+            }
+            guard case let .success(value)? = reply else { return false }
+            return value as? Bool == true
+        }, check: check, authorize: authorize, activate: activate, advance: advance)
+    }
+
+    func measurePreviewScrollTrack(_ trial: PreviewScrollTrackGroup.Trial, in web: WKWebView,
+                                   from start: Double, past target: Double, reposition: Bool = false) throws
+        -> PreviewScrollTrackGroup.Sample {
+        exercisedPreviewTrack = true
+        // The contained WebKit instance must be drawable even when XCTest is
+        // not the active application. Deliver no desktop mouse or key events.
+        window.ignoresMouseEvents = true
+        window.orderFrontRegardless()
+        deliverTrackWindowEvents()
+        do {
+            return try PreviewScrollTrackProbe(host: self, web: web).measure(trial, from: start, past: target, reposition: reposition)
+        } catch {
+            NSLog("Scroll track %@ %@: %@", trial.input.rawValue, trial.role.rawValue, String(describing: error))
+            throw error
+        }
+    }
+
+    /// Deliver only window-system notifications queued for the XCTest host.
+    /// AppKit's run loop alone may leave visibility notifications unread.
+    func deliverTrackWindowEvents() {
+        for _ in 0..<8 {
+            guard let event = NSApp.nextEvent(matching: .appKitDefined, until: .now, inMode: .default,
+                                             dequeue: true) else { break }
+            NSApp.sendEvent(event)
         }
     }
 
@@ -174,7 +248,7 @@ final class InteractionTestWindow {
         }
     }
 
-    private func previewMouseEvent(_ type: NSEvent.EventType, at point: NSPoint, in web: WKWebView,
+    func previewMouseEvent(_ type: NSEvent.EventType, at point: NSPoint, in web: WKWebView,
                                    count: Int = 1, modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
         let y = web.isFlipped ? point.y : web.bounds.height - point.y
         let location = web.convert(NSPoint(x: point.x, y: y), to: nil)
@@ -212,7 +286,9 @@ final class InteractionTestWindow {
     }
     func close() {
         window.orderOut(nil)
-        window.contentView = nil
+        if !exercisedPreviewTrack { window.contentView = nil }
+        // Keep the hosting view attached while outstanding WebKit callbacks
+        // finish. The window retains it until the fixture releases the window.
         spin()
         UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
     }
@@ -223,5 +299,95 @@ final class InteractionTestWindow {
     func spin(until predicate: () -> Bool, timeout: TimeInterval = 5) {
         let deadline = Date().addingTimeInterval(timeout)
         while !predicate(), Date() < deadline { _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01)) }
+    }
+}
+
+enum SupervisedPreviewMountActivation: String { case initial, waiting }
+
+/// One activation allowance for the window's entire supervised mount.
+@MainActor
+final class SupervisedPreviewMount<Page: Equatable> {
+    typealias Activation = SupervisedPreviewMountActivation
+
+    struct WindowState {
+        let page: Page?
+        let owned: Bool
+        let visible: Bool
+        let ready: Bool
+        let key: Bool
+    }
+
+    private let now: () -> ContinuousClock.Instant
+    private var usedActivation = false
+    private var began = false
+
+    init(now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }) {
+        self.now = now
+    }
+
+    func activateInitiallyIfNeeded(state: () -> WindowState, check: () throws -> Void,
+                                   authorize: (Activation) throws -> Void, activate: (Activation) -> Void) throws {
+        guard !began else { throw ClipboardFault.reentry }
+        guard !state().key, !usedActivation else { return }
+        usedActivation = true
+        try authorize(.initial)
+        try check()
+        let current = state()
+        guard current.owned, current.visible else { throw ClipboardFault.context }
+        if !current.key { activate(.initial) }
+    }
+
+    func waitForKey(state: () -> WindowState, evaluate: (ContinuousClock.Instant) throws -> Bool,
+                    check: () throws -> Void, authorize: (Activation) throws -> Void,
+                    activate: (Activation) -> Void, advance: (ContinuousClock.Instant) -> Void) throws {
+        guard !began else { throw ClipboardFault.reentry }
+        began = true
+        let deadline = now() + .seconds(5)
+        var pinnedPage: Page?
+
+        func withinBudget() throws {
+            guard now() < deadline else { throw ClipboardFault.expired }
+        }
+
+        func verify() throws {
+            try withinBudget()
+            try check()
+            try withinBudget()
+        }
+
+        func requireOriginal(_ current: WindowState) throws {
+            guard current.owned, current.visible else { throw ClipboardFault.context }
+            if let pinnedPage {
+                guard current.page == pinnedPage else { throw ClipboardFault.context }
+            } else {
+                pinnedPage = current.page
+            }
+        }
+
+        while true {
+            try verify()
+            let before = state()
+            try requireOriginal(before)
+            try withinBudget()
+            let matches = try evaluate(deadline)
+            try verify()
+            let after = state()
+            try requireOriginal(after)
+            if matches, let page = before.page, after.page == page, after.ready {
+                try withinBudget()
+                if after.key { return }
+                if !usedActivation {
+                    usedActivation = true
+                    try authorize(.waiting)
+                    try verify()
+                    let current = state()
+                    try requireOriginal(current)
+                    guard current.page == page, current.ready else { throw ClipboardFault.context }
+                    try withinBudget()
+                    if !current.key { activate(.waiting) }
+                }
+            }
+            advance(deadline)
+        }
     }
 }

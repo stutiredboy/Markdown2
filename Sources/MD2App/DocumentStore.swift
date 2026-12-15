@@ -22,6 +22,7 @@ final class DocumentStore: ObservableObject {
             stopConversion(sourceChanged: true)
             textMutationRevision &+= 1
             sourceLineRevision &+= 1
+            if encodingConversionRequest != nil { encodingConversionRequest = nil }
             // The expensive full-document render that feeds the preview/stats is
             // coalesced off the keystroke path (see `scheduleRender`) so sustained
             // typing is never blocked by a whole-document re-render on every
@@ -164,6 +165,7 @@ final class DocumentStore: ObservableObject {
     @Published private(set) var fileURL: URL? {
         didSet {
             if oldValue != fileURL {
+                invalidateEncodingBinding()
                 stopConversion(sourceChanged: true)
                 editorSession.invalidatePasteContext()
             }
@@ -171,17 +173,37 @@ final class DocumentStore: ObservableObject {
     }
     @Published private(set) var isDirty = false
     @Published private(set) var fileFormat = MarkdownFileFormat()
+    private var diskFileFormat: MarkdownFileFormat?
     @Published private(set) var backingFileMissing = false {
         didSet {
-            if backingFileMissing && !oldValue { stopConversion(sourceChanged: true) }
+            if backingFileMissing && !oldValue {
+                invalidateEncodingBinding()
+                stopConversion(sourceChanged: true)
+            }
         }
     }
-    @Published var encodingConversionRequest: UUID?
-    private var encodingWarningShown = false
+    struct EncodingConversionRequest: Identifiable {
+        let id = UUID()
+        let documentID: UUID
+        let bindingGeneration: Int
+        let draftGeneration: Int
+        let revision: Int
+        let originalFormat: MarkdownFileFormat
+    }
+
+    @Published private(set) var encodingConversionRequest: EncodingConversionRequest?
+    private var encodingBindingGeneration = 0
+    private var draftGeneration = 0
+    private var recoveredDraftGeneration: Int?
+    private var declinedEncodingConversion = false
     private let confirmEncodingConversion: @MainActor (String) -> Bool
     private var fileIdentity: DocumentFileIdentity?
     private var copyFileReference: DocumentCopyFileReference?
     var copySaveIO = DocumentCopySaveIO()
+    private var isSaving = false
+    private var approvedDiskVersion: ExternalConflictComparison.DiskVersion?
+    private var requiresConflictReview = false
+    private var autosaveError: DocumentFileAccessError?
     private let recoveryRepository: DocumentRecoveryRepository?
     // The on-disk intent keeps its original destination, baseline and output
     // format even if a failed save is followed by another draft checkpoint.
@@ -189,6 +211,7 @@ final class DocumentStore: ObservableObject {
     private var linkedSaveRepairHash: Data?
     var offersLinkedSaveRepair: Bool { linkedSaveRepairHash != nil }
     var linkedSaveWrite: @MainActor (Data, FileHandle, Int?) throws -> Void = DocumentLinkedSaveFile.write
+    var linkedSaveDidCheckpoint: @MainActor () throws -> Void = {}
     private let historyRepository: DocumentHistoryRepository?
     private let keepsLocalHistory: @MainActor () -> Bool
     private var historyFileID: DocumentHistoryFileID?
@@ -395,6 +418,11 @@ final class DocumentStore: ObservableObject {
     private var isLoading = false
     private var autosaveTask: Task<Void, Never>?
     private var autosaveDeadlineTask: Task<Void, Never>?
+    private var autosaveExecution: Task<Void, Never>?
+    private var autosaveEpoch = 0
+    private var autosaveIdleID: UUID?
+    private var autosaveDeadlineID: UUID?
+    private var autosaveExecutionID: UUID?
     private let autosaveDelay: TimeInterval
     private let maximumAutosaveDelay: TimeInterval
     private let recoveryDelay: TimeInterval
@@ -403,6 +431,8 @@ final class DocumentStore: ObservableObject {
     /// tests can drive events deterministically.
     private let fileWatcherFactory: @MainActor () -> DocumentFileWatching
     private var fileWatcher: DocumentFileWatching?
+    private var watcherGeneration = 0
+    private var watcherObservation = 0
     /// Fingerprint of the last content this app read from or wrote to the
     /// backing file. The reference every external event and every write is
     /// checked against, so nothing is silently overwritten or needlessly
@@ -522,9 +552,23 @@ final class DocumentStore: ObservableObject {
 
     @discardableResult
     func save() -> Bool {
+        performSave()
+    }
+
+    private func performSave(automatically: Bool = false) -> Bool {
+        guard !isSaving, !isClosed else { return false }
+        isSaving = true
+        defer {
+            isSaving = false
+            // A timer may expire during a modal picker or encoding prompt.
+            if !automatically, isDirty, autosaveDeadlineID == nil, autosaveExecutionID == nil {
+                scheduleAutosaveIfNeeded()
+            }
+        }
         // An unresolved external conflict blocks every write; asking again is
         // the only honest response to another ⌘S.
         if hasExternalConflict {
+            guard !automatically else { return false }
             reviewExternalConflict()
             if isExternalConflictDeferred, backingFileMissing {
                 hasExternalConflict = false
@@ -532,13 +576,24 @@ final class DocumentStore: ObservableObject {
             }
             return false
         }
-        refreshFileLocation()
-        if backingFileMissing { return presentSaveLocationAndWrite() }
-        if let fileURL {
-            return write(to: fileURL)
-        } else {
-            return presentSaveLocationAndWrite()
+        if let result = refreshFileLocation() {
+            switch result {
+            case .success(let url):
+                if requiresConflictReview {
+                    if isDirty { raiseExternalConflict() }
+                    else { beginExternalReload() }
+                    return false
+                }
+                return write(to: url, writingBackingFile: true, automatically: automatically)
+            case .failure(let error):
+                guard !automatically else {
+                    reportSaveFailure(error, at: fileURL, automatically: true)
+                    return false
+                }
+                if error is CancellationError { return false }
+            }
         }
+        return !automatically && presentSaveLocationAndWrite()
     }
 
     func requestMode(_ mode: EditorMode) {
@@ -558,10 +613,36 @@ final class DocumentStore: ObservableObject {
             guard backingFileMissing, lstat(url.path, &entry) != 0, errno == ENOENT else { return nil }
             return url
         }
+        let vacantParent = vacantBackingURL.flatMap { try? DocumentSaveDestination.Directory(containing: $0) }
+        let startingDocument = documentIdentity
+        let startingRevision = textMutationRevision
+        let startingFormat = fileFormat
+        let startingURL = fileURL
+        let startingEntry = startingURL.map(entryPath)
         guard let url = saveLocationPicker(fileURL?.lastPathComponent ?? "Untitled.md") else {
             return false
         }
-        return write(to: url, requiresVacantDestination: vacantBackingURL.map(entryPath) == entryPath(url))
+        guard !isClosed, !hasExternalConflict, startingDocument == documentIdentity,
+              startingRevision == textMutationRevision, startingFormat == fileFormat,
+              startingURL == fileURL else { return false }
+        let selectedPath = entryPath(url)
+        let writingBackingFile = startingURL?.path == url.path || startingEntry == selectedPath
+        let reusesVacantPath = vacantBackingURL != nil && writingBackingFile
+        if reusesVacantPath {
+            do {
+                guard let vacantParent else { throw DocumentFileAccessError.identityChanged }
+                try vacantParent.validate()
+                guard try DocumentSaveDestination.Directory(containing: url).identity == vacantParent.identity else {
+                    throw DocumentFileAccessError.identityChanged
+                }
+            } catch {
+                reportSaveFailure(error, at: url, automatically: false)
+                persistRecoveryNow()
+                return false
+            }
+        }
+        return write(to: url, writingBackingFile: writingBackingFile,
+                     requiresVacantDestination: reusesVacantPath)
     }
 
     /// Default save-location picker: the standard `NSSavePanel` for Markdown.
@@ -1282,6 +1363,9 @@ final class DocumentStore: ObservableObject {
         guard samePath, let replacement = verifiedReference ?? (try? DocumentCopyFileReference.open(at: url)),
               !identity.matchesFolderEntry(replacement) else { return }
         stopWatchingFile()
+        cancelAutosave()
+        approvedDiskVersion = nil
+        requiresConflictReview = false
         copyFileReference = nil
         fileIdentity = nil
         self.fileURL = nil
@@ -1294,6 +1378,7 @@ final class DocumentStore: ObservableObject {
         remoteImageFileReference = nil
         resetRemoteImageChoices()
         lastKnownFingerprint = nil
+        diskFileFormat = nil
         backingFileMissing = false
         updateHistoryIdentity(nil)
         replaceRemoteResourceContext()
@@ -1354,13 +1439,14 @@ final class DocumentStore: ObservableObject {
                                    reference: DocumentCopyFileReference? = nil,
                                    imageReference: DocumentCopyFileReference? = nil, historyID: DocumentHistoryFileID?) {
         clearLinkedSaveCheckpoint()
+        approvedDiskVersion = nil
+        requiresConflictReview = false
         fileFormat = decoded.format
+        diskFileFormat = decoded.format
         copyFileReference = reference
         remoteImageFileReference = reference ?? imageReference
         fileIdentity = identity
         backingFileMissing = false
-        encodingWarningShown = false
-        encodingConversionRequest = nil
         setDocumentText(decoded.text, fileURL: url, dirty: false)
         lastKnownFingerprint = fingerprint
         hasExternalConflict = false
@@ -1416,129 +1502,234 @@ final class DocumentStore: ObservableObject {
            let data = try? reference.read(at: url, maximumCount: FolderIndex.maximumOpenBytes) {
             return (data, reference)
         }
-        return (try Data(contentsOf: url), nil)
+        return (try DocumentFileFingerprint.read(at: url, retainingBytes: true).bytes, nil)
     }
 
-    @discardableResult
-    private func write(to requestedURL: URL, automatically: Bool = false, requiresVacantDestination: Bool = false) -> Bool {
-        guard !isClosed else { return false }
-        // Preserve destination intent across the modal encoding prompt: the
-        // watcher may follow a rename while that nested run loop is active.
+    private struct SaveExpectation {
+        let documentID: UUID
+        let revision: Int
+        let originalFormat: MarkdownFileFormat
+        let originalDiskFormat: MarkdownFileFormat?
+        let format: MarkdownFileFormat
+        let data: Data
+        let url: URL
+        let writingBackingFile: Bool
+        let destination: DocumentSaveDestination
+        let approvedHash: Data?
+    }
+
+    private struct SaveReceipt {
+        let fingerprint: DocumentFileFingerprint
+        let ordinaryIdentity: DocumentFileIdentity?
+        let reference: DocumentCopyFileReference?
+        let historyID: DocumentHistoryFileID?
+        let imageReference: DocumentCopyFileReference?
+    }
+
+    private func write(to requestedURL: URL, writingBackingFile: Bool, automatically: Bool = false,
+                       requiresVacantDestination: Bool = false) -> Bool {
         let folderBacked = fileIdentity?.isFolderFile == true
-        let writingBackingFile = requestedURL == fileURL || (folderBacked &&
-            requestedURL.resolvingSymlinksInPath().path == fileURL?.resolvingSymlinksInPath().path)
-        let writingDocumentIdentity = documentIdentity
-
-        var outputFormat = fileFormat
-        var data = outputFormat.encode(text)
-        if data == nil {
-            if automatically {
-                if !encodingWarningShown {
-                    encodingWarningShown = true
-                    encodingConversionRequest = UUID()
-                }
-                return false
-            }
-            guard confirmEncodingConversion(fileFormat.encodingLabel) else { return false }
-            outputFormat.encoding = .utf8
-            data = outputFormat.encode(text)
-        }
-        guard let writtenData = data else { return false }
-        // An encoding confirmation runs a nested event loop. Resolve and verify
-        // the destination only after it returns, before accepting any write.
-        guard !isClosed, !hasExternalConflict, documentIdentity == writingDocumentIdentity else { return false }
-        // Resolve again at the write boundary, even before the watcher fires.
-        if writingBackingFile { refreshFileLocation() }
-        let url = writingBackingFile && !requiresVacantDestination ? (fileURL ?? requestedURL) : requestedURL
-        if backingFileMissing && (automatically || (writingBackingFile && (copyFileReference != nil || folderBacked))) {
-            if !automatically {
-                alert = DocumentAlert(message: alertText(.alertCouldNotSave, url.lastPathComponent),
-                                      detail: alertText(folderBacked ? .folderSaveUnavailable : .copySaveUnavailable))
-            }
-            return false
-        }
-        if !requiresVacantDestination, url == fileURL, let lastKnown = lastKnownFingerprint {
-            let comparison = DocumentFileFingerprint.comparison(
-                lastKnown: lastKnown, current: DocumentFileFingerprint.current(at: url, reference: copyFileReference))
-            if comparison == .contentChanged {
-                raiseExternalConflict()
-                return false
-            }
-            // A missing fingerprint also means an unreadable or nonregular
-            // replacement. An ordinary Save has no permission to replace it.
-            if comparison == .missing {
-                markBackingFileMissing()
-                if !automatically { reportUnverifiedSaveDestination(url) }
-                return false
-            }
-        }
-
+        let reference = writingBackingFile ? copyFileReference : nil
+        let documentID = documentIdentity
+        let revision = textMutationRevision
+        let originalFormat = fileFormat
+        let originalDiskFormat = diskFileFormat
+        let consent = writingBackingFile ? approvedDiskVersion : nil
+        var url = requestedURL
         do {
+            try Task.checkCancellation()
+            var destination = try DocumentSaveDestination.capture(at: url, requiresVacant: requiresVacantDestination,
+                noFollowAncestors: folderBacked && writingBackingFile)
+            let approvedHash: Data?
+            switch destination {
+            case .existing(let existing):
+                try reference?.validate(at: url)
+                if folderBacked, existing.entry.type != S_IFREG {
+                    throw DocumentFileAccessError.identityChanged
+                }
+                if !writingBackingFile, copyFileReference?.identity == existing.identity {
+                    throw DocumentFileAccessError.identityChanged
+                }
+                if (reference != nil || folderBacked), existing.linkCount != 1 {
+                    throw DocumentFileAccessError.identityChanged
+                }
+                if let reference, reference.identity != existing.identity {
+                    throw DocumentFileAccessError.identityChanged
+                }
+                let current = try existing.read()
+                if writingBackingFile {
+                    guard let baseline = lastKnownFingerprint else { throw DocumentFileAccessError.contentChanged }
+                    guard current.hash == baseline.contentHash,
+                          consent == nil || consent == ExternalConflictComparison.DiskVersion(
+                              identity: existing.identity, contentHash: current.hash) else {
+                        throw DocumentFileAccessError.contentChanged
+                    }
+                }
+                approvedHash = current.hash
+            case .vacant:
+                if reference != nil || (writingBackingFile && (folderBacked || !requiresVacantDestination)) {
+                    throw DocumentFileAccessError.missing
+                }
+                approvedHash = nil
+            }
+
+            var outputFormat = originalFormat
+            var data = outputFormat.encode(text)
+            if data == nil {
+                if automatically {
+                    if encodingConversionRequest == nil, !declinedEncodingConversion {
+                        encodingConversionRequest = EncodingConversionRequest(
+                            documentID: documentID, bindingGeneration: encodingBindingGeneration,
+                            draftGeneration: draftGeneration, revision: revision, originalFormat: originalFormat)
+                    }
+                    return false
+                }
+                guard confirmEncodingConversion(originalFormat.encodingLabel) else { return false }
+                guard saveIntentIsCurrent(documentID, revision: revision, format: originalFormat) else { return false }
+                if writingBackingFile, !requiresVacantDestination {
+                    guard let resolved = refreshFileLocation() else { throw DocumentFileAccessError.missing }
+                    url = try resolved.get()
+                    if url != requestedURL {
+                        guard case .existing(let original) = destination else { throw DocumentFileAccessError.missing }
+                        let relocated = try DocumentSaveDestination.Existing(at: url, noFollowAncestors: folderBacked)
+                        guard original.identity == relocated.identity, original.linkCount == relocated.linkCount,
+                              original.entry == relocated.entry || original.entry.type == S_IFLNK,
+                              try relocated.read().hash == approvedHash else {
+                            throw DocumentFileAccessError.identityChanged
+                        }
+                        try reference?.validate(at: url)
+                        destination = .existing(relocated)
+                    }
+                }
+                outputFormat.encoding = .utf8
+                data = outputFormat.encode(text)
+            }
+            guard let data else { return false }
+            let expectation = SaveExpectation(documentID: documentID, revision: revision,
+                originalFormat: originalFormat, originalDiskFormat: originalDiskFormat,
+                format: outputFormat, data: data, url: url,
+                writingBackingFile: writingBackingFile, destination: destination, approvedHash: approvedHash)
+            try validateSaveIntent(expectation)
             cancelAutosave()
             let priorHistoryID = writingBackingFile ? historyIdentity(at: url) : nil
-            let writesSharedInode = !requiresVacantDestination && !folderBacked
-                && (!writingBackingFile || copyFileReference == nil) && Self.hasMultipleHardLinks(at: url)
-            let result: (DocumentCopyFileReference?, DocumentHistoryFileID?, DocumentCopyFileReference?)
-            if writesSharedInode {
-                if writingBackingFile, !isDirty,
-                   lastKnownFingerprint?.contentHash == DocumentFileFingerprint.hash(of: writtenData) {
+            let receipt: SaveReceipt
+            if case .existing(let existing) = destination, existing.linkCount > 1 {
+                let file = try DocumentLinkedSaveFile(target: existing, writable: true)
+                let original = try file.read()
+                guard original.hash == approvedHash else { throw DocumentFileAccessError.contentChanged }
+                if writingBackingFile, !isDirty, originalFormat == outputFormat, original.data == data {
                     return true
                 }
-                let savedID = try writeLinkedFile(writtenData, to: url, format: outputFormat,
-                                                  writingBackingFile: writingBackingFile)
-                result = (nil, savedID, nil)
+                receipt = try writeLinkedFile(expectation, file: file, original: original)
             } else {
-                result = try Self.writePreservingMetadata(writtenData, to: url,
-                    replacingReference: writingBackingFile ? copyFileReference : nil, copyIO: copySaveIO,
-                    protectsLinkedDestination: folderBacked,
-                    requiresVacantDestination: requiresVacantDestination,
-                    captureHistoryIdentity: historyRepository != nil,
-                    trackImageIdentity: FolderIndex.isMarkdownExtension(url.pathExtension)
-                        && writtenData.count <= FolderIndex.maximumOpenBytes,
-                    verifyNewFile: keepsLocalHistory() && historyRepository?.canRecord(byteCount: writtenData.count) == true)
+                receipt = try writePreservingMetadata(expectation, reference: reference)
             }
-            finishSave(writtenData, at: url, format: outputFormat, references: result,
-                       folderBacked: folderBacked, priorHistoryID: priorHistoryID)
+            finishSave(data, at: url, format: outputFormat,
+                       references: (receipt.reference, receipt.historyID, receipt.imageReference),
+                       folderBacked: folderBacked, priorHistoryID: priorHistoryID,
+                       fingerprint: receipt.fingerprint, ordinaryIdentity: receipt.ordinaryIdentity)
             return true
+        } catch is CancellationError {
+            persistRecoveryNow()
+            return false
         } catch {
-            if error is LinkedSaveContentChanged {
-                raiseExternalConflict()
-            } else if error is LinkedSaveRecoveryRequired {
-                if !automatically {
-                    alert = DocumentAlert(message: alertText(.alertCouldNotSave, url.lastPathComponent),
-                                          detail: alertText(.alertRecoveryRequiredForLinkedSave))
+            if writingBackingFile, !requiresVacantDestination {
+                switch error as? DocumentFileAccessError {
+                case .contentChanged:
+                    if case .failure(let locationError)? = refreshFileLocation() {
+                        reportSaveFailure(locationError, at: url, automatically: automatically)
+                    } else {
+                        raiseExternalConflict()
+                    }
+                case .missing, .identityChanged:
+                    switch refreshFileLocation() {
+                    case .success? where reference == nil && !folderBacked:
+                        requiresConflictReview = true
+                        raiseExternalConflict()
+                    default:
+                        reportSaveFailure(error, at: url, automatically: automatically)
+                    }
+                case .publishedUnverified:
+                    requiresConflictReview = true
+                    isDirty = true
+                    raiseExternalConflict()
+                    reportSaveFailure(error, at: url, automatically: automatically)
+                default:
+                    reportSaveFailure(error, at: url, automatically: automatically)
                 }
-                return false // The journal write already reported the recovery failure.
-            } else if error is UnverifiedSaveDestination {
-                reportUnverifiedSaveDestination(url)
             } else {
-                alert = DocumentAlert(message: alertText(.alertCouldNotSave, url.lastPathComponent),
-                                      detail: error is DocumentCopyOpenError
-                                        ? alertText(folderBacked ? .folderSaveUnavailable : .copySaveUnavailable)
-                                        : error.localizedDescription)
+                reportSaveFailure(error, at: url, automatically: automatically)
             }
             persistRecoveryNow()
             return false
         }
     }
 
+    private func saveIntentIsCurrent(_ documentID: UUID, revision: Int, format: MarkdownFileFormat) -> Bool {
+        !isClosed && !hasExternalConflict
+            && documentID == documentIdentity && revision == textMutationRevision && format == fileFormat
+            && editorSession.textView?.hasMarkedText() != true
+    }
+
+    private func validateSaveIntent(_ expectation: SaveExpectation) throws {
+        try Task.checkCancellation()
+        guard saveIntentIsCurrent(expectation.documentID, revision: expectation.revision,
+                                  format: expectation.originalFormat),
+              expectation.originalDiskFormat == diskFileFormat,
+              !expectation.writingBackingFile || (fileURL == expectation.url && !requiresConflictReview) else {
+            throw CancellationError()
+        }
+    }
+
+    private func reportSaveFailure(_ error: Error, at url: URL?, automatically: Bool) {
+        if error is CancellationError { return }
+        let access = error as? DocumentFileAccessError
+        if automatically, let access {
+            guard autosaveError != access else { return }
+            autosaveError = access
+        }
+        let detail: String
+        switch access {
+        case .io(let code):
+            detail = POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO).localizedDescription
+        case .busy:
+            detail = POSIXError(.EWOULDBLOCK).localizedDescription
+        case .missing, .identityChanged, .contentChanged, .publishedUnverified:
+            detail = alertText(.alertUnverifiedSaveDestination)
+        case nil:
+            if error is LinkedSaveRecoveryRequired {
+                if automatically { return }
+                detail = alertText(.alertRecoveryRequiredForLinkedSave)
+            } else if error is UnverifiedSaveDestination {
+                detail = alertText(.alertUnverifiedSaveDestination)
+            } else {
+                detail = error.localizedDescription
+            }
+        }
+        alert = DocumentAlert(message: alertText(.alertCouldNotSave, url?.lastPathComponent ?? ""), detail: detail)
+    }
+
     private func finishSave(_ data: Data, at url: URL, format: MarkdownFileFormat,
                             references: (DocumentCopyFileReference?, DocumentHistoryFileID?, DocumentCopyFileReference?),
-                            folderBacked: Bool, priorHistoryID: DocumentHistoryFileID?) {
+                            folderBacked: Bool, priorHistoryID: DocumentHistoryFileID?,
+                            fingerprint: DocumentFileFingerprint? = nil, ordinaryIdentity: DocumentFileIdentity? = nil) {
         let (newCopyReference, savedHistoryID, imageReference) = references
         clearLinkedSaveCheckpoint()
         copyFileReference = newCopyReference
         remoteImageFileReference = newCopyReference ?? imageReference
-        lastKnownFingerprint = DocumentFileFingerprint.of(data: data, at: url)
+        lastKnownFingerprint = fingerprint ?? DocumentFileFingerprint.of(data: data, at: url)
+        approvedDiskVersion = nil
+        requiresConflictReview = false
+        autosaveError = nil
         fileURL = url
         fileIdentity = newCopyReference.map {
             folderBacked ? DocumentFileIdentity(folderReference: $0) : DocumentFileIdentity(copyReference: $0)
-        } ?? DocumentFileIdentity(url: url)
+        } ?? ordinaryIdentity ?? DocumentFileIdentity(url: url)
         fileFormat = format
+        diskFileFormat = format
         isDirty = false
         backingFileMissing = false
-        encodingWarningShown = false
-        encodingConversionRequest = nil
+        beginDraftGeneration()
         hasExternalConflict = false
         externalConflictRequest = nil
         startWatchingFile()
@@ -1547,22 +1738,19 @@ final class DocumentStore: ObservableObject {
         recordHistory(data, reason: .saved, fileID: savedHistoryID, replacing: priorHistoryID)
     }
 
-    private struct LinkedSaveContentChanged: Error {}
     private struct LinkedSaveRecoveryRequired: Error {}
 
-    private func writeLinkedFile(_ data: Data, to url: URL, format: MarkdownFileFormat,
-                                 writingBackingFile: Bool) throws -> DocumentHistoryFileID? {
-        let file = try DocumentLinkedSaveFile(at: url, writable: true)
-        let original = try file.read()
-        let baseline = DocumentFileFingerprint.of(data: original.data, at: url)
-        if writingBackingFile, let expectedHash = lastKnownFingerprint?.contentHash,
-           baseline.contentHash != expectedHash { throw LinkedSaveContentChanged() }
-
+    private func writeLinkedFile(_ expectation: SaveExpectation, file: DocumentLinkedSaveFile,
+                                 original: DocumentLinkedSaveFile.Contents) throws -> SaveReceipt {
+        let data = expectation.data
+        let url = expectation.url
+        let baseline = DocumentFileFingerprint(modificationDate: DocumentFileFingerprint.modificationDate(at: url),
+                                               contentHash: original.hash)
         var checkpoint = DocumentRecoverySnapshot(id: recoveryID, text: text, fileURL: url,
-            identity: DocumentFileIdentity(url: url), format: format, fingerprint: baseline, isDirty: true,
+            identity: DocumentFileIdentity(url: url), format: expectation.format, fingerprint: baseline, isDirty: true,
             windowFrame: windowFrame)
-        checkpoint.linkedSave = DocumentLinkedSaveIntent(fileKey: file.historyID?.storageKey,
-                                                        targetHash: DocumentFileFingerprint.hash(of: data))
+        let targetHash = DocumentFileFingerprint.hash(of: data)
+        checkpoint.linkedSave = DocumentLinkedSaveIntent(fileKey: file.historyID?.storageKey, targetHash: targetHash)
         // Keep a complete draft before risking any bytes in the shared inode.
         guard recoveryRepository != nil else { throw LinkedSaveRecoveryRequired() }
         linkedSaveCheckpoint = checkpoint
@@ -1571,47 +1759,51 @@ final class DocumentStore: ObservableObject {
             throw LinkedSaveRecoveryRequired()
         }
         do {
-            try file.validate(matching: original, requiresHardLinks: true)
+            try linkedSaveDidCheckpoint()
+            let confirmed = try file.read()
+            guard confirmed.hash == original.hash else { throw DocumentFileAccessError.contentChanged }
+            try validateSaveIntent(expectation)
+            try file.validate(matching: confirmed, requiresHardLinks: true)
         } catch {
             clearLinkedSaveCheckpoint()
-            throw UnverifiedSaveDestination()
+            throw error
         }
 
         do {
             try linkedSaveWrite(data, file.handle, nil)
-            guard try file.read().data == data else { throw UnverifiedSaveDestination() }
-            return file.historyID
         } catch {
-            if let current = try? file.read() {
+            if let current = try? file.read(checkCancellation: false) {
                 if current.data == original.data {
                     clearLinkedSaveCheckpoint()
-                } else if data.starts(with: current.data) {
-                    // Roll back errors while the inode is still ours and the
-                    // bytes are consistent with this write. Keep the journal
-                    // if rollback itself fails or is interrupted.
-                    if (try? file.validate(matching: current)) != nil,
-                       (try? linkedSaveWrite(original.data, file.handle, nil)) != nil,
-                       (try? file.read().data) == original.data {
-                        clearLinkedSaveCheckpoint()
-                    }
+                } else if data.starts(with: current.data),
+                          (try? file.validate(matching: current, requiresHardLinks: true)) != nil,
+                          (try? linkedSaveWrite(original.data, file.handle, nil)) != nil,
+                          (try? file.read(checkCancellation: false).data) == original.data {
+                    clearLinkedSaveCheckpoint()
                 }
             }
             if linkedSaveCheckpoint != nil {
-                // A first save can target an existing linked file. Once that
-                // write starts, the recovery choice belongs to that file.
+                // Once truncation starts, the recovery choice belongs to this inode.
                 fileURL = url
                 fileIdentity = checkpoint.identity
                 lastKnownFingerprint = baseline
                 isDirty = true
                 hasExternalConflict = true
-                if let observed = try? file.read().data, observed.count < data.count,
-                   data.starts(with: observed), file.historyID != nil {
-                    linkedSaveRepairHash = DocumentFileFingerprint.hash(of: observed)
+                if let observed = try? file.read(checkCancellation: false),
+                   observed.data.count < data.count, data.starts(with: observed.data), file.historyID != nil {
+                    linkedSaveRepairHash = observed.hash
                 }
                 startWatchingFile()
             }
             throw error
         }
+        guard let published = try? file.read(checkCancellation: false), published.hash == targetHash,
+              (try? file.validate(matching: published, requiresHardLinks: true)) != nil else {
+            throw DocumentFileAccessError.publishedUnverified
+        }
+        return SaveReceipt(fingerprint: DocumentFileFingerprint(
+            modificationDate: DocumentFileFingerprint.modificationDate(at: url), contentHash: published.hash),
+            ordinaryIdentity: file.pinnedIdentity, reference: nil, historyID: file.historyID, imageReference: nil)
     }
 
     private func clearLinkedSaveCheckpoint() {
@@ -1621,146 +1813,193 @@ final class DocumentStore: ObservableObject {
 
     private struct UnverifiedSaveDestination: Error {}
 
-    private func reportUnverifiedSaveDestination(_ url: URL) {
-        alert = DocumentAlert(message: alertText(.alertCouldNotSave, url.lastPathComponent),
-                              detail: alertText(.alertUnverifiedSaveDestination))
-    }
-
-    /// A pinned document always replaces a directory entry atomically and
-    /// retains its independent save route if another hard link appears.
-    private static func writePreservingMetadata(_ data: Data, to url: URL,
-                                                replacingReference: DocumentCopyFileReference?,
-                                                copyIO: DocumentCopySaveIO = .init(),
-                                                protectsLinkedDestination: Bool,
-                                                requiresVacantDestination: Bool,
-                                                captureHistoryIdentity: Bool,
-                                                trackImageIdentity: Bool,
-                                                verifyNewFile: Bool) throws
-        -> (DocumentCopyFileReference?, DocumentHistoryFileID?, DocumentCopyFileReference?) {
-        try replacingReference?.validate(at: url)
-        func inspectDestination() throws -> DocumentCopyFileIdentity? {
-            if protectsLinkedDestination, let replacingReference {
-                return try DocumentCopyFileReference.open(at: url, matching: replacingReference.identity,
-                                                          noFollowAncestors: true).identity
-            }
-            var info = stat()
-            guard lstat(url.path, &info) == 0 else {
-                if errno == ENOENT { return nil }
-                throw UnverifiedSaveDestination()
-            }
-            if !protectsLinkedDestination, info.st_mode & S_IFMT == S_IFLNK {
-                guard stat(url.path, &info) == 0 else { throw UnverifiedSaveDestination() }
-            }
-            guard info.st_mode & S_IFMT == S_IFREG, access(url.path, R_OK) == 0 else {
-                throw UnverifiedSaveDestination()
-            }
-            if protectsLinkedDestination, info.st_nlink != 1 { throw DocumentCopyOpenError.changed }
-            return DocumentCopyFileIdentity(info)
-        }
-        let destinationIdentity = try inspectDestination()
-        if requiresVacantDestination, destinationIdentity != nil { throw UnverifiedSaveDestination() }
-        func historyIdentity(matching descriptor: Int32) -> DocumentHistoryFileID? {
-            var written = stat()
-            guard captureHistoryIdentity, descriptor >= 0,
-                  let identity = DocumentHistoryFileID(url: url),
-                  fstat(descriptor, &written) == 0, identity.matches(written) else { return nil }
-            return identity
-        }
-
-        func matchingImageReference(_ reference: DocumentCopyFileReference?) -> DocumentCopyFileReference? {
-            guard let reference, (try? reference.validate(at: url)) != nil else { return nil }
-            return reference
-        }
-
+    private func writePreservingMetadata(_ expectation: SaveExpectation,
+                                         reference: DocumentCopyFileReference?) throws -> SaveReceipt {
+        let url = expectation.url
         let manager = FileManager.default
-        guard let destinationIdentity else {
-            if replacingReference != nil { throw DocumentCopyOpenError.unavailable }
-            if requiresVacantDestination {
-                let replacement = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask,
-                                                  appropriateFor: url, create: true)
-                defer { try? manager.removeItem(at: replacement) }
-                let staged = replacement.appendingPathComponent(UUID().uuidString)
-                try data.write(to: staged)
-                let descriptor = captureHistoryIdentity ? Darwin.open(staged.path, O_EVTONLY | O_CLOEXEC) : -1
-                let imageReference = trackImageIdentity ? try? DocumentCopyFileReference.open(at: staged) : nil
-                defer { if descriptor >= 0 { Darwin.close(descriptor) } }
-                guard renamex_np(staged.path, url.path, UInt32(RENAME_EXCL)) == 0 else {
-                    if errno == EEXIST { throw UnverifiedSaveDestination() }
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-                return (nil, historyIdentity(matching: descriptor), matchingImageReference(imageReference))
-            }
-            try data.write(to: url, options: .atomic)
-            let imageReference: DocumentCopyFileReference?
-            if trackImageIdentity, let pin = try? DocumentCopyFileReference.open(at: url),
-               let current = try? pin.read(at: url, expectedCount: data.count), current == data {
-                imageReference = pin
-            } else {
-                imageReference = nil
-            }
-            // Foundation's new-file write does not expose its temporary
-            // descriptor. Confirm the first save's bytes before indexing it.
-            guard captureHistoryIdentity else { return (nil, nil, imageReference) }
-            let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-            guard descriptor >= 0 else { return (nil, nil, imageReference) }
-            let bytes = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-            defer { try? bytes.close() }
-            guard let identity = historyIdentity(matching: bytes.fileDescriptor) else { return (nil, nil, imageReference) }
-            if !verifyNewFile { return (nil, identity, imageReference) }
-            guard let current = try? (bytes.read(upToCount: data.count + 1) ?? Data()),
-                  current == data, historyIdentity(matching: bytes.fileDescriptor) == identity else { return (nil, nil, imageReference) }
-            return (nil, identity, imageReference)
-        }
         let replacement = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask,
                                           appropriateFor: url, create: true)
         defer { try? manager.removeItem(at: replacement) }
         let temporary = replacement.appendingPathComponent(UUID().uuidString)
-        if replacingReference != nil { try copyIO.writeTemporary(data, temporary) }
-        else { try data.write(to: temporary) }
-        // replaceItemAt preserves the original creation time. Read the new
-        // identity after replacement and match it against the staged inode
-        // held open here, even if another process replaces the public path.
-        let historyDescriptor = captureHistoryIdentity ? Darwin.open(temporary.path, O_EVTONLY | O_CLOEXEC) : -1
-        defer { if historyDescriptor >= 0 { Darwin.close(historyDescriptor) } }
-        let reference: DocumentCopyFileReference?
-        let imageReference = trackImageIdentity && replacingReference == nil
-            ? try? DocumentCopyFileReference.open(at: temporary) : nil
-        if let replacingReference {
-            reference = try DocumentCopyFileReference.open(at: temporary)
-            try replacingReference.validate(at: url)
-            guard try inspectDestination() == destinationIdentity else { throw UnverifiedSaveDestination() }
-            try copyIO.replace(url, temporary)
-        } else {
-            reference = nil
-            guard try inspectDestination() == destinationIdentity, !hasMultipleHardLinks(at: url) else {
-                throw UnverifiedSaveDestination()
-            }
-            _ = try manager.replaceItemAt(url, withItemAt: temporary, backupItemName: nil, options: [])
+        try copySaveIO.writeTemporary(expectation.data, temporary)
+        let staging = try DocumentCopyFileReference.open(at: temporary)
+        let outputHash = DocumentFileFingerprint.hash(of: expectation.data)
+        let staged = try staging.stableRead(at: temporary, retainingBytes: false,
+                                          expectedCount: expectation.data.count)
+        guard staged.hash == outputHash else { throw DocumentFileAccessError.contentChanged }
+
+        func verifyStaging() throws {
+            try staging.validate(at: temporary)
+            let current = try DocumentStableRead.pathInfo(temporary, followingSymlink: false)
+            guard staged.stamp == DocumentFileStamp(current) else { throw DocumentFileAccessError.contentChanged }
         }
-        try reference?.validate(at: url)
-        return (reference, historyIdentity(matching: historyDescriptor), matchingImageReference(imageReference))
+
+        func verifiedReceipt() throws -> SaveReceipt {
+            let published: DocumentStableRead
+            do {
+                switch expectation.destination {
+                case .existing(let file): try file.parent.validate()
+                case .vacant(let parent): try parent.validate()
+                }
+                published = try staging.stableRead(at: url, retainingBytes: false,
+                    expectedCount: expectation.data.count, checkCancellation: false)
+                guard published.hash == outputHash else { throw DocumentFileAccessError.publishedUnverified }
+            } catch {
+                throw DocumentFileAccessError.publishedUnverified
+            }
+            let history = historyIdentity(at: url)
+            let info = try? DocumentStableRead.pathInfo(url, followingSymlink: false)
+            let verifiedHistory = history.flatMap { identity in
+                info.flatMap { identity.matches($0) && DocumentFileStamp($0) == published.stamp ? identity : nil }
+            }
+            let imageReference = FolderIndex.isMarkdownExtension(url.pathExtension)
+                && expectation.data.count <= FolderIndex.maximumOpenBytes ? staging : nil
+            let ordinaryIdentity: DocumentFileIdentity?
+            do {
+                ordinaryIdentity = reference == nil ? DocumentFileIdentity(url: url, liveHandle: try staging.duplicateHandle()) : nil
+            } catch {
+                throw DocumentFileAccessError.publishedUnverified
+            }
+            return SaveReceipt(fingerprint: published.fingerprint, ordinaryIdentity: ordinaryIdentity,
+                               reference: reference == nil ? nil : staging,
+                               historyID: verifiedHistory, imageReference: imageReference)
+        }
+
+        switch expectation.destination {
+        case .existing(let file):
+            let lock = try file.openForLock()
+            while flock(lock.fileDescriptor, LOCK_EX | LOCK_NB) != 0 {
+                let code = errno
+                if code == EINTR { continue }
+                if code == ENOTSUP || code == EOPNOTSUPP {
+                    try validateSaveIntent(expectation)
+                    return try publishCoordinated(expectation, file: file, temporary: temporary, staging: staging,
+                                                  staged: staged, outputHash: outputHash, retainReference: reference != nil)
+                }
+                throw DocumentFileAccessError.system(code)
+            }
+            defer { flock(lock.fileDescriptor, LOCK_UN) }
+            let final = try file.read(descriptor: lock.fileDescriptor)
+            guard final.hash == expectation.approvedHash else { throw DocumentFileAccessError.contentChanged }
+            try reference?.validate(at: url)
+            try verifyStaging()
+            try validateSaveIntent(expectation)
+            try file.validate(descriptor: lock.fileDescriptor, matching: final.stamp)
+            try copySaveIO.replace(url, temporary)
+            return try verifiedReceipt()
+        case .vacant(let parent):
+            try verifyStaging()
+            try validateSaveIntent(expectation)
+            try parent.validate()
+            guard renamex_np(temporary.path, url.path, UInt32(RENAME_EXCL)) == 0 else {
+                let code = errno
+                if code == EEXIST { throw DocumentFileAccessError.identityChanged }
+                throw DocumentFileAccessError.system(code)
+            }
+            return try verifiedReceipt()
+        }
     }
 
-    private static func hasMultipleHardLinks(at url: URL) -> Bool {
-        var info = stat()
-        return stat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && info.st_nlink > 1
+    private func publishCoordinated(_ expectation: SaveExpectation, file: DocumentSaveDestination.Existing,
+                                    temporary: URL, staging: DocumentCopyFileReference, staged: DocumentStableRead,
+                                    outputHash: Data, retainReference: Bool) throws -> SaveReceipt {
+        let url = expectation.url
+        let count = expectation.data.count
+        let approvedHash = expectation.approvedHash
+        let captureHistory = historyRepository != nil
+        let imageReference = FolderIndex.isMarkdownExtension(url.pathExtension)
+            && count <= FolderIndex.maximumOpenBytes ? staging : nil
+        var coordinationError: NSError?
+        var result: Result<SaveReceipt, Error>?
+        NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: url, options: .forReplacing,
+                                                         error: &coordinationError) { coordinatedURL in
+            result = Result {
+                guard coordinatedURL == url else { throw DocumentFileAccessError.identityChanged }
+                let final = try file.read()
+                guard final.hash == approvedHash else { throw DocumentFileAccessError.contentChanged }
+                try staging.validate(at: temporary)
+                let current = try DocumentStableRead.pathInfo(temporary, followingSymlink: false)
+                guard staged.stamp == DocumentFileStamp(current) else { throw DocumentFileAccessError.contentChanged }
+                try Task.checkCancellation()
+                try file.validate(matching: final.stamp)
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: temporary, backupItemName: nil, options: [])
+                do {
+                    try file.parent.validate()
+                    let published = try staging.stableRead(at: url, retainingBytes: false,
+                                                          expectedCount: count, checkCancellation: false)
+                    guard published.hash == outputHash else { throw DocumentFileAccessError.publishedUnverified }
+                    let info = try DocumentStableRead.pathInfo(url, followingSymlink: false)
+                    let history = captureHistory ? DocumentHistoryFileID(url: url) : nil
+                    let matchedHistory = history.flatMap {
+                        $0.matches(info) && DocumentCopyFileIdentity(info) == published.stamp.identity ? $0 : nil
+                    }
+                    let ordinaryIdentity = retainReference ? nil : DocumentFileIdentity(url: url, liveHandle: try staging.duplicateHandle())
+                    return SaveReceipt(fingerprint: published.fingerprint, ordinaryIdentity: ordinaryIdentity,
+                        reference: retainReference ? staging : nil, historyID: matchedHistory,
+                        imageReference: imageReference)
+                } catch {
+                    throw DocumentFileAccessError.publishedUnverified
+                }
+            }
+        }
+        if let result { return try result.get() }
+        throw (coordinationError as Error?) ?? DocumentFileAccessError.io(EIO)
     }
 
-    func resolveEncodingConversion(convertToUTF8: Bool) {
+    func resolveEncodingConversion(requestID: UUID, convertToUTF8: Bool) {
+        guard let request = encodingConversionRequest, request.id == requestID, !isClosed, isDirty,
+              request.documentID == documentIdentity, request.bindingGeneration == encodingBindingGeneration,
+              request.draftGeneration == draftGeneration, request.revision == textMutationRevision,
+              request.originalFormat == fileFormat else { return }
         encodingConversionRequest = nil
-        guard convertToUTF8 else { return }
+        if convertToUTF8 {
+            approveDraftEncodingConversion()
+            autosaveNow()
+        } else {
+            declinedEncodingConversion = true
+        }
+    }
+
+    /// An explicit conversion of the recovery draft does not require a timer's sheet.
+    func convertRecoveredDraftToUTF8() {
+        guard !isClosed, isDirty, recoveredDraftGeneration == draftGeneration,
+              fileFormat.encoding != .utf8 else { return }
+        encodingConversionRequest = nil
+        approveDraftEncodingConversion()
+        if !hasExternalConflict { _ = save() }
+    }
+
+    private func approveDraftEncodingConversion() {
+        // The sheet approves the draft's encoding. Existing disk bytes and
+        // their format are still the old version until a write is verified.
         fileFormat.encoding = .utf8
-        encodingWarningShown = false
+        declinedEncodingConversion = false
         persistRecoveryNow()
-        _ = save()
+    }
+
+    private func invalidateEncodingBinding() {
+        encodingBindingGeneration &+= 1
+        if encodingConversionRequest != nil { encodingConversionRequest = nil }
+        declinedEncodingConversion = false
+    }
+
+    private func beginDraftGeneration() {
+        draftGeneration &+= 1
+        recoveredDraftGeneration = nil
+        invalidateEncodingBinding()
     }
 
     private func setDocumentText(_ newText: String, fileURL newFileURL: URL?, dirty: Bool) {
+        beginDraftGeneration()
         resetRemoteImageChoices()
         replaceRemoteResourceContext()
         headingNavigationTask?.cancel()
         headingNavigationTask = nil
         cancelAutosave()
+        stopWatchingFile()
+        approvedDiskVersion = nil
+        requiresConflictReview = false
+        autosaveError = nil
         isLoading = true
         text = newText
         // Another document's history does not apply to this one.
@@ -1850,75 +2089,89 @@ final class DocumentStore: ObservableObject {
 
     // MARK: External file changes
 
-    /// Creates (once) and (re-)arms the watcher on the current backing file.
+    /// Re-arm the same watcher while invalidating callbacks from its old binding.
     private func startWatchingFile() {
         guard let fileURL, !(backingFileMissing && fileIdentity?.isFolderFile == true) else {
             stopWatchingFile()
             return
         }
-        if fileWatcher == nil {
-            let watcher = fileWatcherFactory()
-            watcher.onEvent = { [weak self] in self?.evaluateExternalChange() }
-            fileWatcher = watcher
+        watcherGeneration &+= 1
+        let generation = watcherGeneration
+        let watcher = fileWatcher ?? fileWatcherFactory()
+        watcher.onEvent = { [weak self] in
+            guard let self, watcherGeneration == generation else { return }
+            evaluateExternalChange()
         }
-        fileWatcher?.watch(url: fileURL)
+        fileWatcher = watcher
+        watcher.watch(url: fileURL)
     }
 
     /// Detaches the watcher (window close). Idempotent.
     func stopWatchingFile() {
+        watcherGeneration &+= 1
+        fileWatcher?.onEvent = nil
         fileWatcher?.stop()
     }
 
-    /// A watcher event fired: fingerprint the file off the main thread, then
-    /// decide on the main actor. The captured `lastKnown` is re-checked on
-    /// arrival so a save or reload that landed meanwhile invalidates the
-    /// stale evaluation instead of acting on it.
+    private struct WatchedVersion: Sendable {
+        let fingerprint: DocumentFileFingerprint
+        let identity: DocumentCopyFileIdentity
+    }
+
     private func evaluateExternalChange() {
-        refreshFileLocation()
-        guard let fileURL, let lastKnown = lastKnownFingerprint, !isLoading, !isClosed, !hasExternalConflict,
-              !(backingFileMissing && fileIdentity?.isFolderFile == true) else { return }
-        let url = fileURL
+        guard case .success(let url)? = refreshFileLocation(), !isLoading, !isClosed, !hasExternalConflict else { return }
+        let lastKnown = lastKnownFingerprint
         let reference = copyFileReference
+        let documentID = documentIdentity
+        let generation = watcherGeneration
+        watcherObservation &+= 1
+        let observation = watcherObservation
         Task.detached(priority: .utility) { [weak self] in
-            let current = DocumentFileFingerprint.current(at: url, reference: reference)
+            let result = Result {
+                let read = try DocumentFileFingerprint.read(at: url, reference: reference)
+                return WatchedVersion(fingerprint: read.fingerprint, identity: read.stamp.identity)
+            }
             await MainActor.run { [weak self] in
-                self?.applyExternalChange(current: current, lastKnown: lastKnown, url: url)
+                guard let self, watcherGeneration == generation, watcherObservation == observation,
+                      documentIdentity == documentID, fileURL == url, lastKnownFingerprint == lastKnown,
+                      copyFileReference === reference, !isClosed, !hasExternalConflict else { return }
+                applyExternalChange(result, lastKnown: lastKnown, url: url)
             }
         }
     }
 
-    private func applyExternalChange(
-        current: DocumentFileFingerprint?,
-        lastKnown: DocumentFileFingerprint,
-        url: URL
-    ) {
-        guard fileURL == url, lastKnownFingerprint == lastKnown, !isClosed else { return }
-        // A conflict may have started while hashing. Its own comparison or
-        // interrupted-save approval rechecks the disk before accepting a choice.
-        if hasExternalConflict { return }
-        if let copyFileReference, (try? copyFileReference.validate(at: url)) == nil {
-            refreshFileLocation()
+    private func applyExternalChange(_ observation: Result<WatchedVersion, Error>,
+                                     lastKnown: DocumentFileFingerprint?, url: URL) {
+        let current: WatchedVersion
+        switch observation {
+        case .success(let version):
+            current = version
+        case .failure(let error):
+            switch error as? DocumentFileAccessError {
+            case .missing, .identityChanged: refreshFileLocation()
+            case .contentChanged:
+                if isDirty || approvedDiskVersion != nil { raiseExternalConflict() }
+                else { beginExternalReload() }
+            default: break
+            }
             return
         }
-        switch ExternalChangeDecision.action(
-            for: DocumentFileFingerprint.comparison(lastKnown: lastKnown, current: current),
-            isDirty: isDirty
-        ) {
-        case .ignore:
-            // Same bytes; refresh the date so a touch is not re-hashed forever.
-            if let current {
-                lastKnownFingerprint = current
-                if copyFileReference == nil { fileIdentity = DocumentFileIdentity(url: url) }
-                backingFileMissing = false
-                updateHistoryIdentity(historyIdentity(at: url))
-            }
-        case .reloadPreservingViewport:
-            beginExternalReload()
-        case .presentConflict:
+        if let approvedDiskVersion,
+           approvedDiskVersion != .init(identity: current.identity, contentHash: current.fingerprint.contentHash) {
+            requiresConflictReview = true
             raiseExternalConflict()
-        case .markDeletedDirty:
-            markBackingFileMissing()
+            return
         }
+        if requiresConflictReview || current.fingerprint.contentHash != lastKnown?.contentHash {
+            if isDirty { raiseExternalConflict() }
+            else { beginExternalReload() }
+            return
+        }
+        lastKnownFingerprint = current.fingerprint
+        if copyFileReference == nil { fileIdentity = DocumentFileIdentity(url: url) }
+        backingFileMissing = false
+        autosaveError = nil
+        updateHistoryIdentity(historyIdentity(at: url))
     }
 
     /// Starts the viewport-preserving reload handshake: `ContentView` observes
@@ -2004,11 +2257,13 @@ final class DocumentStore: ObservableObject {
             previewJumpAnchor = anchor
         }
         clearLinkedSaveCheckpoint()
+        approvedDiskVersion = nil
+        requiresConflictReview = false
         fileFormat = decoded.format
+        diskFileFormat = decoded.format
         if copyFileReference == nil { fileIdentity = DocumentFileIdentity(url: fileURL) }
         backingFileMissing = false
-        encodingWarningShown = false
-        encodingConversionRequest = nil
+        beginDraftGeneration()
         isLoading = true
         text = decoded.text
         isDirty = false
@@ -2028,6 +2283,8 @@ final class DocumentStore: ObservableObject {
     /// prompt is already pending keeps a single prompt.
     private func raiseExternalConflict() {
         stopConversion(sourceChanged: true)
+        if approvedDiskVersion != nil { requiresConflictReview = true }
+        approvedDiskVersion = nil
         hasExternalConflict = true
         cancelAutosave()
         persistRecoveryNow()
@@ -2114,6 +2371,9 @@ final class DocumentStore: ObservableObject {
             clearLinkedSaveCheckpoint()
             lastKnownFingerprint = DocumentFileFingerprint(modificationDate: DocumentFileFingerprint.modificationDate(at: url),
                                                           contentHash: comparison.disk.contentHash)
+            diskFileFormat = comparison.decoded?.format
+            approvedDiskVersion = comparison.disk
+            requiresConflictReview = false
             if copyFileReference == nil { fileIdentity = DocumentFileIdentity(url: url) }
             // The retained editor version needs saving even without a local edit.
             if !isDirty { isDirty = true }
@@ -2125,22 +2385,65 @@ final class DocumentStore: ObservableObject {
     }
 
     private func cancelAutosave() {
+        autosaveEpoch &+= 1
         autosaveTask?.cancel()
         autosaveTask = nil
+        autosaveIdleID = nil
         autosaveDeadlineTask?.cancel()
         autosaveDeadlineTask = nil
+        autosaveDeadlineID = nil
+        autosaveExecution?.cancel()
+        autosaveExecution = nil
+        autosaveExecutionID = nil
     }
 
     private func scheduleAutosaveIfNeeded() {
-        guard !isClosed, fileURL != nil, !hasExternalConflict, !backingFileMissing else {
+        guard !isClosed, fileURL != nil, !hasExternalConflict, !backingFileMissing,
+              !requiresConflictReview else {
             cancelAutosave()
             return
         }
+        guard autosaveExecutionID == nil, !isSaving else { return }
+        let epoch = autosaveEpoch
+        let documentID = documentIdentity
         autosaveTask?.cancel()
-        autosaveTask = delayedTask(after: autosaveDelay) { $0.autosaveNow() }
+        let idle = UUID()
+        autosaveIdleID = idle
+        autosaveTask = delayedTask(after: autosaveDelay) {
+            $0.autosaveTimerFired(epoch: epoch, documentID: documentID, id: idle, isDeadline: false)
+        }
         // Starts at the first unsaved edit, never postponed by more typing.
         if autosaveDeadlineTask == nil {
-            autosaveDeadlineTask = delayedTask(after: maximumAutosaveDelay) { $0.autosaveNow() }
+            let deadline = UUID()
+            autosaveDeadlineID = deadline
+            autosaveDeadlineTask = delayedTask(after: maximumAutosaveDelay) {
+                $0.autosaveTimerFired(epoch: epoch, documentID: documentID, id: deadline, isDeadline: true)
+            }
+        }
+    }
+
+    private func autosaveTimerFired(epoch: Int, documentID: UUID, id: UUID, isDeadline: Bool) {
+        guard epoch == autosaveEpoch, documentID == documentIdentity, !isClosed,
+              (isDeadline ? autosaveDeadlineID : autosaveIdleID) == id, autosaveExecutionID == nil else { return }
+        if isDeadline {
+            autosaveDeadlineTask = nil
+            autosaveTask?.cancel()
+            autosaveTask = nil
+        } else {
+            autosaveTask = nil
+            autosaveDeadlineTask?.cancel()
+            autosaveDeadlineTask = nil
+        }
+        autosaveIdleID = nil
+        autosaveDeadlineID = nil
+        let execution = UUID()
+        autosaveExecutionID = execution
+        autosaveExecution = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, !isClosed, epoch == autosaveEpoch,
+                  documentID == documentIdentity, autosaveExecutionID == execution else { return }
+            autosaveExecution = nil
+            autosaveExecutionID = nil
+            autosaveNow()
         }
     }
 
@@ -2153,38 +2456,54 @@ final class DocumentStore: ObservableObject {
     }
 
     private func autosaveNow() {
-        cancelAutosave()
-        guard let fileURL, isDirty, !hasExternalConflict, !backingFileMissing, !isClosed else { return }
-        _ = write(to: fileURL, automatically: true)
+        guard isDirty, !hasExternalConflict, !backingFileMissing, !requiresConflictReview else { return }
+        _ = performSave(automatically: true)
     }
 
-    /// Called before every disk evaluation and write. Changing the URL must
-    /// also rebase relative images/links and the window's represented URL.
-    func refreshFileLocation() {
-        guard let previous = fileURL, !isClosed else { return }
-        defer { onRemoteImageBackingChanged?() }
-        if let identity = fileIdentity, identity.isFolderFile, copyFileReference == nil {
-            guard let reference = identity.reopenFolderFile(at: previous) else {
-                markBackingFileMissing()
-                return
+    /// Resolve a move before touching the original path. A failed read or
+    /// permission check does not establish deletion.
+    @discardableResult
+    func refreshFileLocation() -> Result<URL, Error>? {
+        guard let previous = fileURL, !isClosed else { return nil }
+        let resolved: URL
+        do {
+            try Task.checkCancellation()
+            guard let identity = fileIdentity else { throw DocumentFileAccessError.identityChanged }
+            resolved = try identity.resolveVerified(fallback: previous)
+            if identity.isFolderFile, copyFileReference == nil {
+                let reference = try identity.verifiedFolderFile(at: resolved)
+                copyFileReference = reference
+                fileIdentity = DocumentFileIdentity(folderReference: reference)
+                backingFileMissing = false
+                startWatchingFile()
+            } else if let copyFileReference {
+                try copyFileReference.validate(at: resolved)
             }
-            copyFileReference = reference
-            fileIdentity = DocumentFileIdentity(folderReference: reference)
-            backingFileMissing = false
-            startWatchingFile()
+            _ = try DocumentSaveDestination.Existing(at: resolved, noFollowAncestors: identity.isFolderFile)
+        } catch {
+            switch error as? DocumentFileAccessError {
+            case .missing:
+                markBackingFileMissing()
+            case .identityChanged where copyFileReference != nil || fileIdentity?.isFolderFile == true:
+                markBackingFileMissing()
+            default:
+                break
+            }
+            return .failure(error)
         }
-        guard let resolved = fileIdentity?.resolve(fallback: previous),
-              DocumentFileFingerprint.isReadableRegularFile(at: resolved) else {
-            markBackingFileMissing()
-            return
-        }
+        let previouslyMissing = backingFileMissing
         backingFileMissing = false
-        guard resolved != previous else { return }
-        fileURL = resolved
-        if copyFileReference == nil { fileIdentity = DocumentFileIdentity(url: resolved) }
-        startWatchingFile()
-        renderImmediately()
-        persistRecoveryNow()
+        if resolved != previous {
+            let wasAwaitingEncoding = encodingConversionRequest != nil
+            fileURL = resolved
+            if copyFileReference == nil { fileIdentity = DocumentFileIdentity(url: resolved) }
+            startWatchingFile()
+            renderImmediately()
+            persistRecoveryNow()
+            if wasAwaitingEncoding { scheduleAutosaveIfNeeded() }
+        }
+        if previouslyMissing || resolved != previous { onRemoteImageBackingChanged?() }
+        return .success(resolved)
     }
 
     private func markBackingFileMissing() {
@@ -2254,6 +2573,7 @@ final class DocumentStore: ObservableObject {
                 id: recoveryID, text: text, fileURL: fileURL, identity: fileIdentity,
                 format: fileFormat, fingerprint: lastKnownFingerprint, isDirty: isDirty, windowFrame: windowFrame)
             snapshot.text = text
+            snapshot.requiresConflictReview = isDirty && (requiresConflictReview || approvedDiskVersion != nil) ? true : nil
             snapshot.windowFrame = windowFrame
             snapshot.updatedAt = Date()
             try recoveryRepository.write(snapshot)
@@ -2270,13 +2590,18 @@ final class DocumentStore: ObservableObject {
 
     func restore(_ snapshot: DocumentRecoverySnapshot, openingFolderFile: FolderIndex.OpenedFile? = nil) {
         remoteImageFileReference = nil
-        defer { onRemoteImageBackingChanged?() }
+        copyFileReference = nil
+        defer {
+            if snapshot.isDirty, isDirty { recoveredDraftGeneration = draftGeneration }
+            onRemoteImageBackingChanged?()
+        }
         historyFileID = nil
         historyLineage = UUID()
         clearLinkedSaveCheckpoint()
         recoveryID = snapshot.id
         windowFrame = snapshot.windowFrame
         fileFormat = snapshot.format
+        diskFileFormat = nil
         fileIdentity = snapshot.identity
         lastKnownFingerprint = snapshot.fingerprint
         if let url = snapshot.fileURL, openingFolderFile != nil || snapshot.identity?.isFolderFile == true {
@@ -2286,42 +2611,49 @@ final class DocumentStore: ObservableObject {
         if snapshot.fileURL != nil, snapshot.isDirty, snapshot.linkedSave != nil {
             linkedSaveCheckpoint = snapshot
         }
-        let resolved = snapshot.fileURL.flatMap { snapshot.identity?.resolve(fallback: $0) }
-        setDocumentText(snapshot.text, fileURL: resolved ?? snapshot.fileURL, dirty: snapshot.isDirty)
+        setDocumentText(snapshot.text, fileURL: snapshot.fileURL, dirty: snapshot.isDirty)
+        requiresConflictReview = snapshot.requiresConflictReview == true
         if let url = snapshot.fileURL {
-            if let resolved {
+            do {
+                guard let identity = snapshot.identity else { throw DocumentFileAccessError.identityChanged }
+                let resolved = try identity.resolveVerified(fallback: url)
+                fileURL = resolved
                 fileIdentity = DocumentFileIdentity(url: resolved)
-                let current: DocumentFileFingerprint?
-                if let checkpoint = linkedSaveCheckpoint,
-                   let linkedFile = try? DocumentLinkedSaveFile(at: resolved, writable: false),
-                   let disk = try? linkedFile.read() {
-                    let fingerprint = DocumentFileFingerprint.of(data: disk.data, at: resolved)
+                let currentHash: Data
+                if let checkpoint = linkedSaveCheckpoint {
+                    let linkedFile = try DocumentLinkedSaveFile(at: resolved, writable: false)
+                    let disk = try linkedFile.read()
                     if recognizeLinkedSave(checkpoint, at: resolved, file: linkedFile, disk: disk.data,
-                                           observedHash: fingerprint.contentHash) { return }
-                    current = fingerprint
+                                           observedHash: disk.hash) { return }
+                    currentHash = disk.hash
                 } else {
-                    current = DocumentFileFingerprint.current(at: resolved)
+                    currentHash = try DocumentFileFingerprint.read(at: resolved).hash
                 }
-                if !snapshot.isDirty, current != nil {
+                if !snapshot.isDirty {
                     if !load(from: resolved) {
-                        isDirty = true
-                        raiseExternalConflict()
+                        requiresConflictReview = true
+                        reportSaveFailure(DocumentFileAccessError.contentChanged, at: resolved, automatically: false)
                     }
-                } else if current == nil {
-                    markBackingFileMissing()
-                } else if linkedSaveCheckpoint != nil || snapshot.fingerprint?.contentHash != current?.contentHash {
-                    raiseExternalConflict() // Keep both versions until the user chooses.
+                } else if requiresConflictReview || linkedSaveCheckpoint != nil || snapshot.fingerprint?.contentHash != currentHash {
+                    raiseExternalConflict()
                 } else {
                     historyFileID = historyIdentity(at: resolved)
                 }
-            } else {
-                fileURL = url
-                markBackingFileMissing()
+            } catch {
+                handleRestoreFailure(error, at: fileURL ?? url)
             }
             startWatchingFile()
         }
         scheduleAutosaveIfNeeded()
         persistRecoveryNow()
+    }
+
+    private func handleRestoreFailure(_ error: Error, at url: URL) {
+        requiresConflictReview = true
+        switch error as? DocumentFileAccessError {
+        case .missing, .identityChanged: markBackingFileMissing()
+        default: reportSaveFailure(error, at: url, automatically: true)
+        }
     }
 
     private func recognizeLinkedSave(_ snapshot: DocumentRecoverySnapshot, at url: URL, file: DocumentLinkedSaveFile,
@@ -2373,9 +2705,10 @@ final class DocumentStore: ObservableObject {
                 return
             }
             do {
+                try Task.checkCancellation()
                 try file.validate(matching: disk)
                 try linkedSaveWrite(Data(target.dropFirst(disk.data.count)), file.handle, disk.data.count)
-                guard try file.read().data == target else { throw UnverifiedSaveDestination() }
+                guard try file.read(checkCancellation: false).data == target else { throw UnverifiedSaveDestination() }
             } catch {
                 if let retry = try? file.read().data, retry.count < target.count, target.starts(with: retry) {
                     linkedSaveRepairHash = DocumentFileFingerprint.hash(of: retry)
@@ -2396,26 +2729,35 @@ final class DocumentStore: ObservableObject {
         let identityMatches = snapshot.identity?.isFolderFile != true
             || selectedFile.map { snapshot.identity?.matchesFolderEntry($0.fileReference) == true } == true
         let selectedReference = identityMatches ? selectedFile?.fileReference : nil
-        let reference = selectedReference ?? snapshot.identity?.reopenFolderFile(at: restoreURL)
-        guard let reference else {
-            setDocumentText(snapshot.text, fileURL: restoreURL, dirty: snapshot.isDirty)
-            markBackingFileMissing()
-            return
-        }
-        copyFileReference = reference
-        let identity = DocumentFileIdentity(folderReference: reference)
-        fileIdentity = identity
         setDocumentText(snapshot.text, fileURL: restoreURL, dirty: snapshot.isDirty)
+        requiresConflictReview = snapshot.requiresConflictReview == true
         do {
+            let reference: DocumentCopyFileReference
+            if let selectedReference {
+                reference = selectedReference
+            } else if let identity = snapshot.identity {
+                reference = try identity.verifiedFolderFile(at: restoreURL)
+            } else {
+                throw DocumentFileAccessError.identityChanged
+            }
+            copyFileReference = reference
+            let identity = DocumentFileIdentity(folderReference: reference)
+            fileIdentity = identity
             let verifiedSelection = selectedReference != nil ? selectedFile : nil
             try verifiedSelection?.validate()
-            let data = try verifiedSelection?.data ?? reference.read(at: restoreURL)
-            let current = verifiedSelection?.fingerprint ?? .of(data: data, at: restoreURL)
+            let read = try reference.stableRead(at: restoreURL, retainingBytes: true)
+            if let verifiedSelection, verifiedSelection.fingerprint.contentHash != read.hash {
+                throw DocumentFileAccessError.contentChanged
+            }
+            let data = read.bytes
+            let current = read.fingerprint
             let historyID = historyIdentity(at: restoreURL)
             if !snapshot.isDirty {
                 guard let decoded = MarkdownFileDecoder.decode(data) else {
                     showUndecodableFile(restoreURL)
-                    markBackingFileMissing()
+                    requiresConflictReview = true
+                    startWatchingFile()
+                    persistRecoveryNow()
                     return
                 }
                 installLoadedFile(decoded, url: restoreURL, data: data, fingerprint: current,
@@ -2423,7 +2765,7 @@ final class DocumentStore: ObservableObject {
                 return
             }
             if snapshot.identity?.matchesFolderEntry(reference) == true { remoteImageFileReference = reference }
-            if snapshot.fingerprint?.contentHash != current.contentHash {
+            if requiresConflictReview || snapshot.fingerprint?.contentHash != current.contentHash {
                 raiseExternalConflict()
             } else {
                 historyFileID = historyID
@@ -2432,7 +2774,9 @@ final class DocumentStore: ObservableObject {
             scheduleAutosaveIfNeeded()
             persistRecoveryNow()
         } catch {
-            markBackingFileMissing()
+            handleRestoreFailure(error, at: restoreURL)
+            startWatchingFile()
+            persistRecoveryNow()
         }
     }
 
@@ -2448,6 +2792,7 @@ final class DocumentStore: ObservableObject {
             }
         }
         isClosed = true
+        beginDraftGeneration()
         previewTableColumnWidths.removeAll()
         resetRemoteImageChoices()
         remoteImageFileReference = nil
@@ -2471,10 +2816,9 @@ final class DocumentStore: ObservableObject {
     /// needing an encoding decision remain in recovery without a blocking panel.
     @discardableResult
     func prepareForTermination() -> Bool {
-        refreshFileLocation()
-        if let fileURL, isDirty, !hasExternalConflict, !backingFileMissing,
-           fileFormat.encode(text) != nil {
-            _ = write(to: fileURL, automatically: true)
+        cancelAutosave()
+        if isDirty, !hasExternalConflict, !requiresConflictReview, fileFormat.encode(text) != nil {
+            _ = performSave(automatically: true)
         }
         recoveryErrorReported = false
         return persistRecoveryNow()

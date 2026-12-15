@@ -9,37 +9,65 @@ struct MarkdownStylePlan: Sendable {
     let text: String
     let spans: [Span]
     private let passes: [Range<Int>]
+    private let units: [UInt16]
 
     private static let marker = try! NSRegularExpression(pattern: #"^\s*(?:[-*+][ \t]+(?:\[[ xX]\](?:[ \t]+|$))?|[0-9]{1,9}[.)][ \t]+)"#)
     private static let patterns: [(NSRegularExpression, Kind)] = [
-        (try! NSRegularExpression(pattern: #"`[^`\n]+`"#), .inlineCode),
         (try! NSRegularExpression(pattern: #"\*\*[^*]+\*\*|__[^_]+__"#), .bold),
-        (try! NSRegularExpression(pattern: #"(?<!\*)\*(?!\s)[^*]+(?<!\s)\*(?!\*)"#), .italic),
-        (try! NSRegularExpression(pattern: #"(?<![\\~])~~(?!~)[^\r\n~]+~~(?!~)"#), .strike),
+        // Start with the literal so ICU only checks the left boundary at an asterisk.
+        (try! NSRegularExpression(pattern: #"\*(?<!\*\*)(?!\s)[^*]+(?<!\s)\*(?!\*)"#), .italic),
         (try! NSRegularExpression(pattern: MarkdownLinkSyntax.inlineLinkPattern(input: .rawSource)), .link)
     ]
 
     init(_ text: String) {
         self.text = text
+        let units = Array(text.utf16)
+        self.units = units
         var spans: [Span] = []
         var activeFence: MarkdownFence?
         // TextKit consumes UTF-16. Walk those offsets directly, without
         // converting Swift indices or compiling regexes for each source line.
         let source = text as NSString
+        let length = units.count
         var start = 0
-        while start < source.length {
-            var end = 0, contentsEnd = 0
-            source.getLineStart(nil, end: &end, contentsEnd: &contentsEnd, for: NSRange(location: start, length: 0))
+        while start < length {
+            var end = start
+            while end < length, units[end] != 10, units[end] != 13,
+                  units[end] >= 32, units[end] != 0x85, units[end] != 0x2028, units[end] != 0x2029 {
+                end += 1
+            }
+            var contentsEnd = end
+            if end < length {
+                if units[end] == 13 || units[end] == 10 {
+                    let crlf = units[end] == 13 && end + 1 < length && units[end + 1] == 10
+                    end += crlf ? 2 : 1
+                } else {
+                    // Keep Foundation's line boundaries for controls and
+                    // Unicode line separators outside the ordinary LF/CR path.
+                    source.getLineStart(nil, end: &end, contentsEnd: &contentsEnd,
+                                        for: NSRange(location: start, length: 0))
+                }
+            }
             defer { start = end }
             let range = NSRange(location: start, length: contentsEnd - start)
             if activeFence == nil && range.length == 0 { continue }
-            let line = source.substring(with: range)
-            let first = line.unicodeScalars.first { !CharacterSet.whitespaces.contains($0) }
-            if activeFence != nil || first == "`" || first == "~" {
+            var firstOffset = start
+            var ordinaryIndent = true
+            while firstOffset < contentsEnd {
+                let unit = units[firstOffset]
+                if unit < 128, unit != 32, unit != 9 { break }
+                guard let scalar = UnicodeScalar(unit), CharacterSet.whitespaces.contains(scalar) else { break }
+                ordinaryIndent = ordinaryIndent && (scalar == " " || scalar == "\t")
+                firstOffset += 1
+            }
+            let first = firstOffset < contentsEnd ? units[firstOffset] : nil
+            if activeFence != nil || first == 96 || first == 126 {
+                let line = source.substring(with: range)
                 let opening = activeFence == nil ? MarkdownFence.opening(in: line) : nil
                 if activeFence != nil || opening != nil {
                     if let fence = activeFence {
-                        if first == fence.marker.unicodeScalars.first, fence.isClosed(by: line) { activeFence = nil }
+                        if first.map(UInt32.init) == fence.marker.unicodeScalars.first?.value,
+                           fence.isClosed(by: line) { activeFence = nil }
                     } else {
                         activeFence = opening
                     }
@@ -49,47 +77,94 @@ struct MarkdownStylePlan: Sendable {
                     continue
                 }
             }
-            if first == "#" {
+            if first == 35 {
+                let line = source.substring(with: range)
                 let leading = line.drop { $0 == " " || $0 == "\t" }
                 let level = leading.prefix { $0 == "#" }.count
                 if (1...6).contains(level), leading.dropFirst(level).first == " " {
                     spans.append(Span(range: range, kind: Kind(rawValue: level)!))
                 }
-            } else if first == ">" {
+            } else if first == 62 {
                 spans.append(Span(range: range, kind: .quote))
-            } else if let first, first == "-" || first == "*" || first == "+" || (48...57).contains(first.value),
-                      let marker = Self.marker.firstMatch(in: line, range: NSRange(location: 0, length: range.length)) {
-                spans.append(Span(range: NSRange(location: start, length: marker.range.length), kind: .marker))
+            } else if let first, first == 45 || first == 42 || first == 43 || (48...57).contains(first) {
+                let marker = ordinaryIndent
+                    ? Self.listMarker(in: units, start: start, first: firstOffset, end: contentsEnd)
+                    : Self.marker.firstMatch(in: text, options: .anchored, range: range)?.range
+                if let marker { spans.append(Span(range: marker, kind: .marker)) }
             }
         }
         let codeRanges = spans.filter { $0.kind == .code }.map(\.range)
         var passes = [spans.indices]
-        var inlineCode = 0..<0
+        let syntax = MarkdownRenderer.inlineSyntaxRanges(text)
+        let inlineStart = spans.count
+        spans.append(contentsOf: syntax.inlineCode.map { Span(range: $0, kind: .inlineCode) })
+        passes.append(inlineStart..<spans.count)
         for (regex, kind) in Self.patterns {
-            if kind == .strike && !text.utf8.contains(126) { continue }
             let first = spans.count
-            let full = NSRange(location: 0, length: source.length)
-            let matches = kind == .link
-                ? MarkdownLinkSyntax.candidateRanges(in: text).compactMap { regex.firstMatch(in: text, options: .anchored, range: $0) }
-                : regex.matches(in: text, range: full)
+            let full = NSRange(location: 0, length: length)
+            let matches: [NSTextCheckingResult]
+            if kind == .link {
+                // Both candidate scanning and the regex require adjacent ](.
+                if source.range(of: "](", options: .literal).location != NSNotFound {
+                    matches = MarkdownLinkSyntax.candidateRanges(in: text).compactMap {
+                        regex.firstMatch(in: text, options: .anchored, range: $0)
+                    }
+                } else {
+                    matches = []
+                }
+            } else {
+                matches = regex.matches(in: text, range: full)
+            }
             var codeIndex = 0
-            var inlineIndex = inlineCode.lowerBound
             for match in matches {
                 while codeIndex < codeRanges.count, NSMaxRange(codeRanges[codeIndex]) <= match.range.location { codeIndex += 1 }
                 if codeIndex < codeRanges.count, NSIntersectionRange(codeRanges[codeIndex], match.range).length > 0 { continue }
-                if kind == .strike {
-                    while inlineIndex < inlineCode.upperBound, NSMaxRange(spans[inlineIndex].range) <= match.range.location {
-                        inlineIndex += 1
-                    }
-                    if inlineIndex < inlineCode.upperBound, NSLocationInRange(match.range.location, spans[inlineIndex].range) { continue }
-                }
                 spans.append(Span(range: match.range, kind: kind))
             }
-            if kind == .inlineCode { inlineCode = first..<spans.count }
             passes.append(first..<spans.count)
         }
+        let strikeStart = spans.count
+        for range in syntax.strike {
+            if spans.count > strikeStart, let previous = spans.last,
+               NSIntersectionRange(previous.range, range).length > 0 {
+                spans[spans.count - 1] = Span(range: NSUnionRange(previous.range, range), kind: .strike)
+            } else {
+                spans.append(Span(range: range, kind: .strike))
+            }
+        }
+        passes.append(strikeStart..<spans.count)
         self.spans = spans
         self.passes = passes
+    }
+
+    private static func listMarker(in text: [UInt16], start: Int, first: Int, end: Int) -> NSRange? {
+        func afterSpace(from offset: Int) -> Int {
+            var cursor = offset
+            while cursor < end {
+                let unit = text[cursor]
+                if unit != 32 && unit != 9 { break }
+                cursor += 1
+            }
+            return cursor
+        }
+
+        let ordered = (48...57).contains(text[first])
+        var delimiter = first
+        if ordered {
+            while delimiter < end, delimiter - first < 10, (48...57).contains(text[delimiter]) { delimiter += 1 }
+            guard delimiter < end, delimiter - first <= 9,
+                  text[delimiter] == 46 || text[delimiter] == 41 else { return nil }
+        }
+        var finish = afterSpace(from: delimiter + 1)
+        guard finish > delimiter + 1 else { return nil }
+        if !ordered, finish + 2 < end, text[finish] == 91, text[finish + 2] == 93 {
+            let check = text[finish + 1]
+            if check == 32 || check == 120 || check == 88 {
+                let trailing = afterSpace(from: finish + 3)
+                if finish + 3 == end || trailing > finish + 3 { finish = trailing }
+            }
+        }
+        return NSRange(location: start, length: finish - start)
     }
 
     /// Each syntax pass emits ordered ranges. Seek within each pass separately
@@ -114,49 +189,80 @@ struct MarkdownStylePlan: Sendable {
 
     /// Include text edits and any syntax whose meaning changed beyond the edit
     /// (e.g. deleting a closing fence or a multi-line emphasis delimiter).
-    func changedRange(from old: MarkdownStylePlan?) -> NSRange {
+    func changedRange(from old: MarkdownStylePlan?, actualEdit: NSRange? = nil) -> NSRange {
         guard let old else { return NSRange(location: 0, length: text.utf16.count) }
-        let newUnits = Array(text.utf16)
-        let oldUnits = Array(old.text.utf16)
+        let newUnits = units
+        let oldUnits = old.units
+        let prefixLimit = min(oldUnits.count, actualEdit?.location ?? newUnits.count)
         var prefix = 0
-        while prefix < min(oldUnits.count, newUnits.count), oldUnits[prefix] == newUnits[prefix] { prefix += 1 }
+        while prefix < prefixLimit, oldUnits[prefix] == newUnits[prefix] { prefix += 1 }
+        let suffixLimit = min(oldUnits.count - prefix, newUnits.count - (actualEdit.map(NSMaxRange) ?? prefix))
         var suffix = 0
-        while suffix < min(oldUnits.count, newUnits.count) - prefix,
+        while suffix < suffixLimit,
               oldUnits[oldUnits.count - 1 - suffix] == newUnits[newUnits.count - 1 - suffix] { suffix += 1 }
         let oldEnd = oldUnits.count - suffix
         let newEnd = newUnits.count - suffix
         let delta = newUnits.count - oldUnits.count
         var lower = prefix
         var upper = newEnd
-        var unchanged: Set<Span> = []
-        for span in old.spans {
-            if NSMaxRange(span.range) <= prefix {
-                unchanged.insert(span)
-            } else if span.range.location >= oldEnd {
-                unchanged.insert(Span(range: NSRange(location: span.range.location + delta, length: span.range.length), kind: span.kind))
-            } else {
-                lower = min(lower, span.range.location)
-                upper = max(upper, min(newUnits.count, NSMaxRange(span.range) + delta))
-            }
+        func include(_ range: NSRange) {
+            lower = min(lower, range.location)
+            upper = max(upper, NSMaxRange(range))
         }
-        let current = Set(spans)
-        for span in unchanged.symmetricDifference(current) {
-            lower = min(lower, span.range.location)
-            upper = max(upper, NSMaxRange(span.range))
+
+        func translated(_ range: NSRange) -> (range: NSRange, comparable: Bool) {
+            if NSMaxRange(range) <= prefix { return (range, true) }
+            if range.location >= oldEnd {
+                return (NSRange(location: range.location + delta, length: range.length), true)
+            }
+            return (NSRange(location: range.location, length: max(0, NSMaxRange(range) + delta - range.location)), false)
+        }
+
+        // Every pass emits spans in source order. Compare each pass after
+        // shifting its unchanged suffix and account for spans crossing the edit.
+        for (oldPass, newPass) in zip(old.passes, passes) {
+            var prior = oldPass.lowerBound
+            var current = newPass.lowerBound
+            while prior < oldPass.upperBound && current < newPass.upperBound {
+                let oldSpan = old.spans[prior]
+                let newSpan = spans[current]
+                let (shifted, comparable) = translated(oldSpan.range)
+                if !comparable {
+                    include(shifted)
+                    prior += 1
+                    continue
+                }
+                if shifted.location <= newSpan.range.location {
+                    if shifted != newSpan.range || oldSpan.kind != newSpan.kind { include(shifted) }
+                    prior += 1
+                }
+                if newSpan.range.location <= shifted.location {
+                    if shifted != newSpan.range || oldSpan.kind != newSpan.kind { include(newSpan.range) }
+                    current += 1
+                }
+            }
+            for index in prior..<oldPass.upperBound {
+                include(translated(old.spans[index].range).range)
+            }
+            for index in current..<newPass.upperBound { include(spans[index].range) }
         }
         // Include paragraph terminators so deleted heading/code attributes do
         // not survive in the insertion attributes on an otherwise empty line.
+        if let actualEdit, actualEdit.length == 0, lower == actualEdit.location, lower > 0 {
+            lower -= 1
+        }
         let range = NSRange(location: min(lower, newUnits.count), length: max(0, min(upper, newUnits.count) - lower))
-        return (text as NSString).paragraphRange(for: range)
+        let source = text as NSString
+        return source.rangeOfComposedCharacterSequences(for: source.paragraphRange(for: range))
     }
 }
 
 actor MarkdownStyleWorker {
-    func prepare(_ text: String, previous: MarkdownStylePlan?) -> (MarkdownStylePlan, NSRange)? {
+    func prepare(_ text: String, previous: MarkdownStylePlan?, actualEdit: NSRange? = nil) -> (MarkdownStylePlan, NSRange)? {
         guard !Task.isCancelled else { return nil }
         let plan = MarkdownStylePlan(text)
         guard !Task.isCancelled else { return nil }
-        return (plan, plan.changedRange(from: previous))
+        return (plan, plan.changedRange(from: previous, actualEdit: actualEdit))
     }
 }
 
@@ -197,9 +303,39 @@ final class MarkdownStylingController {
     private var pending: Task<Void, Never>?
     private var previous: MarkdownStylePlan?
     private weak var previousTarget: NSTextView?
+    private weak var previousStorage: NSTextStorage?
     private var previousSourceRevision: UInt64?
     private var previousTypography: TypographySettings?
     private var generation = 0
+    private weak var editedStorage: NSTextStorage?
+    private var editedRevision: UInt64?
+    private var editedLength = 0
+    // A recorded revision with no range has lost the continuous edit trail.
+    private var dirtyRange: NSRange?
+
+    func recordCharacterEdit(in storage: NSTextStorage, revision: UInt64, range: NSRange, delta: Int) {
+        let continuing = editedStorage === storage && editedRevision != nil
+        let priorRevision = continuing ? editedRevision : (previousStorage === storage ? previousSourceRevision : nil)
+        let priorRange = continuing ? dirtyRange : nil
+        let priorLength = continuing ? editedLength : previous?.text.utf16.count
+        editedStorage = storage
+        editedRevision = revision
+        editedLength = storage.length
+        dirtyRange = nil
+        let (oldLength, lengthOverflow) = editedLength.subtractingReportingOverflow(delta)
+        let (removedLength, removalOverflow) = range.length.subtractingReportingOverflow(delta)
+        guard let priorRevision, priorRevision &+ 1 == revision, !continuing || priorRange != nil,
+              !lengthOverflow, !removalOverflow, oldLength >= 0, removedLength >= 0, priorLength == oldLength,
+              range.location >= 0, range.location <= min(oldLength, editedLength), range.length >= 0,
+              range.length <= editedLength - range.location, removedLength <= oldLength - range.location else { return }
+        guard let priorRange else {
+            dirtyRange = range
+            return
+        }
+        let lower = min(priorRange.location, range.location)
+        let upper = max(NSMaxRange(range), NSMaxRange(priorRange) + delta)
+        dirtyRange = NSRange(location: lower, length: upper - lower)
+    }
 
     func schedule(in textView: NSTextView, sourceRevision: (@MainActor () -> UInt64?)? = nil,
                   willApply: @escaping @MainActor () -> Void = {}, didApply: @escaping @MainActor () -> Void = {}) {
@@ -208,15 +344,24 @@ final class MarkdownStylingController {
         pending?.cancel()
         let text = textView.string
         let typography = (textView as? MarkdownSourceTextView)?.typography ?? TypographySettings()
-        let previous = previousTarget === textView && previousTypography == typography ? previous : nil
+        guard let storage = textView.textStorage else {
+            pending = nil
+            return
+        }
+        let recordedEdit = editedStorage === storage && editedLength == storage.length ? dirtyRange : nil
         let initialSourceRevision = sourceRevision?()
+        let matchingTarget = previousTarget === textView && previousStorage === storage && previousTypography == typography
+        let sameRevision = initialSourceRevision != nil && initialSourceRevision == previousSourceRevision
+        let reliableEdits = recordedEdit != nil && initialSourceRevision != nil && initialSourceRevision == editedRevision
+        let previous = matchingTarget && (sameRevision || reliableEdits) ? previous : nil
         // The editor's attributed storage survives switching hosts. A fully
         // applied plan remains valid when the source and typography match.
-        if previous != nil, let initialSourceRevision, previousSourceRevision == initialSourceRevision {
+        if previous != nil, sameRevision, editedRevision == nil {
             pending = nil
             return
         }
         func sourceIsCurrent(in view: NSTextView) -> Bool {
+            guard view.textStorage === storage else { return false }
             // The session's NSTextStorage delegate increments the revision on
             // character changes. Attribute edits do not invalidate the plan.
             if let sourceRevision, let initialSourceRevision {
@@ -228,7 +373,9 @@ final class MarkdownStylingController {
         pending = Task { [weak self, weak textView] in
             // Coalesce rapid input and IME commits before doing syntax work.
             try? await Task.sleep(for: .milliseconds(25))
-            guard !Task.isCancelled, let (plan, range) = await worker.prepare(text, previous: previous),
+            guard !Task.isCancelled,
+                  let (plan, range) = await worker.prepare(text, previous: previous,
+                                                          actualEdit: reliableEdits ? recordedEdit : nil),
                   !Task.isCancelled, let self, self.generation == revision,
                   let textView, !textView.hasMarkedText(), sourceIsCurrent(in: textView) else { return }
             // Loads, large pastes and fence edits can invalidate the entire
@@ -279,10 +426,17 @@ final class MarkdownStylingController {
                 cursor = NSMaxRange(chunk)
                 if cursor < NSMaxRange(range) { await Task.yield() }
             } while cursor < NSMaxRange(range)
+            guard !Task.isCancelled, self.generation == revision,
+                  !textView.hasMarkedText(), sourceIsCurrent(in: textView) else { return }
             self.previous = plan
             self.previousTarget = textView
+            self.previousStorage = storage
             self.previousSourceRevision = initialSourceRevision
             self.previousTypography = typography
+            if self.editedStorage === storage, self.editedRevision == initialSourceRevision {
+                self.editedRevision = nil
+                self.dirtyRange = nil
+            }
         }
     }
 
@@ -321,22 +475,28 @@ enum MarkdownTextStyler {
         storage.beginEditing()
         storage.setAttributes([.font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph], range: range)
         for span in autoClosings { storage.addAttribute(.markdownAutoClosing, value: true, range: span) }
-        plan.forEachSpan(intersecting: range) { span, clipped in
-            let attributes: [NSAttributedString.Key: Any]
-            switch span.kind {
-            case .code: attributes = [.markdownCodeBlock: true]
-            case .codeText: attributes = [.font: NSFont.monospacedSystemFont(ofSize: 14 * scale, weight: .regular)]
+        var attributesByKind: [MarkdownStylePlan.Kind: [NSAttributedString.Key: Any]] = [:]
+        func attributes(for kind: MarkdownStylePlan.Kind) -> [NSAttributedString.Key: Any] {
+            if let existing = attributesByKind[kind] { return existing }
+            let value: [NSAttributedString.Key: Any]
+            switch kind {
+            case .code: value = [.markdownCodeBlock: true]
+            case .codeText: value = [.font: NSFont.monospacedSystemFont(ofSize: 14 * scale, weight: .regular)]
             case .heading1, .heading2, .heading3, .heading4, .heading5, .heading6:
-                attributes = [.font: NSFontManager.shared.convert(typography.editorFont.font(size: max(17, 30 - CGFloat(span.kind.rawValue * 3)) * scale), toHaveTrait: .boldFontMask), .foregroundColor: NSColor.labelColor]
-            case .quote: attributes = [.foregroundColor: NSColor.secondaryLabelColor]
-            case .marker: attributes = [.foregroundColor: NSColor.secondaryLabelColor, .font: NSFont.monospacedSystemFont(ofSize: 15 * scale, weight: .regular)]
-            case .inlineCode: attributes = [.font: NSFont.monospacedSystemFont(ofSize: 15 * scale, weight: .regular), .backgroundColor: NSColor.textColor.withAlphaComponent(0.08)]
-            case .bold: attributes = [.font: NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)]
-            case .italic: attributes = [.font: NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)]
-            case .strike: attributes = [.strikethroughStyle: NSUnderlineStyle.single.rawValue]
-            case .link: attributes = [.foregroundColor: NSColor.linkColor]
+                value = [.font: NSFontManager.shared.convert(typography.editorFont.font(size: max(17, 30 - CGFloat(kind.rawValue * 3)) * scale), toHaveTrait: .boldFontMask), .foregroundColor: NSColor.labelColor]
+            case .quote: value = [.foregroundColor: NSColor.secondaryLabelColor]
+            case .marker: value = [.foregroundColor: NSColor.secondaryLabelColor, .font: NSFont.monospacedSystemFont(ofSize: 15 * scale, weight: .regular)]
+            case .inlineCode: value = [.font: NSFont.monospacedSystemFont(ofSize: 15 * scale, weight: .regular), .backgroundColor: NSColor.textColor.withAlphaComponent(0.08)]
+            case .bold: value = [.font: NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)]
+            case .italic: value = [.font: NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)]
+            case .strike: value = [.strikethroughStyle: NSUnderlineStyle.single.rawValue]
+            case .link: value = [.foregroundColor: NSColor.linkColor]
             }
-            storage.addAttributes(attributes, range: clipped)
+            attributesByKind[kind] = value
+            return value
+        }
+        plan.forEachSpan(intersecting: range) { span, clipped in
+            storage.addAttributes(attributes(for: span.kind), range: clipped)
         }
         storage.endEditing()
         synchronizeTypingAttributes(in: textView)

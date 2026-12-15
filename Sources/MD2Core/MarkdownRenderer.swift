@@ -297,7 +297,7 @@ public struct MarkdownRenderer: Sendable {
         return tagged
     }
 
-    private func frontMatterBlock(from lines: [String], startIndex: Int) -> (html: String, nextIndex: Int)? {
+    private func frontMatterBlock(from lines: [String], startIndex: Int, renderContent: Bool = true) -> (html: String, nextIndex: Int)? {
         guard lines[startIndex].trimmedMarkdownLine == "---" else { return nil }
 
         var index = startIndex + 1
@@ -306,12 +306,12 @@ public struct MarkdownRenderer: Sendable {
         while index < lines.count {
             if lines[index].trimmedMarkdownLine == "---" {
                 return (
-                    "<pre class=\"front-matter\"><code>\(escapeHTML(content.joined(separator: "\n")))</code></pre>",
+                    renderContent ? "<pre class=\"front-matter\"><code>\(escapeHTML(content.joined(separator: "\n")))</code></pre>" : "",
                     index + 1
                 )
             }
 
-            content.append(lines[index])
+            if renderContent { content.append(lines[index]) }
             index += 1
         }
 
@@ -646,7 +646,8 @@ public struct MarkdownRenderer: Sendable {
         )
     }
 
-    private func tableBlock(from lines: [String], startIndex: Int, context: InlineContext? = nil) -> (html: String, nextIndex: Int)? {
+    private func tableShape(from lines: [String], startIndex: Int)
+        -> (headers: [String], alignments: [TableAlignment], end: Int)? {
         guard startIndex + 1 < lines.count,
               MarkdownLine.isPipeTableLine(lines[startIndex]),
               let alignments = tableAlignments(in: lines[startIndex + 1]) else {
@@ -656,13 +657,35 @@ public struct MarkdownRenderer: Sendable {
         let headers = splitTableLine(lines[startIndex])
         guard !headers.isEmpty else { return nil }
 
-        var rows: [[String]] = []
         var index = startIndex + 2
-
         while index < lines.count, MarkdownLine.isPipeTableLine(lines[index]) {
-            rows.append(splitTableLine(lines[index]))
             index += 1
         }
+        return (headers, alignments, index)
+    }
+
+    /// Verify the source-preserving editor's rectangular subset using the
+    /// renderer's column grammar and the blocks that take precedence over it.
+    static func isEditableTable(_ lines: [String], columns: Int, following: ArraySlice<String>) -> Bool {
+        guard let header = lines.first, !MarkdownLine.isBlockquote(header.trimmedMarkdownLine),
+              !MarkdownLine.isIndentedCode(header), MarkdownFence.opening(in: header) == nil else { return false }
+        let renderer = MarkdownRenderer()
+        let trimmed = header.trimmedMarkdownLine
+        if trimmed.hasPrefix("$$") || trimmed.hasPrefix("\\") {
+            guard renderer.mathBlockContent(from: lines + following, startIndex: 0) == nil else { return false }
+        }
+        if trimmed.hasPrefix("[") {
+            guard LinkReference.parse(lines + following, at: 0) == nil else { return false }
+        }
+        guard let shape = renderer.tableShape(from: lines, startIndex: 0), shape.end == lines.count,
+              shape.headers.count == columns, shape.alignments.count == columns else { return false }
+        return lines.dropFirst(2).allSatisfy { renderer.splitTableLine($0).count == columns }
+    }
+
+    private func tableBlock(from lines: [String], startIndex: Int, context: InlineContext? = nil) -> (html: String, nextIndex: Int)? {
+        guard let shape = tableShape(from: lines, startIndex: startIndex) else { return nil }
+        let (headers, alignments, index) = shape
+        let rows = lines[(startIndex + 2)..<index].map { splitTableLine($0) }
 
         let headerHTML = headers.enumerated()
             .map { index, header in
@@ -695,32 +718,30 @@ public struct MarkdownRenderer: Sendable {
         )
     }
 
+    private func blockquoteEnd(from lines: [String], startIndex: Int) -> Int {
+        var index = startIndex
+        while index < lines.count, MarkdownLine.isBlockquote(lines[index].trimmedMarkdownLine) { index += 1 }
+        return index
+    }
+
+    private func quoteAlertKind(_ line: String) -> String? {
+        let marker = line.trimmingCharacters(in: .whitespaces)
+        return ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"].first {
+            marker.caseInsensitiveCompare("[!\($0)]") == .orderedSame
+        }
+    }
+
     private func blockquoteBlock(
         from lines: [String],
         startIndex: Int,
         context: InlineContext,
         lineOffset: Int = 0
     ) -> (html: String, nextIndex: Int) {
-        var quoteLines: [String] = []
-        var index = startIndex
+        let index = blockquoteEnd(from: lines, startIndex: startIndex)
+        var quoteLines = lines[startIndex..<index].map { MarkdownLine.blockquoteContent($0.trimmedMarkdownLine) }
 
-        while index < lines.count {
-            let trimmed = lines[index].trimmedMarkdownLine
-            guard MarkdownLine.isBlockquote(trimmed) else { break }
-
-            quoteLines.append(MarkdownLine.blockquoteContent(trimmed))
-            index += 1
-        }
-
-        // Quote content lines map 1:1 to the consumed source lines, so the
-        // nested render keeps absolute source-line spans by offsetting to the
-        // quote's first line.
-        let alertKind = quoteLines.first.flatMap { line -> String? in
-            let marker = line.trimmingCharacters(in: .whitespaces)
-            return ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"].first {
-                marker.caseInsensitiveCompare("[!\($0)]") == .orderedSame
-            }
-        }
+        // Quote content lines map 1:1 to the consumed source lines.
+        let alertKind = quoteLines.first.flatMap(quoteAlertKind)
         if alertKind != nil { quoteLines.removeFirst() }
         let nestedMarkdown = quoteLines.joined(separator: "\n")
         let quote = renderBody(
@@ -1124,15 +1145,19 @@ public struct MarkdownRenderer: Sendable {
     }
 
     private func paragraphBlock(
-        from lines: [String], startIndex: Int, context: InlineContext, lineOffset: Int = 0, renderContent: Bool = true
+        from lines: [String], startIndex: Int, context: InlineContext, lineOffset: Int = 0
     ) -> (html: String, nextIndex: Int) {
-        var paragraphLines: [String] = []
-        var index = startIndex
+        let paragraphEnd = paragraphEnd(from: lines, startIndex: startIndex)
+        let nextIndex = max(paragraphEnd, startIndex + 1)
+        let body = paragraphHTML(Array(lines[startIndex..<paragraphEnd]), context: context, startLine: lineOffset + startIndex + 1)
+        return ("<p>\(body)</p>", nextIndex)
+    }
 
+    private func paragraphEnd(from lines: [String], startIndex: Int) -> Int {
+        var index = startIndex
         while index < lines.count {
             let line = lines[index]
             let trimmed = line.trimmedMarkdownLine
-
             if trimmed.isEmpty ||
                 MarkdownLine.heading(in: line) != nil ||
                 MarkdownLine.fenceMarker(in: line) != nil ||
@@ -1142,19 +1167,13 @@ public struct MarkdownRenderer: Sendable {
                 MarkdownLine.isBlockquote(trimmed) ||
                 isFootnoteDefinitionLine(line) ||
                 parseListItem(line) != nil ||
-                mathBlock(from: lines, startIndex: index) != nil ||
-                tableBlock(from: lines, startIndex: index) != nil {
+                mathBlockContent(from: lines, startIndex: index) != nil ||
+                tableShape(from: lines, startIndex: index) != nil {
                 break
             }
-
-            paragraphLines.append(line)
             index += 1
         }
-
-        let nextIndex = max(index, startIndex + 1)
-        guard renderContent else { return ("", nextIndex) }
-        let body = paragraphHTML(paragraphLines, context: context, startLine: lineOffset + startIndex + 1)
-        return ("<p>\(body)</p>", nextIndex)
+        return index
     }
 
     private func paragraphHTML(_ lines: [String], context: InlineContext, startLine: Int) -> String {
@@ -1189,14 +1208,11 @@ public struct MarkdownRenderer: Sendable {
         guard budget.enter(lines: lines) else { return }
         defer { budget.leave() }
         var index = 0
-        let inertContext = InlineContext(footnotes: FootnoteContext(),
-            citations: CitationContext(entries: [:], style: .authorYear),
-            crossReferences: CrossReferenceContext(numberAllEquations: false))
         while index < lines.count {
             if Task.isCancelled || budget.exhausted { break }
             let trimmed = lines[index].trimmedMarkdownLine
             if trimmed.isEmpty { index += 1; continue }
-            if index == 0, let block = frontMatterBlock(from: lines, startIndex: index) {
+            if index == 0, let block = frontMatterBlock(from: lines, startIndex: index, renderContent: false) {
                 index = block.nextIndex; continue
             }
             if listContinuation, let block = indentedCodeBlock(from: lines, startIndex: index, renderContent: false) {
@@ -1220,7 +1236,7 @@ public struct MarkdownRenderer: Sendable {
             if let block = indentedCodeBlock(from: lines, startIndex: index, renderContent: false) {
                 index = block.nextIndex; continue
             }
-            if let block = mathBlock(from: lines, startIndex: index) {
+            if let block = mathBlockContent(from: lines, startIndex: index) {
                 index = block.nextIndex; continue
             }
             if let definition = LinkReference.parse(lines, at: index) {
@@ -1242,8 +1258,8 @@ public struct MarkdownRenderer: Sendable {
                 )
                 index = continuation.nextIndex; continue
             }
-            if let table = tableBlock(from: lines, startIndex: index) {
-                index = table.nextIndex; continue
+            if let table = tableShape(from: lines, startIndex: index) {
+                index = table.end; continue
             }
             if MarkdownLine.heading(in: lines[index]) != nil || MarkdownLine.isHorizontalRule(lines[index]) || trimmed == "[TOC]" {
                 index += 1; continue
@@ -1251,7 +1267,7 @@ public struct MarkdownRenderer: Sendable {
             if index + 1 < lines.count, MarkdownLine.setextHeadingLevel(in: lines[index + 1]) != nil {
                 index += 2; continue
             }
-            index = paragraphBlock(from: lines, startIndex: index, context: inertContext, renderContent: false).nextIndex
+            index = max(index + 1, paragraphEnd(from: lines, startIndex: index))
         }
     }
 
@@ -1508,11 +1524,13 @@ public struct MarkdownRenderer: Sendable {
         return alignments
     }
 
-    private func splitTableLine(_ line: String) -> [String] {
+    private func splitTableLine(_ line: String, sourceCells: ((String, Int) -> Void)? = nil) -> [String] {
         var trimmed = line.trimmingCharacters(in: .whitespaces)
+        var offset = sourceCells == nil || trimmed.isEmpty ? 0 : (line as NSString).range(of: trimmed, options: .literal).location
 
         if trimmed.first == "|" {
             trimmed.removeFirst()
+            offset += 1
         }
 
         if trimmed.last == "|" {
@@ -1544,6 +1562,10 @@ public struct MarkdownRenderer: Sendable {
             }
 
             if character == "|", activeBacktickCount == 0 {
+                if let sourceCells {
+                    sourceCells(current, offset)
+                    offset += current.utf16.count + 1
+                }
                 cells.append(current)
                 current = ""
             } else {
@@ -1551,6 +1573,7 @@ public struct MarkdownRenderer: Sendable {
             }
         }
 
+        sourceCells?(current, offset)
         cells.append(current)
         return cells
     }
@@ -1568,30 +1591,34 @@ public struct MarkdownRenderer: Sendable {
     /// ``protectBackslashEscapes`` on purpose: the math delimiters (`$`, `\(`, `\)`)
     /// are built from backslash-escapable punctuation, so the escape pass would
     /// otherwise dismantle them before math ever saw them.
-    private func inlineHTML(_ markdown: String, context: InlineContext? = nil, paragraphStartLine: Int? = nil) -> String {
+    private func inlineHTML(_ markdown: String, context: InlineContext? = nil, paragraphStartLine: Int? = nil,
+                            trace: InlineSourceTrace? = nil) -> String {
         let protector = InlineProtector()
         var hasRawBlockHTML = false
 
         let pipeline: [(String) -> String] = [
-            { protectVerbatimSpans($0, protector: protector) },
-            { protectBackslashEscapes($0, protector: protector) },
-            { protectHTMLEntities($0, protector: protector) },
-            { protectAutolinks($0, protector: protector) },
+            { protectVerbatimSpans($0, protector: protector, trace: trace) },
+            { protectBackslashEscapes($0, protector: protector, trace: trace) },
+            { protectHTMLEntities($0, protector: protector, trace: trace) },
+            { protectAutolinks($0, protector: protector, trace: trace) },
             {
-                let result = protectRawHTML($0, protector: protector, paragraphStartLine: paragraphStartLine)
+                let result = protectRawHTML($0, protector: protector, paragraphStartLine: paragraphStartLine, trace: trace)
                 hasRawBlockHTML = result.hasRawBlockHTML
                 return result.text
             },
-            { applyFootnoteReferences($0, protector: protector, footnotes: context?.footnotes) },
-            { applyCitations($0, protector: protector, citations: context?.citations) },
-            { applyCrossReferences($0, protector: protector, crossReferences: context?.crossReferences) },
-            { escapeHTML($0) },
-            { renderImages($0, context: context, protector: protector) },
-            { renderLinks($0, protector: protector, features: context?.config.inlineFeatures ?? .init()) },
-            { renderReferenceLinks($0, context: context, protector: protector) },
-            { protectBareAutolinks($0, protector: protector) },
-            { renderOptionalInline($0, features: context?.config.inlineFeatures ?? .init()) },
-            { renderEmphasis($0) }
+            { applyFootnoteReferences($0, protector: protector, footnotes: context?.footnotes, trace: trace) },
+            { applyCitations($0, protector: protector, citations: context?.citations, trace: trace) },
+            { applyCrossReferences($0, protector: protector, crossReferences: context?.crossReferences, trace: trace) },
+            { source in
+                trace?.escapeHTML(in: source)
+                return escapeHTML(source)
+            },
+            { renderImages($0, context: context, protector: protector, trace: trace) },
+            { renderLinks($0, protector: protector, features: context?.config.inlineFeatures ?? .init(), trace: trace) },
+            { renderReferenceLinks($0, context: context, protector: protector, trace: trace) },
+            { protectBareAutolinks($0, protector: protector, trace: trace) },
+            { renderOptionalInline($0, features: context?.config.inlineFeatures ?? .init(), trace: trace) },
+            { renderEmphasis($0, trace: trace) }
         ]
 
         let transformed = pipeline.reduce(markdown) { text, pass in pass(text) }
@@ -1636,7 +1663,7 @@ public struct MarkdownRenderer: Sendable {
     /// `\(\text{$x$}\)` is TeX, not a nested span. Code content is escaped with
     /// newlines folded to spaces; math content is escaped TeX in a `math-inline`
     /// span. Each span is protected so later passes never reinterpret it.
-    private func protectVerbatimSpans(_ text: String, protector: InlineProtector) -> String {
+    private func protectVerbatimSpans(_ text: String, protector: InlineProtector, trace: InlineSourceTrace? = nil) -> String {
         let spans = VerbatimSpanScanner.spans(in: text)
         guard !spans.isEmpty else { return text }
 
@@ -1644,14 +1671,23 @@ public struct MarkdownRenderer: Sendable {
         // The output always holds tokens, so it is never ASCII, and the slices'
         // inherited flags cost nothing (unlike `InlineProtector.resolveTokens`).
         var result = ""
+        var edits: [(NSRange, String)] = []
         result.reserveCapacity(text.utf8.count)
         var cursor = text.startIndex
         for span in spans {
             result.append(contentsOf: text[cursor..<span.range.lowerBound])
-            result.append(protectedFragment(for: span, in: text, protector: protector))
+            let protected = protectedFragment(for: span, in: text, protector: protector)
+            result.append(protected)
+            if let trace {
+                let range = NSRange(span.range, in: text)
+                trace.recordToken(range)
+                if span.kind == .code { trace.recordCode(range) }
+                edits.append((range, protected))
+            }
             cursor = span.range.upperBound
         }
         result.append(contentsOf: text[cursor...])
+        trace?.apply(edits, to: text)
         return result
     }
 
@@ -1675,21 +1711,25 @@ public struct MarkdownRenderer: Sendable {
 
     /// Backslash-escaped punctuation (`\*`, `\_`, …); the escaped character is
     /// protected so it survives as a literal.
-    private func protectBackslashEscapes(_ text: String, protector: InlineProtector) -> String {
-        replaceMatches(in: text, pattern: ##"\\([!"#$%&'()*+,\-./:;<=>?@\[\]\\^_`{|}~])"##) { match, source in
+    private static let backslashEscapePattern = ##"\\([!"#$%&'()*+,\-./:;<=>?@\[\]\\^_`{|}~])"##
+
+    private func protectBackslashEscapes(_ text: String, protector: InlineProtector, trace: InlineSourceTrace? = nil) -> String {
+        replaceMatches(in: text, pattern: Self.backslashEscapePattern, trace: trace) { match, source in
             guard let escapedRange = Range(match.range(at: 1), in: source) else {
                 return matchText(match, in: source)
             }
 
+            trace?.recordToken(match.range)
             return protector.protect(escapeHTML(String(source[escapedRange])), source: escapeHTML(matchText(match, in: source)), literal: true)
         }
     }
 
     /// Pre-existing HTML entities (`&amp;`, `&#960;`, …), protected so the later
     /// `escapeHTML` pass does not double-escape the ampersand.
-    private func protectHTMLEntities(_ text: String, protector: InlineProtector) -> String {
-        replaceMatches(in: text, pattern: #"&(?:#\d+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);"#) { match, source in
-            protector.protect(matchText(match, in: source), source: escapeHTML(matchText(match, in: source)), literal: true)
+    private func protectHTMLEntities(_ text: String, protector: InlineProtector, trace: InlineSourceTrace? = nil) -> String {
+        replaceMatches(in: text, pattern: #"&(?:#\d+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);"#, trace: trace) { match, source in
+            trace?.recordToken(match.range)
+            return protector.protect(matchText(match, in: source), source: escapeHTML(matchText(match, in: source)), literal: true)
         }
     }
 
@@ -1697,9 +1737,9 @@ public struct MarkdownRenderer: Sendable {
     /// and protected. The destination index is built once per pass, so each
     /// autolink's "inside a link destination" check is a lookup instead of a
     /// backward scan over the preceding prefix.
-    private func protectAutolinks(_ text: String, protector: InlineProtector) -> String {
+    private func protectAutolinks(_ text: String, protector: InlineProtector, trace: InlineSourceTrace? = nil) -> String {
         let destinations = LinkDestinationIndex(scanning: text)
-        return replaceMatches(in: text, pattern: #"<((?:https?|mailto):[^>\s]+)>"#) { match, source in
+        return replaceMatches(in: text, pattern: #"<((?:https?|mailto):[^>\s]+)>"#, trace: trace) { match, source in
             guard let urlRange = Range(match.range(at: 1), in: source),
                   let wholeRange = Range(match.range, in: source),
                   !destinations.contains(wholeRange.lowerBound) else {
@@ -1707,6 +1747,7 @@ public struct MarkdownRenderer: Sendable {
             }
 
             let url = String(source[urlRange])
+            trace?.recordToken(match.range, signature: url)
             let visible = escapeHTML(url)
             return protector.protect(
                 "<a href=\"\(escapeAttribute(url))\">\(visible)</a>",
@@ -1717,15 +1758,18 @@ public struct MarkdownRenderer: Sendable {
 
     /// Formatting HTML is rebuilt with inert attributes before it is protected.
     /// Everything outside this tag allowlist is escaped as visible source.
+    private static let rawTagPattern = #"</?(?:(details|div|summary)|abbr|b|br|cite|code|del|em|i|img|kbd|mark|small|span|strong|sub|sup|u)(?:\s+[^<>]*)?/?>"#
+
     private func protectRawHTML(_ text: String, protector: InlineProtector,
-                                paragraphStartLine: Int?) -> (text: String, hasRawBlockHTML: Bool) {
+                                paragraphStartLine: Int?, trace: InlineSourceTrace? = nil) -> (text: String, hasRawBlockHTML: Bool) {
         var line = paragraphStartLine
         var previousTag = text.startIndex
         var blockLines: [Int: Int] = [:]
         var hasRawBlockHTML = false
         let protected = replaceMatches(
             in: text,
-            pattern: #"</?(?:(details|div|summary)|abbr|b|br|cite|code|del|em|i|img|kbd|mark|small|span|strong|sub|sup|u)(?:\s+[^<>]*)?/?>"#,
+            pattern: Self.rawTagPattern,
+            trace: trace,
             prepare: { match, source in
                 guard let currentLine = line, match.range(at: 1).location != NSNotFound else { return }
                 hasRawBlockHTML = true
@@ -1741,6 +1785,7 @@ public struct MarkdownRenderer: Sendable {
         ) { match, source in
             let tag = matchText(match, in: source)
             var sanitized = HTMLSafety.sanitizeTag(protector.restore(in: tag))
+            trace?.recordToken(match.range, rawTag: sanitized, isBlock: match.range(at: 1).location != NSNotFound)
             if let tagLine = blockLines[match.range.location] {
                 // WebKit ends the enclosing <p> before these tags. Attach the
                 // source line after sanitizing, to the element that owns the text.
@@ -1756,7 +1801,8 @@ public struct MarkdownRenderer: Sendable {
     /// collected definition become links — others fall through as literal text.
     /// Rebuilds left-to-right so duplicate reference anchors follow reading order;
     /// each produced anchor is protected so HTML-escaping leaves it intact.
-    private func applyFootnoteReferences(_ text: String, protector: InlineProtector, footnotes: FootnoteContext?) -> String {
+    private func applyFootnoteReferences(_ text: String, protector: InlineProtector, footnotes: FootnoteContext?,
+                                         trace: InlineSourceTrace? = nil) -> String {
         guard let footnotes, footnotes.hasDefinitions,
               let regex = try? NSRegularExpression(pattern: #"\[\^([^\]\s]+)\]"#) else {
             return text
@@ -1765,6 +1811,7 @@ public struct MarkdownRenderer: Sendable {
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         let matches = regex.matches(in: text, range: range)
         var rebuilt = ""
+        var mapped: [(NSRange, String)] = []
         var cursor = text.startIndex
 
         for match in matches {
@@ -1773,10 +1820,15 @@ public struct MarkdownRenderer: Sendable {
 
             if let labelRange = Range(match.range(at: 1), in: text),
                let reference = footnotes.registerReference(String(text[labelRange])) {
-                rebuilt += protector.protect(
+                let token = protector.protect(
                     "<sup class=\"footnote-ref\"><a id=\"\(reference.refAnchor)\" href=\"#\(reference.defAnchor)\">\(reference.number)</a></sup>",
                     source: escapeHTML(String(text[matchRange]))
                 )
+                rebuilt += token
+                if let trace {
+                    trace.recordToken(match.range)
+                    mapped.append((match.range, token))
+                }
             } else {
                 rebuilt += text[matchRange]
             }
@@ -1785,6 +1837,7 @@ public struct MarkdownRenderer: Sendable {
         }
 
         rebuilt += text[cursor...]
+        trace?.apply(mapped, to: text)
         return rebuilt
     }
 
@@ -1796,7 +1849,8 @@ public struct MarkdownRenderer: Sendable {
     /// protecting the produced HTML. Bare `@key` is recognized only when its key
     /// has a bibliography entry and the `@` does not follow a word character (so an
     /// email local part is never a citation).
-    private func applyCitations(_ text: String, protector: InlineProtector, citations: CitationContext?) -> String {
+    private func applyCitations(_ text: String, protector: InlineProtector, citations: CitationContext?,
+                                trace: InlineSourceTrace? = nil) -> String {
         // Both forms (bracketed `[@…]` and bare `@key`) are matched in one pass and
         // rebuilt left-to-right — like `applyFootnoteReferences` and unlike the
         // reversed `replaceMatches` — so keys register in true first-citation order
@@ -1815,32 +1869,40 @@ public struct MarkdownRenderer: Sendable {
         guard !matches.isEmpty else { return text }
 
         var rebuilt = ""
+        var mapped: [(NSRange, String)] = []
         var cursor = text.startIndex
         for match in matches {
             guard let matchRange = Range(match.range, in: text) else { continue }
             rebuilt += text[cursor..<matchRange.lowerBound]
             let whole = String(text[matchRange])
 
+            let replacement: String
             if match.range(at: 1).location != NSNotFound {
                 // Bracketed citation; the interior is `whole` without `[` and `]`.
                 let inner = String(whole.dropFirst().dropLast())
-                rebuilt += renderBracketedCitation(inner, citations: citations, protector: protector) ?? whole
+                replacement = renderBracketedCitation(inner, citations: citations, protector: protector) ?? whole
             } else {
                 // Bare in-text citation `@key`; render only when the key is known.
                 let key = String(whole.dropFirst())
                 if citations.register(key) {
                     let item = CitationItem(key: key, suppressAuthor: false, locator: nil)
-                    rebuilt += protector.protect(
+                    replacement = protector.protect(
                         "<span class=\"citation\">\(escapeHTML(citations.renderInText(item)))</span>",
                         source: escapeHTML(whole)
                     )
                 } else {
-                    rebuilt += whole
+                    replacement = whole
                 }
+            }
+            rebuilt += replacement
+            if let trace, replacement != whole {
+                trace.recordToken(match.range)
+                mapped.append((match.range, replacement))
             }
             cursor = matchRange.upperBound
         }
         rebuilt += text[cursor...]
+        trace?.apply(mapped, to: text)
         return rebuilt
     }
 
@@ -1930,9 +1992,10 @@ public struct MarkdownRenderer: Sendable {
     /// resolves once the whole document is numbered, so a reference may precede
     /// its target or point into any container; a label that names no element
     /// renders as its literal text.
-    private func applyCrossReferences(_ text: String, protector: InlineProtector, crossReferences: CrossReferenceContext?) -> String {
+    private func applyCrossReferences(_ text: String, protector: InlineProtector, crossReferences: CrossReferenceContext?,
+                                      trace: InlineSourceTrace? = nil) -> String {
         guard let crossReferences, text.contains(#"\ref{"#) else { return text }
-        return replaceMatches(in: text, pattern: #"\\ref\{([^}]+)\}"#) { match, source in
+        return replaceMatches(in: text, pattern: #"\\ref\{([^}]+)\}"#, trace: trace) { match, source in
             // A label holding an earlier pass's token (code, an entity, an escape)
             // can name no element, and its literal must restore through this
             // protector, so it stays in the text.
@@ -1947,6 +2010,7 @@ public struct MarkdownRenderer: Sendable {
                 for: label,
                 literal: literal.replacingOccurrences(of: "\n", with: "<br>")
             )
+            trace?.recordToken(match.range)
             return protector.protect(anchor, source: literal)
         }
     }
@@ -1991,21 +2055,26 @@ public struct MarkdownRenderer: Sendable {
 
     /// Bold/italic/strikethrough in precedence order (triple before double before
     /// single, for both `*` and `_`, plus `~~`). Runs on already-escaped text.
-    private func renderEmphasis(_ text: String) -> String {
+    private static let strikePattern = #"~~(.+?)~~"#
+
+    private func renderEmphasis(_ text: String, trace: InlineSourceTrace? = nil) -> String {
         var text = text
 
-        text = replaceMatches(in: text, pattern: #"\*\*\*(.+?)\*\*\*"#) { match, source in
+        text = replaceMatches(in: text, pattern: #"\*\*\*(.+?)\*\*\*"#, trace: trace) { match, source in
             guard let range = Range(match.range(at: 1), in: source) else { return matchText(match, in: source) }
+            trace?.retain(match.range(at: 1), replacing: match.range, prefix: "<strong><em>", suffix: "</em></strong>")
             return "<strong><em>\(source[range])</em></strong>"
         }
 
-        text = replaceMatches(in: text, pattern: #"___(.+?)___"#) { match, source in
+        text = replaceMatches(in: text, pattern: #"___(.+?)___"#, trace: trace) { match, source in
             guard let range = Range(match.range(at: 1), in: source) else { return matchText(match, in: source) }
+            trace?.retain(match.range(at: 1), replacing: match.range, prefix: "<strong><em>", suffix: "</em></strong>")
             return "<strong><em>\(source[range])</em></strong>"
         }
 
-        text = replaceMatches(in: text, pattern: #"~~(.+?)~~"#) { match, source in
+        text = replaceMatches(in: text, pattern: Self.strikePattern) { match, source in
             guard let range = Range(match.range(at: 1), in: source) else { return matchText(match, in: source) }
+            trace?.recordStrike(match.range)
             return "<del>\(source[range])</del>"
         }
 
@@ -2037,12 +2106,14 @@ public struct MarkdownRenderer: Sendable {
     /// Explicit sizes win over dimensions inferred from the URL; both-dimension
     /// sizes reserve layout space through `.image-frame`. An image carrying a
     /// `#fig:label` id becomes a numbered, captioned `<figure>`.
-    private func renderImages(_ text: String, context: InlineContext? = nil, protector: InlineProtector) -> String {
+    private func renderImages(_ text: String, context: InlineContext? = nil, protector: InlineProtector,
+                              trace: InlineSourceTrace? = nil) -> String {
         var figureNumbers: [Int: String] = [:]
         return replaceMatches(
             in: text,
             pattern: #"!\[([^\]]*)\]\((&lt;.+?&gt;|\S+?)(?:\s+&quot;(.+?)&quot;)?\)(?:\{([^}]*)\})?"#,
             linkCandidates: true,
+            trace: trace,
             prepare: { match, source in
                 guard let context,
                       match.range(at: 4).location != NSNotFound,
@@ -2062,7 +2133,12 @@ public struct MarkdownRenderer: Sendable {
             // spaces. They are syntax and must not reach the image URL.
             let src = authoredSource.hasPrefix("&lt;") && authoredSource.hasSuffix("&gt;")
                 ? String(authoredSource.dropFirst(4).dropLast(4)) : authoredSource
-            guard HTMLSafety.isSafeURL(protector.restore(in: src)) else { return alt }
+            let destination = protector.restore(in: src)
+            guard HTMLSafety.isSafeURL(destination) else {
+                trace?.recordToken(match.range, editable: match.range(at: 1), signature: "inert image:" + destination)
+                trace?.retain(match.range(at: 1), replacing: match.range)
+                return alt
+            }
 
             // `alt` and `title` are attribute values: protected code, math and
             // raw HTML keep their authored spelling there instead of splicing
@@ -2132,7 +2208,9 @@ public struct MarkdownRenderer: Sendable {
             if let figLabel, let context {
                 let number = figureNumbers[match.range.location]
                     ?? context.crossReferences.assignFigure(label: figLabel)
-                let caption = self.renderEscapedInlineContent(alt, protector: protector)
+                trace?.recordToken(match.range, editable: match.range(at: 1), signature: "figure:" + destination,
+                                   isBlock: true)
+                let caption = self.renderEscapedInlineContent(alt, protector: protector, trace: trace?.child(match.range(at: 1)))
                 return protector.protect(
                     "<figure class=\"figure\" id=\"\(self.escapeAttribute(figLabel))\">"
                         + imageHTML
@@ -2141,7 +2219,9 @@ public struct MarkdownRenderer: Sendable {
                 )
             }
 
-            return protector.protect(imageHTML, source: syntax) + trailing
+            let protected = protector.protect(imageHTML, source: syntax)
+            trace?.recordWithLiteralSuffix(match.range, token: protected, suffix: trailing, signature: "image:" + destination)
+            return protected + trailing
         }
     }
 
@@ -2179,11 +2259,13 @@ public struct MarkdownRenderer: Sendable {
     /// contain spaces (`[label](<local path>)`); the brackets delimit the
     /// destination and are not part of the resulting href. Links whose scheme
     /// could execute script are dropped, keeping the label as inert text.
-    private func renderLinks(_ text: String, protector: InlineProtector, features: InlineFeatures = .init()) -> String {
+    private func renderLinks(_ text: String, protector: InlineProtector, features: InlineFeatures = .init(),
+                             trace: InlineSourceTrace? = nil) -> String {
         replaceMatches(
             in: text,
             pattern: MarkdownLinkSyntax.inlineLinkPattern(input: .protectedEscapes),
-            linkCandidates: true
+            linkCandidates: true,
+            trace: trace
         ) { match, source in
             guard let labelRange = Range(match.range(at: 1), in: source) else {
                 return matchText(match, in: source)
@@ -2198,7 +2280,11 @@ public struct MarkdownRenderer: Sendable {
                 return matchText(match, in: source)
             }
             let href = String(source[hrefRange])
-            guard HTMLSafety.isSafeURL(protector.restore(in: href)) else {
+            let destination = protector.restore(in: href)
+            let label = match.range(at: 1)
+            guard HTMLSafety.isSafeURL(destination) else {
+                trace?.recordToken(match.range, editable: label, signature: "inert link:" + destination)
+                trace?.retain(label, replacing: match.range)
                 return String(source[labelRange])
             }
 
@@ -2209,23 +2295,29 @@ public struct MarkdownRenderer: Sendable {
                 title = ""
             }
 
-            let label = self.renderEscapedInlineContent(renderOptionalInline(String(source[labelRange]), features: features), protector: protector)
-            return protector.protect("<a href=\"\(href)\"\(title)>\(label)</a>", source: self.matchText(match, in: source))
+            trace?.recordToken(match.range, editable: label, signature: "link:" + destination + title)
+            let labelTrace = trace?.child(label)
+            let content = self.renderEscapedInlineContent(
+                renderOptionalInline(String(source[labelRange]), features: features, trace: labelTrace),
+                protector: protector, trace: labelTrace)
+            return protector.protect("<a href=\"\(href)\"\(title)>\(content)</a>", source: self.matchText(match, in: source))
         }
     }
 
     /// Renders the small inline subset used inside link labels and figure captions.
     /// Input has already passed through `escapeHTML`, so generated links can be
     /// protected before emphasis runs and their `href` attributes stay untouched.
-    private func renderEscapedInlineContent(_ text: String, protector: InlineProtector) -> String {
-        renderEmphasis(renderLinks(text, protector: protector))
+    private func renderEscapedInlineContent(_ text: String, protector: InlineProtector,
+                                           trace: InlineSourceTrace? = nil) -> String {
+        renderEmphasis(renderLinks(text, protector: protector, trace: trace), trace: trace)
     }
 
     /// Reference links `[label][key]` / `[label][]` / `[label]`. This pass rebuilds
     /// manually rather than through ``replaceMatches``: it pairs brackets once and
     /// walks left-to-right so definition lookup, image handling, and the
     /// not-a-link fallback can share one cursor.
-    private func renderReferenceLinks(_ text: String, context: InlineContext?, protector: InlineProtector) -> String {
+    private func renderReferenceLinks(_ text: String, context: InlineContext?, protector: InlineProtector,
+                                      trace: InlineSourceTrace? = nil) -> String {
         guard let context, !context.references.isEmpty else { return text }
         // Pair brackets once, including nested link text, instead of repeatedly
         // rescanning an unfinished run of opening brackets. Brackets are read
@@ -2239,6 +2331,7 @@ public struct MarkdownRenderer: Sendable {
             if scalars[index] == "]", let start = stack.popLast() { closes[start] = index }
         }
         var result = ""
+        var mapped: [(NSRange, String)] = []
         var cursor = scalars.startIndex
         while cursor < scalars.endIndex {
             let image = scalars[cursor] == "!" && scalars.index(after: cursor) < scalars.endIndex && scalars[scalars.index(after: cursor)] == "["
@@ -2248,10 +2341,12 @@ public struct MarkdownRenderer: Sendable {
             }
             let label = String(scalars[scalars.index(after: opening)..<close])
             var key = label
+            var explicitKey = false
             var end = scalars.index(after: close)
             if end < scalars.endIndex, scalars[end] == "[", let keyEnd = closes[end] {
                 let explicit = String(scalars[scalars.index(after: end)..<keyEnd])
                 key = explicit.isEmpty ? label : explicit
+                explicitKey = !explicit.isEmpty
                 end = scalars.index(after: keyEnd)
             }
             let originalKey = protector.source(in: key)
@@ -2266,26 +2361,38 @@ public struct MarkdownRenderer: Sendable {
                 result.unicodeScalars.append(scalars[cursor]); cursor = scalars.index(after: cursor); continue
             }
             let title = reference.title.map { " title=\"\(escapeAttribute($0))\"" } ?? ""
-            let content = renderEmphasis(renderOptionalInline(label, features: context.config.inlineFeatures))
+            let labelRange = trace == nil ? NSRange() : NSRange(scalars.index(after: opening)..<close, in: text)
+            let labelTrace = image ? nil : trace?.child(labelRange)
+            let content = renderEmphasis(renderOptionalInline(label, features: context.config.inlineFeatures, trace: labelTrace),
+                                         trace: labelTrace)
             let authored = String(scalars[cursor..<end])
             // Restore the definition destination before the safety check: an
             // authored token in the definition must not reach href/src as
             // renderer markup.
             let destination = protector.restore(in: reference.destination)
+            let output: String
             if !HTMLSafety.isSafeURL(destination) {
-                result += protector.protect(image ? escapeHTML(HTMLSafety.decodeEntities(originalLabel)) : content, source: authored)
+                output = protector.protect(image ? escapeHTML(HTMLSafety.decodeEntities(originalLabel)) : content, source: authored)
             } else if image {
                 let alt = protector.attributeText(in: label)
-                result += protector.protect("<img src=\"\(escapeAttribute(destination))\" alt=\"\(alt)\"\(title)>", source: authored)
+                output = protector.protect("<img src=\"\(escapeAttribute(destination))\" alt=\"\(alt)\"\(title)>", source: authored)
             } else {
-                result += protector.protect("<a href=\"\(escapeAttribute(destination))\"\(title)>\(content)</a>", source: authored)
+                output = protector.protect("<a href=\"\(escapeAttribute(destination))\"\(title)>\(content)</a>", source: authored)
+            }
+            result += output
+            if let trace {
+                let whole = NSRange(cursor..<end, in: text)
+                trace.recordToken(whole, editable: explicitKey && !image ? labelRange : nil,
+                                  signature: (image ? "reference image:" : "reference:") + originalKey + ":" + destination + title)
+                mapped.append((whole, output))
             }
             cursor = end
         }
+        trace?.apply(mapped, to: text)
         return result
     }
 
-    private func renderOptionalInline(_ source: String, features: InlineFeatures) -> String {
+    private func renderOptionalInline(_ source: String, features: InlineFeatures, trace: InlineSourceTrace? = nil) -> String {
         var text = source
         let patterns: [(Bool, String, String)] = [
             (features.highlight, #"(?<!=)==(?![=\s])(.+?)(?<![=\s])==(?!=)"#, "mark"),
@@ -2293,9 +2400,11 @@ public struct MarkdownRenderer: Sendable {
             (features.subscriptEnabled, #"(?<!~)~(?![~\s])((?:\\ |[^\s~\x{3000}-\x{303F}\x{FF00}-\x{FF65}])+?)~(?!~)"#, "sub")
         ]
         for (enabled, pattern, tag) in patterns where enabled {
-            text = replaceMatches(in: text, pattern: pattern) { match, source in
+            text = replaceMatches(in: text, pattern: pattern, trace: trace) { match, source in
                 guard let range = Range(match.range(at: 1), in: source) else { return matchText(match, in: source) }
                 let content = String(source[range]).replacingOccurrences(of: "\\ ", with: " ")
+                trace?.retain(match.range(at: 1), replacing: match.range, prefix: "<\(tag)>", suffix: "</\(tag)>",
+                              shrinkingEscapedSpacesIn: String(source[range]))
                 return "<\(tag)>\(content)</\(tag)>"
             }
         }
@@ -2730,9 +2839,9 @@ public struct MarkdownRenderer: Sendable {
     /// Runs after explicit links/images and protected code/math. Tokens for
     /// escaped punctuation/entities can be part of a URL; structural tokens
     /// terminate it so links never consume neighbouring code or another link.
-    private func protectBareAutolinks(_ text: String, protector: InlineProtector) -> String {
+    private func protectBareAutolinks(_ text: String, protector: InlineProtector, trace: InlineSourceTrace? = nil) -> String {
         let pattern = #"(?<![^\s*_~(\p{sc=Han}\#(Self.bareURLBoundaryCharacters)])(?:https?://|www\.)[^\s<>\#(Self.bareURLBodyTerminators)]+|(?<![\w.+\-])[-A-Za-z0-9_+.]+@[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+"#
-        return replaceMatches(in: text, pattern: pattern) { match, source in
+        return replaceMatches(in: text, pattern: pattern, trace: trace) { match, source in
             let candidate = matchText(match, in: source)
             var prefix = candidate
             var suffix = ""
@@ -2890,10 +2999,19 @@ public struct MarkdownRenderer: Sendable {
             let trailingHTML = trailing.isEmpty
                 ? ""
                 : Self.cutTailHTML(in: prefix, trailing: trailing, protector: protector) ?? escapeHTML(trailing)
-            return protector.protect(
+            let token = protector.protect(
                 "<a href=\"\(escapeAttribute(HTMLSafety.decodeEntities(destination)))\">\(escapeHTML(HTMLSafety.decodeEntities(url)))</a>",
                 source: escapeHTML(url)
-            ) + trailingHTML + suffix
+            )
+            if let trace {
+                let literalSuffix = trailingHTML + suffix
+                if candidate.hasSuffix(literalSuffix) {
+                    trace.recordWithLiteralSuffix(match.range, token: token, suffix: literalSuffix, signature: destination)
+                } else {
+                    trace.recordToken(match.range, signature: destination)
+                }
+            }
+            return token + trailingHTML + suffix
         }
     }
 
@@ -3745,6 +3863,7 @@ public struct MarkdownRenderer: Sendable {
         in source: String,
         pattern: String,
         linkCandidates: Bool = false,
+        trace: InlineSourceTrace? = nil,
         prepare: ((NSTextCheckingResult, String) -> Void)? = nil,
         transform: (NSTextCheckingResult, String) -> String
     ) -> String {
@@ -3772,6 +3891,7 @@ public struct MarkdownRenderer: Sendable {
         }
 
         var result = ""
+        var mapped: [(NSRange, String)] = []
         result.reserveCapacity(source.utf8.count)
         var cursor = source.startIndex
 
@@ -3780,9 +3900,11 @@ public struct MarkdownRenderer: Sendable {
                   range.lowerBound >= cursor else { continue }
             result.append(contentsOf: source[cursor..<range.lowerBound])
             result.append(replacements[offset])
+            if trace != nil { mapped.append((match.range, replacements[offset])) }
             cursor = range.upperBound
         }
         result.append(contentsOf: source[cursor...])
+        trace?.apply(mapped, to: source)
 
         return result
     }
@@ -4638,5 +4760,512 @@ private final class FootnoteContext {
         usedAnchorBases.insert(candidate)
         anchorBases[label] = candidate
         return candidate
+    }
+}
+
+extension MarkdownRenderer {
+    static func sourceStructure(_ lines: [MarkdownSourceLine], collectingInline: Bool = false) -> MarkdownSourceStructure? {
+        let fragments = lines.enumerated().map {
+            MarkdownSourceStructure.Fragment(line: $0.offset, offset: $0.element.offset, body: $0.element.body)
+        }
+        var result = MarkdownSourceStructure(count: lines.count)
+        let budget = MarkdownParsingBudget()
+        let renderer = MarkdownRenderer()
+        renderer.walkSource(fragments, parent: nil, listContinuation: false, budget: budget,
+                            collectingInline: collectingInline, into: &result)
+        return budget.exhausted || Task.isCancelled || !result.complete ? nil : result
+    }
+
+    private func walkSource(_ fragments: [MarkdownSourceStructure.Fragment], parent: Int?, listContinuation: Bool,
+                            budget: MarkdownParsingBudget, collectingInline: Bool, into result: inout MarkdownSourceStructure) {
+        let lines = fragments.map(\.body)
+        guard budget.enter(lines: lines) else { return }
+        defer { budget.leave() }
+        var index = 0
+
+        func record(_ range: Range<Int>, kind: MarkdownSourceStructure.Kind, parent: Int?) {
+            for position in range {
+                let source = fragments[position]
+                result.rows[source.line] = .init(kind: kind, parent: parent, blockStart: fragments[range.lowerBound].line,
+                                                 bodyOffset: source.offset)
+            }
+        }
+
+        while index < lines.count, result.complete, !budget.exhausted, !Task.isCancelled {
+            let line = lines[index]
+            let trimmed = line.trimmedMarkdownLine
+            let start = index
+            let fragment = fragments[start]
+            if trimmed.isEmpty {
+                index += 1
+                record(start..<index, kind: .blank, parent: parent)
+                continue
+            }
+            if index == 0, trimmed == "---",
+               let matter = frontMatterBlock(from: lines, startIndex: index, renderContent: false) {
+                index = matter.nextIndex
+                record(start..<index, kind: .opaque, parent: parent)
+                continue
+            }
+            if !listContinuation || !MarkdownLine.isIndentedCode(line) {
+                if let fence = fencedCodeBlock(from: lines, startIndex: index, renderContent: false) {
+                    index = fence.nextIndex
+                    record(start..<index, kind: .literal, parent: parent)
+                    continue
+                }
+                if MarkdownLine.isBlockquote(trimmed) {
+                    index = blockquoteEnd(from: lines, startIndex: index)
+                    let scope = result.append(.quote, row: fragment.line, parent: parent)
+                    let nested = fragments[start..<index].map {
+                        $0.replacingPrefix(with: MarkdownLine.blockquoteContent($0.body.trimmedMarkdownLine))
+                    }
+                    if let first = nested.first, quoteAlertKind(first.body) != nil {
+                        record(start..<start + 1, kind: .opaque, parent: scope)
+                        walkSource(Array(nested.dropFirst()), parent: scope, listContinuation: false, budget: budget,
+                                   collectingInline: collectingInline, into: &result)
+                    } else {
+                        walkSource(nested, parent: scope, listContinuation: false, budget: budget,
+                                   collectingInline: collectingInline, into: &result)
+                    }
+                    continue
+                }
+            }
+            if let code = indentedCodeBlock(from: lines, startIndex: index, renderContent: false) {
+                index = code.nextIndex
+                record(start..<index, kind: .literal, parent: parent)
+                continue
+            }
+            if let formula = mathBlockContent(from: lines, startIndex: index) {
+                index = formula.nextIndex
+                record(start..<index, kind: .formula, parent: parent)
+                continue
+            }
+            if let definition = LinkReference.parse(lines, at: index) {
+                index = definition.next
+                record(start..<index, kind: .opaque, parent: parent)
+                continue
+            }
+            if trimmed == "[TOC]" {
+                index += 1
+                record(start..<index, kind: .opaque, parent: parent)
+                continue
+            }
+            if let table = tableShape(from: lines, startIndex: index) {
+                index = table.end
+                if collectingInline {
+                    for i in start..<index where i != start + 1 {
+                        let row = fragments[i]
+                        var cells: [[MarkdownSourceStructure.Fragment]] = []
+                        _ = splitTableLine(row.body) { cell, offset in
+                            guard !cell.isEmpty else { return }
+                            cells.append([.init(line: row.line, offset: row.offset + offset, body: cell)])
+                        }
+                        result.inlineUnits.append(contentsOf: cells)
+                    }
+                }
+                if index < lines.count, let caption = parseTableCaption(lines[index]) {
+                    let location = (lines[index] as NSString).range(of: caption.caption, options: .literal).location
+                    if collectingInline, location != NSNotFound {
+                        let row = fragments[index]
+                        result.inlineUnits.append([.init(line: row.line, offset: row.offset + location, body: caption.caption)])
+                    }
+                    index += 1
+                }
+                record(start..<index, kind: .table, parent: parent)
+                continue
+            }
+            if index + 1 < lines.count, MarkdownLine.setextHeadingLevel(in: lines[index + 1]) != nil {
+                let current = lines[index].trimmedMarkdownLine
+                if !current.isEmpty, MarkdownLine.heading(in: current) == nil,
+                   MarkdownLine.fenceMarker(in: current) == nil, !MarkdownLine.isBlockquote(current),
+                   !MarkdownLine.isHorizontalRule(current), parseListItem(current) == nil {
+                    index += 2
+                    record(start..<index, kind: .heading, parent: parent)
+                    if collectingInline { result.inlineUnits.append([fragment]) }
+                    continue
+                }
+            }
+            if let heading = MarkdownLine.heading(in: line) {
+                index += 1
+                record(start..<index, kind: .heading, parent: parent)
+                if collectingInline { result.inlineUnits.append([fragment.replacingPrefix(with: heading.title)]) }
+                continue
+            }
+            if MarkdownLine.isHorizontalRule(line) {
+                index += 1
+                record(start..<index, kind: .rule, parent: parent)
+                continue
+            }
+            if let end = footnoteDefinitionBlock(from: lines, startIndex: index) {
+                index = end
+                record(start..<index, kind: .opaque, parent: parent)
+                continue
+            }
+            if parseListItem(line) != nil {
+                let run = collectListItems(from: lines, startIndex: index)
+                let levels = nestingLevels(for: run.items)
+                var stack: [Int] = []
+                index = run.nextIndex
+                record(start..<index, kind: .blank, parent: parent)
+                for (item, level) in zip(run.items, levels) {
+                    guard level < MarkdownParsingBudget.maximumDepth else {
+                        result.complete = false
+                        return
+                    }
+                    if stack.count > level { stack.removeSubrange(level...) }
+                    let row = fragments[item.lineIndex]
+                    let sourceParent = stack.last ?? parent
+                    let node = result.append(.item(contentColumn: item.contentIndent), row: row.line, parent: sourceParent)
+                    stack.append(node)
+                    record(item.lineIndex..<item.lineIndex + 1, kind: .item, parent: sourceParent)
+                    if collectingInline, LinkReference.parse([item.text], at: 0) == nil {
+                        result.inlineUnits.append([row.replacingPrefix(with: item.text)])
+                    }
+                    if !item.continuation.isEmpty {
+                        let dedented = stripListIndent(item.continuation, contentIndent: item.contentIndent)
+                        let content = dedented.components(separatedBy: "\n")
+                        let first = item.lineIndex + 1
+                        let subrows = zip(fragments[first..<first + content.count], content).map { $0.replacingPrefix(with: $1) }
+                        walkSource(subrows, parent: node, listContinuation: true, budget: budget,
+                                   collectingInline: collectingInline, into: &result)
+                    }
+                }
+                continue
+            }
+            let end = paragraphEnd(from: lines, startIndex: index)
+            index = max(start + 1, end)
+            record(start..<index, kind: end == start ? .opaque : .paragraph, parent: parent)
+            if collectingInline, end > start {
+                result.inlineUnits.append(Array(fragments[start..<end]))
+            }
+        }
+    }
+}
+
+package struct MarkdownInlineSyntaxRanges {
+    package var inlineCode: [NSRange] = []
+    package var strike: [NSRange] = []
+    struct Token: Equatable {
+        let span: NSRange
+        let editable: NSRange?
+        let signature: String?
+        let rawTag: String?
+        let isBlock: Bool
+    }
+
+    var tokens: [Token] = []
+    var literal: [NSRange] = []
+    var rows: [MarkdownSourceStructure.Row] = []
+    var complete = true
+}
+
+extension MarkdownRenderer {
+    /// Syntax spans in original UTF-16 coordinates. The emphasis pass sees a
+    /// single non-delimiter token for each protected construct.
+    package static func inlineSyntaxRanges(_ source: String, checkingContext: Bool = false) -> MarkdownInlineSyntaxRanges {
+        var result = MarkdownInlineSyntaxRanges()
+        if !checkingContext, !source.utf8.contains(where: { $0 == 96 || $0 == 126 }) { return result }
+        if !checkingContext, let local = lineLocalInlineRanges(in: source) {
+            return local
+        }
+        let lines = MarkdownSourceLine.scan(source)
+        guard let structure = sourceStructure(lines, collectingInline: true) else {
+            result.complete = false
+            return result
+        }
+        let renderer = MarkdownRenderer()
+        let rawLines = lines.map(\.body)
+        let budget = MarkdownParsingBudget()
+        var references: [String: LinkReference] = [:]
+        renderer.collectLinkReferences(rawLines, into: &references, budget: budget)
+        let metadataLines = renderer.metadataLines(from: rawLines, budget: budget)
+        let footnotes = FootnoteContext()
+        renderer.collectFootnoteDefinitions(metadataLines, into: footnotes)
+        let citations = CitationContext(entries: [:], style: .authorYear)
+        let crossReferences = CrossReferenceContext(numberAllEquations: false)
+        let context = InlineContext(footnotes: footnotes, citations: citations, crossReferences: crossReferences,
+                                    references: references, budget: budget)
+        if checkingContext {
+            result.rows = structure.rows
+            for (line, row) in zip(lines, structure.rows) where row.kind == .literal || row.kind == .formula || row.kind == .opaque {
+                result.literal.append(NSRange(location: line.offset, length: line.end - line.offset))
+            }
+        }
+        let recorder = InlineSourceTrace.Recorder()
+        for unit in structure.inlineUnits where !budget.exhausted && !Task.isCancelled {
+            guard checkingContext || unit.contains(where: { fragment in
+                fragment.body.utf8.contains(96) || fragment.body.utf8.contains(126)
+                    || (footnotes.hasDefinitions && fragment.body.utf8.contains(91))
+            }) else { continue }
+            let mapped = InlineSourceMap(unit)
+            let trace = InlineSourceTrace(positions: mapped.offsets, recorder: recorder)
+            _ = renderer.inlineHTML(mapped.text, context: context, trace: trace)
+        }
+        for label in footnotes.referencedLabels where !budget.exhausted && !Task.isCancelled {
+            guard let oneBased = footnotes.definitionLine(for: label),
+                  let definition = renderer.parseFootnoteDefinition(from: metadataLines, startIndex: oneBased - 1)
+            else { continue }
+            let fragments = definition.content.enumerated().compactMap { index, body -> MarkdownSourceStructure.Fragment? in
+                let row = lines[oneBased - 1 + index]
+                let visible = body.trimmingCharacters(in: .whitespaces)
+                guard !visible.isEmpty else { return nil }
+                let range = (row.body as NSString).range(of: visible, options: [.backwards, .literal])
+                guard range.location != NSNotFound else { return nil }
+                return .init(line: oneBased - 1 + index, offset: row.offset + range.location, body: visible)
+            }
+            let mapped = InlineSourceMap(fragments, separator: " ")
+            let trace = InlineSourceTrace(positions: mapped.offsets, recorder: recorder)
+            _ = renderer.inlineHTML(mapped.text, context: InlineContext(footnotes: FootnoteContext(), citations: citations,
+                crossReferences: crossReferences, references: references, budget: budget), trace: trace)
+        }
+        result.complete = !budget.exhausted && !Task.isCancelled && recorder.complete
+        result.inlineCode = recorder.code.sorted { $0.location < $1.location }
+        result.strike = recorder.strike.sorted { $0.location < $1.location }
+        result.tokens = recorder.tokens.sorted { $0.span.location < $1.span.location }
+        return result
+    }
+
+    /// A document with no container, reference, or math boundary that can claim
+    /// these lines can resolve complete code pairs without tracing the block
+    /// tree. Unclaimed backticks can pair across a soft break, so they still
+    /// require the full walk.
+    private static func lineLocalInlineRanges(in source: String) -> MarkdownInlineSyntaxRanges? {
+        var contiguous = source
+        return contiguous.withUTF8 { bytes in
+            if bytes.count >= MarkdownParsingBudget.maximumWork / 3 || bytes.starts(with: [45, 45, 45]) { return nil }
+            var result = MarkdownInlineSyntaxRanges()
+            let recorder = InlineSourceTrace.Recorder()
+            let renderer = MarkdownRenderer()
+            var cursor = 0
+            var offset = 0
+            var previousPipe = false
+            while cursor < bytes.count {
+                let first = bytes[cursor]
+                if first == 32 || first == 9 || first == 62 || first == 60 || first == 36 || first == 92 {
+                    return nil
+                }
+                if first == 0xC2 || first == 0xE1 || first == 0xE2 || first == 0xE3 {
+                    let width = first < 0xE0 ? 2 : 3
+                    guard cursor + width <= bytes.count else { return nil }
+                    let scalar = String(decoding: bytes[cursor..<cursor + width], as: UTF8.self).unicodeScalars.first
+                    if let scalar, CharacterSet.whitespaces.contains(scalar) { return nil }
+                }
+                let lineStart = cursor
+                let lineOffset = offset
+                var runs = 0
+                var opener = NSRange()
+                var closer = NSRange()
+                var pipe = false
+                var alignment = true
+                var complex = false
+                var definition = false
+                var hasStrike = false
+                while cursor < bytes.count {
+                    let byte = bytes[cursor]
+                    if byte == 10 || byte == 13 { break }
+                    switch byte {
+                    case 96:
+                        let beginning = offset
+                        repeat {
+                            offset += 1
+                            cursor += 1
+                        } while cursor < bytes.count && bytes[cursor] == 96
+                        let count = offset - beginning
+                        if beginning == lineOffset, count >= 3 { return nil }
+                        runs += 1
+                        if runs == 1 { opener = NSRange(location: beginning, length: count) }
+                        if runs == 2 { closer = NSRange(location: beginning, length: count) }
+                        alignment = false
+                        continue
+                    case 126:
+                        if cursor + 1 < bytes.count, bytes[cursor + 1] == 126 {
+                            if cursor == lineStart, cursor + 2 < bytes.count, bytes[cursor + 2] == 126 { return nil }
+                            hasStrike = true
+                        }
+                    case 124: pipe = true
+                    case 58: definition = first == 91
+                    case 36, 60, 91, 92, 93: complex = true
+                    default: break
+                    }
+                    alignment = alignment && (byte == 45 || byte == 124 || byte == 58 || byte == 32 || byte == 9)
+                    // Only a scalar's leading byte advances the UTF-16 index.
+                    if byte < 128 || byte >= 192 { offset += byte >= 240 ? 2 : 1 }
+                    cursor += 1
+                }
+                if definition || (previousPipe && alignment && cursor > lineStart) { return nil }
+                previousPipe = pipe
+                if complex && (runs != 0 || hasStrike) || (runs != 0 && (runs != 2 || opener.length != closer.length)) {
+                    // An unclaimed opener can match after a soft break. Rich
+                    // inline syntax can change which code spans remain visible.
+                    return nil
+                }
+                if hasStrike {
+                    let line = String(decoding: bytes[lineStart..<cursor], as: UTF8.self)
+                    let mapped = InlineSourceMap([.init(line: 0, offset: lineOffset, body: line)])
+                    let trace = InlineSourceTrace(positions: mapped.offsets, recorder: recorder)
+                    _ = renderer.inlineHTML(mapped.text, trace: trace)
+                } else if runs == 2 {
+                    recorder.code.append(NSRange(location: opener.location, length: NSMaxRange(closer) - opener.location))
+                }
+                if cursor < bytes.count {
+                    let terminator = bytes[cursor]
+                    offset += 1
+                    cursor += 1
+                    if terminator == 13, cursor < bytes.count, bytes[cursor] == 10 {
+                        offset += 1
+                        cursor += 1
+                    }
+                }
+                if Task.isCancelled { return nil }
+            }
+            result.inlineCode = recorder.code
+            result.strike = recorder.strike
+            result.complete = recorder.complete
+            return result
+        }
+    }
+}
+
+private struct InlineSourceMap {
+    private(set) var text = ""
+    private(set) var offsets: [NSRange] = []
+
+    init(_ fragments: [MarkdownSourceStructure.Fragment], separator: String = "\n") {
+        for (index, piece) in fragments.enumerated() {
+            let original = piece.body as NSString
+            let hardBreak = fragments.count > 1 && piece.body.hasSuffix("\\")
+            let withoutBreak = hardBreak ? String(piece.body.dropLast()) : piece.body
+            let contents = withoutBreak.trimmingCharacters(in: .whitespaces)
+            let first = contents.isEmpty ? 0 : original.range(of: contents, options: .literal).location
+            let count = contents.utf16.count
+            text += contents
+            for local in 0..<count {
+                offsets.append(NSRange(location: piece.offset + first + local, length: 1))
+            }
+            if index < fragments.count - 1 {
+                text += separator
+                offsets.append(NSRange(location: piece.offset + original.length, length: 0))
+            }
+        }
+    }
+
+}
+
+/// The renderer's existing passes report which authored UTF-16 positions
+/// survived each replacement. Generated wrappers and protected tokens retain
+/// the bounds of the construct that produced them.
+private final class InlineSourceTrace {
+    final class Recorder {
+        var code: [NSRange] = []
+        var strike: [NSRange] = []
+        var tokens: [MarkdownInlineSyntaxRanges.Token] = []
+        var complete = true
+    }
+
+    private var positions: [NSRange]
+    private let recorder: Recorder
+    private var overrides: [NSRange: [NSRange]] = [:]
+
+    init(positions: [NSRange], recorder: Recorder) {
+        self.positions = positions
+        self.recorder = recorder
+    }
+
+    private func project(_ range: NSRange) -> NSRange? {
+        guard range.location >= 0, range.location < positions.count, range.length > 0,
+              range.length <= positions.count - range.location else { return nil }
+        let start = positions[range.location].location
+        let end = NSMaxRange(positions[NSMaxRange(range) - 1])
+        return NSRange(location: start, length: max(0, end - start))
+    }
+
+    func child(_ range: NSRange) -> InlineSourceTrace? {
+        guard range.location >= 0, range.location <= positions.count,
+              range.length <= positions.count - range.location else { return nil }
+        return .init(positions: Array(positions[range.location..<NSMaxRange(range)]), recorder: recorder)
+    }
+
+    func recordToken(_ range: NSRange, editable: NSRange? = nil, signature: String? = nil,
+                     rawTag: String? = nil, isBlock: Bool = false) {
+        guard let span = project(range) else { return }
+        let label = editable.flatMap(project)
+        recorder.tokens.append(.init(span: span, editable: label, signature: signature, rawTag: rawTag, isBlock: isBlock))
+    }
+
+    func recordCode(_ range: NSRange) {
+        if let span = project(range) { recorder.code.append(span) }
+    }
+
+    func recordStrike(_ range: NSRange) {
+        if let span = project(range) { recorder.strike.append(span) }
+    }
+
+    func retain(_ content: NSRange, replacing whole: NSRange, prefix: String = "", suffix: String = "",
+                shrinkingEscapedSpacesIn source: String? = nil) {
+        guard let span = project(whole), let child = child(content) else { return }
+        if let source {
+            let text = source as NSString
+            var replacements: [(NSRange, String)] = []
+            var cursor = 0
+            while cursor < text.length {
+                let found = text.range(of: "\\ ", options: .literal, range: NSRange(location: cursor, length: text.length - cursor))
+                if found.location == NSNotFound { break }
+                replacements.append((found, " "))
+                cursor = NSMaxRange(found)
+            }
+            child.apply(replacements, to: source)
+        }
+        overrides[whole] = Array(repeating: span, count: prefix.utf16.count)
+            + child.positions + Array(repeating: span, count: suffix.utf16.count)
+    }
+
+    func recordWithLiteralSuffix(_ whole: NSRange, token: String, suffix: String, signature: String) {
+        let suffixLength = suffix.utf16.count
+        let protected = NSRange(location: whole.location, length: whole.length - suffixLength)
+        guard let span = project(protected) else { return }
+        recordToken(protected, signature: signature)
+        overrides[whole] = Array(repeating: span, count: token.utf16.count)
+            + positions[NSMaxRange(protected)..<NSMaxRange(whole)]
+    }
+
+    func apply(_ edits: [(NSRange, String)], to source: String) {
+        guard !edits.isEmpty else { return }
+        let original = source as NSString
+        guard original.length == positions.count else {
+            recorder.complete = false
+            return
+        }
+        var updated: [NSRange] = []
+        updated.reserveCapacity(positions.count)
+        var cursor = 0
+        for (range, replacement) in edits where range.location >= cursor {
+            guard let span = project(range) else { continue }
+            updated.append(contentsOf: positions[cursor..<range.location])
+            if let replacementPositions = overrides[range], replacementPositions.count == replacement.utf16.count {
+                updated.append(contentsOf: replacementPositions)
+            } else if original.substring(with: range) == replacement {
+                updated.append(contentsOf: positions[range.location..<NSMaxRange(range)])
+            } else {
+                updated.append(contentsOf: repeatElement(span, count: replacement.utf16.count))
+            }
+            cursor = NSMaxRange(range)
+        }
+        updated.append(contentsOf: positions[cursor...])
+        positions = updated
+        overrides.removeAll(keepingCapacity: true)
+    }
+
+    func escapeHTML(in text: String) {
+        var offset = 0
+        var edits: [(NSRange, String)] = []
+        for scalar in text.unicodeScalars {
+            if scalar.isASCII {
+                let character = String(scalar)
+                let escaped = HTMLEscaping.escape(character)
+                if escaped != character { edits.append((NSRange(location: offset, length: 1), escaped)) }
+            }
+            offset += scalar.value > 0xFFFF ? 2 : 1
+        }
+        apply(edits, to: text)
     }
 }

@@ -8,6 +8,10 @@ final class HalfScreenWindowGUITests: XCTestCase {
     @MainActor
     func testResizeAndModeSwitchKeepTheDocumentAndScrollbarsUsable() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["MD2_RUN_GUI_TESTS"] == "1", "Requires AppKit and WebKit")
+        try PreviewScrollTrackGroup.verify(.halfScreen, load: checkHalfScreen)
+    }
+
+    @MainActor private func checkHalfScreen(_ trial: PreviewScrollTrackGroup.Trial) throws -> PreviewScrollTrackGroup.Sample {
         let h = InteractionTestWindow()
         defer { h.close() }
         h.settings.showsOutlineByDefault = true
@@ -45,7 +49,12 @@ final class HalfScreenWindowGUITests: XCTestCase {
         h.store.requestMode(.read)
         h.spin(until: { !h.descendants(WKWebView.self).isEmpty })
         let web = try XCTUnwrap(h.descendants(WKWebView.self).first)
-        try h.waitForPage("document.querySelector('main h1')?.textContent === 'Edited Document'", in: web,
+        try h.waitForPage("""
+            document.querySelector('main h1')?.textContent === 'Edited Document'
+              && document.querySelectorAll('main p').length === 120
+              && document.documentElement.scrollHeight > innerHeight
+              && innerWidth > 700
+            """, in: web,
                           context: "edited text in half-screen Read")
         XCTAssertEqual(h.window.frame.width, 720, accuracy: 1)
         let viewport = web.convert(web.bounds, to: nil)
@@ -55,9 +64,7 @@ final class HalfScreenWindowGUITests: XCTestCase {
             let hit = try XCTUnwrap(root.hitTest(root.convert(point, from: nil)))
             XCTAssertTrue(hit === web || hit.isDescendant(of: web), "preview text and scrollbar must receive input")
         }
-        _ = try h.js("scrollTo(0, 160); true", web)
-        try h.clickPreviewScrollTrack(in: web)
-        try h.waitForPage("scrollY > 170", in: web, context: "native scrollbar advances the document at 720 pt")
+        let sample = try h.measurePreviewScrollTrack(trial, in: web, from: 160, past: 170, reposition: true)
 
         h.store.requestMode(.split)
         h.spin(until: { !h.descendants(NSSplitView.self).isEmpty && h.window.frame.width >= 816 })
@@ -76,5 +83,6 @@ final class HalfScreenWindowGUITests: XCTestCase {
         XCTAssertTrue(h.descendants(NSTableView.self).isEmpty)
         XCTAssertEqual(h.window.frame.width, 980, accuracy: 1, "switching to split must not widen for the outline")
         XCTAssertGreaterThanOrEqual(try XCTUnwrap(h.descendants(WKWebView.self).first).bounds.width, 420)
+        return sample
     }
 }

@@ -24,13 +24,35 @@ tests=(
     RecentDocumentsMenuGUITests/testReopenClosedFileWorksAfterLastWindowAndClearsWithRecents
 )
 selection="$(IFS=,; echo "${tests[*]/#/MD2CoreTests.}")"
-MD2_RUN_GUI_TESTS=1 MD2_INTERACTION_EVIDENCE_DIR="$out" \
-    xcrun xctest -AppleKeyboardUIMode 2 -XCTest "$selection" "$bundle" 2>&1 | tee "$out/native.log"
-python3 Scripts/check_test_skips.py "$out/native.log" .github/gui-expected-skips.txt
+if ! swift test list --skip-build --disable-swift-testing > "$out/all-xctest"; then
+    echo "Could not enumerate XCTest cases" >&2
+    exit 1
+fi
+manifest="$out/native.expected"
+: > "$manifest"
 for test in "${tests[@]}"; do
-    # A misspelled XCTest filter can return success without running any test.
-    grep -F "Test Case '-[MD2CoreTests.${test/\// }" "$out/native.log" | grep -F "passed (" >/dev/null \
-        || { echo "No passing case for $test" >&2; exit 1; }
+    case "$test" in
+        */*) grep -Fx "MD2CoreTests.$test" "$out/all-xctest" >> "$manifest" ;;
+        *) grep -E "^MD2CoreTests\.$test/test[[:alnum:]_]+$" "$out/all-xctest" >> "$manifest" ;;
+    esac
 done
-test -s "$out/footnote-bilingual.png"
+if MD2_RUN_GUI_TESTS=1 MD2_INTERACTION_EVIDENCE_DIR="$out" \
+    xcrun xctest -AppleKeyboardUIMode 2 -XCTest "$selection" "$bundle" 2>&1 | tee "$out/native.log"; then
+    rc=("${PIPESTATUS[@]}")
+else
+    rc=("${PIPESTATUS[@]}")
+fi
+check_rc=0
+python3 Scripts/check_test_skips.py "$out/native.log" .github/gui-expected-skips.txt --expected-tests "$manifest" || check_rc=$?
+while IFS= read -r test; do
+    # A misspelled XCTest filter can return success without running any test.
+    grep -F "Test Case '-[${test/\// }]' passed (" "$out/native.log" >/dev/null \
+        || { echo "No passing case for $test" >&2; check_rc=1; }
+done < "$manifest"
+for screenshot in footnote-bilingual footnote-NSAppearanceNameAqua footnote-NSAppearanceNameDarkAqua; do
+    test -s "$out/$screenshot.png" || { echo "Missing $screenshot.png in $out" >&2; check_rc=1; }
+done
+if [ "${rc[0]}" -ne 0 ]; then exit "${rc[0]}"; fi
+if [ "${rc[1]}" -ne 0 ]; then exit "${rc[1]}"; fi
+if [ "$check_rc" -ne 0 ]; then exit "$check_rc"; fi
 echo "Writing checks passed. Logs: $out"

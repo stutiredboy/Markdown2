@@ -1672,17 +1672,18 @@ final class DocumentWindow {
     }
 
     private func presentEncodingPromptIfNeeded() {
-        guard !isPresentingEncoding, store.encodingConversionRequest != nil else { return }
+        guard !isPresentingEncoding, let request = store.encodingConversionRequest else { return }
         isPresentingEncoding = true
         let alert = NSAlert()
         alert.messageText = settings.text(.encodingConversionTitle)
-        alert.informativeText = String(format: settings.text(.encodingConversionMessage), store.fileFormat.encodingLabel)
+        alert.informativeText = String(format: settings.text(.encodingConversionMessage), request.originalFormat.encodingLabel)
         alert.addButton(withTitle: settings.text(.convertToUTF8))
         alert.addButton(withTitle: settings.text(.cancel))
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self else { return }
+            self.store.resolveEncodingConversion(requestID: request.id, convertToUTF8: response == .alertFirstButtonReturn)
             self.isPresentingEncoding = false
-            self.store.resolveEncodingConversion(convertToUTF8: response == .alertFirstButtonReturn)
+            DispatchQueue.main.async { [weak self] in self?.presentEncodingPromptIfNeeded() }
         }
     }
 

@@ -235,3 +235,26 @@ struct DocumentLinkedSaveRecoveryTests {
         try fixture.expectSharedContents(Data(fixture.target.prefix(3)))
     }
 }
+
+extension DocumentLinkedSaveRecoveryTests {
+    @Test func editAfterCheckpointPreventsTruncate() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = DocumentStore(recoveryRepository: fixture.repository)
+        defer { store.closeDocument(discardRecovery: true) }
+        store.open(fixture.source)
+        store.text = fixture.draft
+        let external = Data("External change before truncate".utf8)
+        store.linkedSaveDidCheckpoint = {
+            #expect(try fixture.snapshot().linkedSave != nil)
+            let alias = try FileHandle(forWritingTo: fixture.alias)
+            defer { try? alias.close() }
+            try alias.truncate(atOffset: 0)
+            try alias.write(contentsOf: external)
+        }
+        store.linkedSaveWrite = { _, _, _ in Issue.record("Must not truncate or roll back a changed inode") }
+        #expect(!store.save() && store.hasExternalConflict && store.isDirty)
+        try fixture.expectSharedContents(external)
+        #expect(try fixture.snapshot().text == fixture.draft && fixture.snapshot().linkedSave == nil)
+    }
+}

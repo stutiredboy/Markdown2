@@ -13,76 +13,59 @@ struct DocumentLinkedSaveIntent: Codable, Sendable {
 final class DocumentLinkedSaveFile {
     struct Contents {
         let data: Data
-        fileprivate let version: Version
-    }
-
-    fileprivate struct Version: Equatable {
-        let size: off_t
-        let changedSecond: Int
-        let changedNanosecond: Int
-        let modifiedSecond: Int
-        let modifiedNanosecond: Int
-
-        init(_ info: stat) {
-            size = info.st_size
-            changedSecond = info.st_ctimespec.tv_sec
-            changedNanosecond = info.st_ctimespec.tv_nsec
-            modifiedSecond = info.st_mtimespec.tv_sec
-            modifiedNanosecond = info.st_mtimespec.tv_nsec
-        }
+        let hash: Data
+        fileprivate let version: DocumentFileStamp
     }
 
     let handle: FileHandle
     let historyID: DocumentHistoryFileID?
-    private let url: URL
-    private let identity: DocumentCopyFileIdentity
+    private let target: DocumentSaveDestination.Existing
+    var pinnedIdentity: DocumentFileIdentity { target.pinnedIdentity }
 
-    init(at url: URL, writable: Bool) throws {
-        self.url = url
+    convenience init(at url: URL, writable: Bool) throws {
+        try self.init(target: DocumentSaveDestination.Existing(at: url, noFollowAncestors: false), writable: writable)
+    }
+
+    init(target: DocumentSaveDestination.Existing, writable: Bool) throws {
+        self.target = target
         // Foundation may present /private/var as /var even after resolving
         // symlinks. Open the kernel path so O_NOFOLLOW_ANY can guard it.
-        guard let path = realpath(url.path, nil) else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        guard let path = realpath(target.url.path, nil) else {
+            throw DocumentFileAccessError.system(errno)
         }
         defer { free(path) }
         let mode = writable ? O_RDWR : O_RDONLY
         let descriptor = Darwin.open(path, mode | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
-        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard descriptor >= 0 else { throw DocumentFileAccessError.system(errno) }
         handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        var info = stat()
-        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
-            throw DocumentCopyOpenError.changed
-        }
         let lock = writable ? LOCK_EX : LOCK_SH
-        guard flock(descriptor, lock | LOCK_NB) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        while flock(descriptor, lock | LOCK_NB) != 0 {
+            let code = errno
+            if code != EINTR { throw DocumentFileAccessError.system(code) }
         }
-        identity = DocumentCopyFileIdentity(info)
-        let target = URL(fileURLWithPath: String(cString: path))
-        historyID = DocumentHistoryFileID(url: target).flatMap { $0.matches(info) ? $0 : nil }
+        let info = try DocumentStableRead.fileInfo(descriptor)
+        let canonicalURL = URL(fileURLWithPath: String(cString: path))
+        historyID = DocumentHistoryFileID(url: canonicalURL).flatMap { $0.matches(info) ? $0 : nil }
         _ = try validate()
     }
 
+    deinit { flock(handle.fileDescriptor, LOCK_UN) }
+
     @discardableResult
     func validate(matching contents: Contents? = nil, requiresHardLinks: Bool = false) throws -> stat {
-        var entry = stat()
-        var opened = stat()
-        guard stat(url.path, &entry) == 0, fstat(handle.fileDescriptor, &opened) == 0,
-              entry.st_mode & S_IFMT == S_IFREG, DocumentCopyFileIdentity(entry) == identity,
-              DocumentCopyFileIdentity(opened) == identity, opened.st_nlink > 0,
-              !requiresHardLinks || opened.st_nlink > 1,
-              contents == nil || contents?.version == Version(opened) else {
-            throw DocumentCopyOpenError.changed
+        try target.validate(descriptor: handle.fileDescriptor, matching: contents?.version)
+        let opened = try DocumentStableRead.fileInfo(handle.fileDescriptor)
+        if requiresHardLinks, opened.st_nlink <= 1 {
+            throw DocumentFileAccessError.identityChanged
         }
         return opened
     }
 
-    func read() throws -> Contents {
-        let info = try validate()
-        try handle.seek(toOffset: 0)
-        let data = try handle.readToEnd() ?? Data()
-        let contents = Contents(data: data, version: Version(info))
-        guard data.count == info.st_size else { throw DocumentCopyOpenError.changed }
+    func read(checkCancellation: Bool = true) throws -> Contents {
+        try validate()
+        let read = try DocumentStableRead.read(handle.fileDescriptor, retainingBytes: true,
+                                               checkCancellation: checkCancellation)
+        let contents = Contents(data: read.bytes, hash: read.hash, version: read.stamp)
         try validate(matching: contents)
         return contents
     }

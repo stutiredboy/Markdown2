@@ -1,0 +1,227 @@
+import Foundation
+
+/// Run in the existing page world so the saved Range can be compared by identity.
+/// The second construction below only uses current DOM/CSSOM, never W or H bytes.
+enum PreviewCopyDOM {
+    static let probe = #"""
+    const failure = phase => typeof diagnose === "boolean" && diagnose ? { failure: phase } : null;
+    const saved = window.__md2TestCopy, selection = document.getSelection();
+    const nodes = document.querySelectorAll(selector);
+    if (window !== top || window.length !== 0 || document.readyState !== "complete" ||
+        document.URL !== page || location.href !== page || window.origin !== "md2-doc://document" ||
+        innerWidth !== 420 || document.documentElement.scrollWidth !== 420 || document.body.scrollWidth !== 420 ||
+        document.querySelector("base, iframe, frame") || nodes.length !== 1 ||
+        !saved || saved.document !== document || saved.url !== page ||
+        !selection || selection.rangeCount !== 1) return failure("pageRange");
+    const target = nodes[0], range = selection.getRangeAt(0);
+    const p = target.closest("p"), main = document.querySelector("main");
+    const text = target.firstChild, body = document.body, root = document.documentElement;
+    const isLink = sample === "link", isCode = sample === "code";
+    const leafTag = isLink ? "A" : isCode ? "CODE" : "P";
+    if (!p || p.parentElement !== main || target.tagName !== leafTag ||
+        target !== saved.target || text !== saved.text || target.parentElement !== saved.parent ||
+        target.childNodes.length !== 1 || text?.nodeType !== Node.TEXT_NODE ||
+        target.isContentEditable || p.isContentEditable || target.matches(":hover, :active, :focus, [dir], [style]") ||
+        p.matches("[dir], [style]") || range.startContainer !== target || range.endContainer !== target ||
+        range.startOffset !== 0 || range.endOffset !== 1 || range.startContainer !== saved.start ||
+        range.endContainer !== saved.end || range.startOffset !== saved.startOffset || range.endOffset !== saved.endOffset ||
+        text.data !== expected || range.toString() !== expected || selection.toString() !== expected) return failure("rangeIdentity");
+    if (isLink && (target.parentElement !== p || target.getAttribute("href") !== expected ||
+        target.href !== expected || new URL(target.getAttribute("href"), document.baseURI).href !== expected)) return failure("href");
+    if (isLink && (document.querySelectorAll("main").length !== 1 ||
+        main.querySelectorAll("p").length !== 1 || main.querySelectorAll("a").length !== 1 ||
+        p.childNodes.length !== 1 || p.firstChild !== target || document.designMode !== "off" ||
+        selection.anchorNode !== target || selection.anchorOffset !== 0 ||
+        selection.focusNode !== target || selection.focusOffset !== 1)) return failure("rangeIdentity");
+    if (isCode && target.parentElement !== p) return failure("parent");
+    const lines = [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0);
+    if (new Set(lines.map(r => r.top)).size <= 1 || lines.some(r => r.left < 0 || r.right > innerWidth)) return failure("wrap");
+    const sheetSelector = 'style,link[rel~="stylesheet" i]';
+    const sheets = [...document.styleSheets];
+    const owners = [...document.querySelectorAll(sheetSelector)];
+    const marker = document.querySelectorAll('[id="md2-typography"]');
+    if (sheets.length !== 9 || owners.length !== 9 || marker.length !== 1 ||
+        document.adoptedStyleSheets.length !== 0 ||
+        sheets.some((sheet, i) => {
+            const node = owners[i];
+            return sheet.ownerNode !== node || !node.isConnected || node.parentNode !== document.head ||
+                node.sheet !== sheet || sheet.disabled || node.disabled === true ||
+                node.hasAttribute("media") || sheet.media.mediaText !== "";
+        }) ||
+        sheets[0].href !== asset || owners[0].tagName !== "LINK" ||
+        owners[0].getAttribute("rel") !== "stylesheet" || owners[0].hasAttribute("id") ||
+        sheets.slice(1).some((sheet, i) => sheet.href !== null || owners[i + 1].tagName !== "STYLE") ||
+        owners.at(-1) !== marker[0] || owners.slice(1, -1).some(node => node.hasAttribute("id")))
+        return failure("sheetStructure");
+    const g = hostStyles, j = bridgeStyles;
+    const gj = [author, ...g, ...j, typography];
+    const jg = [author, ...j, ...g, typography];
+    const matches = candidate => owners.slice(1).every((node, i) => node.textContent === candidate[i]);
+    const passGJ = g.length === 4 && j.length === 2 && matches(gj);
+    const passJG = g.length === 4 && j.length === 2 && matches(jg);
+    if (passGJ === passJG) return failure("sheetOrder");
+    const cssOrder = passGJ ? "gj" : "jg";
+    const cssSources = passGJ ? gj : jg;
+    try {
+        for (let i = 0; i < cssSources.length; i++) {
+            // A disconnected parser uses the same engine but takes only the
+            // predeclared origin text, never a live sheet or copied markup.
+            const reference = new CSSStyleSheet();
+            reference.replaceSync(cssSources[i]);
+            const actual = sheets[i + 1].cssRules, expectedRules = reference.cssRules;
+            if (actual.length !== expectedRules.length ||
+                Array.from(actual).some((rule, n) => rule.cssText !== expectedRules[n].cssText))
+                return failure("sheetRules");
+        }
+    } catch (_) { return failure("sheetRules"); }
+    if (root.matches(".md2-line-numbers,.md2-col-resize-hovering,.md2-col-resizing") ||
+        document.querySelector(".md2-col-resize-hot, table.md2-col-resized, body>.md2-footnote-tooltip") ||
+        CSS.highlights?.size || getComputedStyle(target).webkitUserSelect === "none")
+        return failure("interactiveState");
+    const inline = sheets.slice(1);
+    const authorRules = [...inline[0].cssRules];
+    const uniqueRule = name => {
+        const rules = authorRules.filter(rule => rule.selectorText === name);
+        return rules.length === 1 ? rules[0].style : null;
+    };
+    const rootDefaults = uniqueRule(":root"), authorLink = uniqueRule("a");
+    if (!rootDefaults || rootDefaults.getPropertyValue("--accent").trim() !== "light-dark(#2563eb, #60a5fa)" ||
+        !authorLink || authorLink.cssText !== "color: var(--accent); text-decoration: none;") return failure("author");
+    const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+    const ink = dark ? "rgb(243, 244, 246)" : "rgb(31, 35, 40)";
+    const accent = dark ? "rgb(96, 165, 250)" : "rgb(37, 99, 235)";
+    const paper = dark ? "rgb(24, 24, 27)" : "rgb(255, 255, 255)";
+    const codePaper = dark ? "rgb(39, 39, 42)" : "rgb(246, 248, 250)";
+    const system = "-apple-system, BlinkMacSystemFont, sans-serif";
+    const mono = "SF Mono, Menlo, Consolas, monospace";
+    const tc = getComputedStyle(target), pc = getComputedStyle(p), bc = getComputedStyle(body), rc = getComputedStyle(root);
+    const styles = [tc, pc, bc, rc];
+    if (styles.some(s => s.direction !== "ltr" || s.writingMode !== "horizontal-tb" || s.unicodeBidi.includes("override")) ||
+        pc.color !== ink || pc.fontFamily !== system || pc.fontSize !== "16px" ||
+        bc.fontFamily !== system || bc.fontSize !== "16px" || rc.fontSize !== "16px" ||
+        bc.backgroundColor !== paper || rc.backgroundColor !== paper ||
+        tc.color !== (isLink ? accent : ink) || tc.fontFamily !== (isCode ? mono : system) ||
+        tc.fontSize !== (isCode ? "14.4px" : "16px") || tc.textDecorationLine !== "none" ||
+        tc.webkitTextFillColor !== tc.color || tc.webkitTextStrokeColor !== tc.color ||
+        (isCode && tc.backgroundColor !== codePaper)) return failure("computed");
+    if (isLink) {
+        if (pc.display !== "block" || tc.display !== "inline" ||
+            tc.fontStyle !== "normal" || tc.fontWeight !== "400" || tc.textTransform !== "none" ||
+            document.fonts.status !== "loaded" || !document.fonts.check('normal 400 16px -apple-system', expected))
+            return failure("computed");
+        for (let node = target; node; node = node.parentElement) {
+            const style = getComputedStyle(node);
+            if (node.getRootNode() !== document || node.isContentEditable ||
+                node.matches("[contenteditable], [hidden], [inert]") || style.display === "none" ||
+                style.visibility !== "visible" || style.contentVisibility === "hidden" || Number(style.opacity) === 0 ||
+                style.webkitUserSelect === "none" || style.direction !== "ltr" ||
+                style.writingMode !== "horizontal-tb" || style.unicodeBidi.includes("override") ||
+                [style.transform, style.translate, style.rotate, style.scale, style.perspective].some(v => v !== "none") ||
+                ["::before", "::after"].some(pseudo => !["none", "normal"].includes(getComputedStyle(node, pseudo).content)))
+                return failure("computed");
+        }
+        // The validated author and host rules exclude first-letter styling.
+        // Use temporary text ranges only and leave the associated Selection intact.
+        const endpoint = offset => {
+            const character = document.createRange();
+            character.setStart(text, offset);
+            character.setEnd(text, offset + 1);
+            const rects = [...character.getClientRects()];
+            return rects.length === 1 ? rects[0] : null;
+        };
+        const first = endpoint(0), last = endpoint(text.length - 1);
+        if ([first, last].some(r => !r || r.width <= 0 || r.height <= 0 || r.left < 0 || r.right > innerWidth ||
+                                    r.top < 0 || r.bottom > innerHeight) ||
+            first.top !== lines[0].top || last.top !== lines.at(-1).top || first.top >= last.top)
+            return failure("wrap");
+    }
+    const out = document.createElement(isLink ? "a" : "span");
+    if (isLink) {
+        out.setAttribute("href", target.href);
+        out.style.cssText = authorLink.cssText;
+        if (keys.some(key => tc.getPropertyValue(key) !== pc.getPropertyValue(key))) return failure("linkComputed");
+    } else {
+        out.style.setProperty("caret-color", tc.caretColor);
+        out.style.setProperty("color", tc.color);
+    }
+    const computed = isLink ? pc : tc;
+    for (const key of keys) out.style.setProperty(key, computed.getPropertyValue(key));
+    out.style.setProperty("background-color", isCode ? tc.backgroundColor : bc.backgroundColor);
+    if (!isLink) {
+        out.style.setProperty("text-decoration", "none");
+        out.style.setProperty("display", "inline", "important");
+        out.style.setProperty("float", "none");
+    }
+    out.textContent = range.toString();
+    const mode = typeof binding === "string" ? binding : "audit";
+    if (mode === "pin") {
+        if (window.__md2HostStyleProof || saved.range !== range) return failure("sheetIdentity");
+        let dirty = false;
+        const establishesSheet = node =>
+            node.nodeType === Node.ELEMENT_NODE &&
+                (node.matches(sheetSelector) || node.querySelector(sheetSelector) !== null);
+        const altersLinkParagraph = entry => isLink &&
+            (p.contains(entry.target) || (entry.type === "childList" &&
+             [...entry.addedNodes, ...entry.removedNodes].some(node => node.contains(p))));
+        const inspectMutations = records => {
+            if (records.some(entry =>
+                altersLinkParagraph(entry) ||
+                owners.some(node => node === entry.target || node.contains(entry.target)) ||
+                (entry.type === "childList" &&
+                 [...entry.addedNodes, ...entry.removedNodes].some(establishesSheet))))
+                dirty = true;
+        };
+        const observer = new MutationObserver(inspectMutations);
+        observer.observe(document.documentElement, {subtree: true, childList: true, attributes: true, characterData: true});
+        const originalDocument = document;
+        window.__md2HostStyleProof = (doc, selectionRecord, selectedRange, current, nodes, order, sampleName, darkMode) => {
+            inspectMutations(observer.takeRecords());
+            if (doc !== originalDocument || selectionRecord !== saved || selectedRange !== range || cssOrder !== order ||
+                sampleName !== sample || darkMode !== dark || current.length !== sheets.length ||
+                current.some((sheet, i) => sheet !== sheets[i] || nodes[i] !== owners[i]))
+                dirty = true;
+            return !dirty;
+        };
+    } else if (mode === "check") {
+        if (typeof window.__md2HostStyleProof !== "function" ||
+            window.__md2HostStyleProof(document, saved, range, sheets, owners, cssOrder, sample, dark) !== true)
+            return failure("sheetIdentity");
+    } else if (mode !== "audit") {
+        return failure("sheetIdentity");
+    }
+    return { theme: dark ? "dark" : "light", h: out.outerHTML, order: cssOrder };
+    """#
+
+    static func authorCSS(_ html: String) -> String? {
+        guard let opening = html.range(of: "<style>"),
+              let closing = html[opening.upperBound...].range(of: "</style>") else { return nil }
+        return String(html[opening.upperBound..<closing.lowerBound])
+    }
+
+    static let frontMatter = "html.md2-hide-front-matter .front-matter{display:none!important;}"
+    static let brokenImage = ".md2-broken-image{display:inline-flex;align-items:baseline;gap:.4em;"
+        + "max-width:100%;box-sizing:border-box;padding:.45em .7em;margin:1.1em auto;"
+        + "border:1px dashed var(--border,#d8dee4);border-radius:6px;"
+        + "background:var(--code-bg,#f6f8fa);color:var(--muted,#6b7280);"
+        + "font:13px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;}"
+        + ".md2-broken-image .md2-broken-image-path{font-family:ui-monospace,"
+        + "SFMono-Regular,Menlo,monospace;word-break:break-all;color:var(--text,#1f2328);}"
+
+    /// Read static source literals only. Runtime stylesheets cannot extend this list.
+    static func hostStyles(gutter: String, search: String) -> [String]? {
+        guard let start = gutter.range(of: "style.textContent ="),
+              let end = gutter[start.upperBound...].range(of: "document.head.appendChild(style)"),
+              let findStart = search.range(of: "style.textContent = `"),
+              let findEnd = search[findStart.upperBound...].range(of: "`;") else { return nil }
+        let expressions = gutter[start.upperBound..<end.lowerBound].split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("//") }
+        guard expressions.count == 13 else { return nil }
+        var parts: [String] = []
+        for expression in expressions {
+            guard expression.hasPrefix("'"), let last = expression.lastIndex(of: "'"), last != expression.startIndex,
+                  [" +", ";"].contains(String(expression[expression.index(after: last)...])) else { return nil }
+            parts.append(String(expression[expression.index(after: expression.startIndex)..<last]))
+        }
+        return [frontMatter, parts.joined(), String(search[findStart.upperBound..<findEnd.lowerBound]), brokenImage]
+    }
+}

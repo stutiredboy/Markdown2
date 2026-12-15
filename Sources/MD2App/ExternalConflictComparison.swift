@@ -22,18 +22,14 @@ struct ExternalConflictComparison: Sendable {
         /// Ordinary documents may have hard links or a final symlink. Pin a
         /// regular file and validate the read before presenting its bytes.
         static func read(at url: URL, reference: DocumentCopyFileReference?) throws -> (DiskVersion, Data) {
-            let data: Data
-            let identity: DocumentCopyFileIdentity
             if let reference {
-                data = try reference.read(at: url)
-                identity = reference.identity
-            } else {
-                let file = try DocumentLinkedSaveFile(at: url, writable: false)
-                let contents = try file.read()
-                data = contents.data
-                identity = try DocumentCopyFileIdentity(file.validate(matching: contents))
+                let read = try reference.stableRead(at: url, retainingBytes: true)
+                return (DiskVersion(identity: read.stamp.identity, contentHash: read.hash), read.bytes)
             }
-            return (DiskVersion(identity: identity, contentHash: DocumentFileFingerprint.hash(of: data)), data)
+            let file = try DocumentLinkedSaveFile(at: url, writable: false)
+            let contents = try file.read()
+            let identity = try DocumentCopyFileIdentity(file.validate(matching: contents))
+            return (DiskVersion(identity: identity, contentHash: contents.hash), contents.data)
         }
     }
 }

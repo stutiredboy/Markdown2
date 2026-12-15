@@ -1,0 +1,647 @@
+import AppKit
+import QuartzCore
+import WebKit
+import XCTest
+@testable import MD2App
+
+@MainActor
+final class PreviewScrollTrackProbe {
+    enum Stage: String {
+        case initial = "initial scroll position"
+        case wake = "transient scrollbar wake"
+        case hover = "track geometry and hover"
+        case click = "native track click"
+    }
+
+    enum Cause: String {
+        case timeout, pageChanged, hitChanged, bodyPointerDown, trackUnproven, javascript
+    }
+
+    struct Failure: Error, CustomStringConvertible {
+        let stage: Stage
+        let cause: Cause
+        let description: String
+    }
+
+    enum Clock: String { case web, display, nativeScroller }
+
+    struct Evidence {
+        let clock: Clock
+        let scrollsBefore: Int
+        let scrollsAfter: Int
+        let downsBefore: Int
+        let downsAfter: Int
+        let position: Double
+        let height: Double
+        let webFrames: Int
+        let hoverWebFrames: Int
+        let hoverDisplayTicks: Int
+        let stableComparisons: Int
+        let hoverStarts: Int
+    }
+
+    private final class DisplayTicks: NSObject {
+        private(set) var count = 0
+        @objc func tick(_ link: CADisplayLink) { count += 1 }
+    }
+
+    private struct Geometry: Equatable {
+        let dom: [Double]
+        let bounds: CGRect
+
+        var y: Double { dom[0] }
+        var height: Double { dom[1] }
+        var viewport: Double { dom[2] }
+
+        func hasSameViewport(as other: Self) -> Bool {
+            bounds == other.bounds && dom.dropFirst().elementsEqual(other.dom.dropFirst())
+        }
+    }
+
+    private struct Sample {
+        let geometry: Geometry
+        let scrolls: Int
+        let lastScrollY: Double?
+        let downs: Int
+        let frames: Int
+        let stable: Int
+        let frameGeometry: [Double]
+        let display: Int
+        let visible: Bool
+        let proof: [String: Any]?
+    }
+
+    private struct Hover {
+        let point: NSPoint
+        let hit: NSView
+        let scrollable: NSView
+        let part: NSScroller.Part?
+        let track: NSScroller?
+        let verticalTracks: [ObjectIdentifier]
+
+        var hasNativeTrack: Bool { !verticalTracks.isEmpty }
+
+        func matchesRoute(_ other: Self) -> Bool {
+            hit === other.hit && scrollable === other.scrollable
+                && verticalTracks == other.verticalTracks && track === other.track
+        }
+    }
+
+    private struct HoverEvidence {
+        let target: Hover
+        let clock: Clock
+        let sample: Sample
+        let phase: Sample
+        let stableComparisons: Int
+        let starts: Int
+    }
+
+    private struct DisplayStability {
+        var geometry: Geometry?
+        var lastTick = 0
+        var comparisons = 0
+
+        mutating func observe(_ sample: Sample) {
+            if geometry != sample.geometry {
+                geometry = sample.geometry
+                comparisons = 0
+            } else if lastTick != sample.display {
+                comparisons += 1
+            }
+            lastTick = sample.display
+        }
+    }
+
+    private let host: InteractionTestWindow
+    private let web: WKWebView
+    private var window: NSWindow { host.window }
+    private let display: DisplayTicks = DisplayTicks()
+    private let pageToken = UUID().uuidString
+    private var pageURL: URL?
+    private var screenNumber: NSNumber?
+    private var windowNumber = 0
+    private var observingTrial = false
+    private var navigation: WKNavigation?
+    private var previewInput: PreviewScrollTrackGroup.Input?
+    private var timeline: [String] = []
+    private var sampleDetails = ""
+    private var lastPoint: NSPoint?
+    private var lastHit = ""
+    private(set) var presses = 0
+    private(set) var releases = 0
+    private(set) var interaction: Evidence?
+
+    init(host: InteractionTestWindow, web: WKWebView) {
+        self.host = host
+        self.web = web
+    }
+
+    func verify(from start: Double, past target: Double, reposition: Bool) throws {
+        _ = try verifyPage(from: start, past: target, reposition: reposition, trial: nil)
+    }
+
+    func measure(_ trial: PreviewScrollTrackGroup.Trial, from start: Double, past target: Double,
+                 reposition: Bool) throws -> PreviewScrollTrackGroup.Sample {
+        guard let sample = try verifyPage(from: start, past: target, reposition: reposition, trial: trial) else {
+            throw fail(.click, .trackUnproven)
+        }
+        return sample
+    }
+
+    private func verifyPage(from start: Double, past target: Double, reposition: Bool,
+                            trial: PreviewScrollTrackGroup.Trial?) throws -> PreviewScrollTrackGroup.Sample? {
+        guard let screen = window.screen else { throw fail(.initial, .pageChanged) }
+        screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        windowNumber = window.windowNumber
+        pageURL = web.url
+        observingTrial = trial != nil
+        let coordinator = web.navigationDelegate as? MarkdownPreviewView.Coordinator
+        navigation = coordinator?.documentLoader.currentNavigation
+        if let trial {
+            if let markdown = trial.input.markdown {
+                guard host.store.text == markdown, coordinator?.viewportIsReady == true,
+                      let document = coordinator?.documentLoader.documentPageURL, document == pageURL,
+                      navigation != nil else { throw fail(.initial, .pageChanged) }
+                previewInput = trial.input
+            } else {
+                guard pageURL?.absoluteString == "about:blank", coordinator == nil else { throw fail(.initial, .pageChanged) }
+            }
+            if trial.role == .witness, trial.input.markdown != nil {
+                guard try evaluate(PreviewScrollTrackGroup.writeObserver, at: .initial) as? Bool == true else {
+                    throw fail(.initial, .javascript)
+                }
+            }
+            if trial.role == .hidden {
+                _ = try evaluate("""
+                    (() => {
+                      const style = document.createElement('style');
+                      style.textContent = ':root { scrollbar-width: none !important }';
+                      document.head.appendChild(style);
+                      return true;
+                    })()
+                    """, at: .initial)
+            }
+        }
+        let inventory = try trial.map { try reviewInput($0) }
+        if let trial, inventory?.reviewed != true, !trial.observingFault { throw fail(.initial, .trackUnproven) }
+        guard try evaluate(observerScript, at: .initial) as? Bool == true else {
+            throw fail(.initial, .javascript)
+        }
+        let link = screen.displayLink(target: display, selector: #selector(DisplayTicks.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        defer { link.invalidate() }
+
+        let initial = try startPhase(.initial)
+        var needsPositioning = reposition
+        _ = try wait(.initial, newDisplayTicksOnly: trial != nil) { sample in
+            guard !self.observingTrial || sample.visible else { return false }
+            // The reviewed product pages have no outstanding dynamic assets.
+            // Allow their mode-entry pin (eight stable rAFs) and Find to settle
+            // before changing the position, in the original initial deadline.
+            if trial?.input.markdown != nil && (sample.frames - initial.frames < 12 || sample.stable < 10) {
+                return false
+            }
+            if needsPositioning {
+                _ = try self.evaluate("scrollTo(0, \(start)); true", at: .initial)
+                needsPositioning = false
+                return false
+            }
+            return abs(sample.geometry.y - start) <= 1 && sample.geometry.height - sample.geometry.viewport > target
+        }
+
+        let beforeWake = try startPhase(.wake)
+        _ = try evaluate("scrollBy(0,-8); true", at: .wake)
+        let expected = max(0, start - 8)
+        var wakeStability = DisplayStability()
+        let awake = try wait(.wake) { sample in
+            wakeStability.observe(sample)
+            return abs(sample.geometry.y - expected) <= 1 && sample.scrolls > beforeWake.scrolls
+                && sample.lastScrollY.map { abs($0 - expected) <= 1 } == true
+                && ((sample.frameGeometry == sample.geometry.dom && sample.stable >= 3) || wakeStability.comparisons >= 3)
+        }
+        let hover = try waitForHover(initial: awake.geometry, expected: expected, input: trial?.input)
+
+        if let trial, let inventory {
+            return try verifyControlled(trial, inventory: inventory, hover: hover, past: target)
+        }
+
+        let beforeClick = try startPhase(.click)
+        guard beforeClick.geometry == hover.sample.geometry, let fresh = try candidate(for: beforeClick.geometry),
+              fresh.point == hover.target.point, fresh.matchesRoute(hover.target),
+              !fresh.hasNativeTrack || fresh.part == .incrementPage else { throw fail(.click, .hitChanged) }
+        let down = try host.previewMouseEvent(.leftMouseDown, at: fresh.point, in: web)
+        let up = try host.previewMouseEvent(.leftMouseUp, at: fresh.point, in: web)
+        presses += 1
+        web.mouseDown(with: down)
+        releases += 1
+        web.mouseUp(with: up)
+        let after = try wait(.click) { sample in
+            guard sample.geometry.hasSameViewport(as: beforeClick.geometry),
+                  let current = try self.candidate(for: beforeClick.geometry), current.matchesRoute(fresh)
+            else { throw self.fail(.click, .hitChanged) }
+            self.interaction = Evidence(clock: hover.clock, scrollsBefore: beforeClick.scrolls, scrollsAfter: sample.scrolls,
+                downsBefore: beforeClick.downs, downsAfter: sample.downs, position: sample.geometry.y,
+                height: sample.geometry.height, webFrames: sample.frames,
+                hoverWebFrames: hover.sample.frames - hover.phase.frames,
+                hoverDisplayTicks: hover.sample.display - hover.phase.display,
+                stableComparisons: hover.stableComparisons, hoverStarts: hover.starts)
+            return sample.geometry.y > target && sample.scrolls > beforeClick.scrolls
+        }
+        if after.downs > beforeClick.downs { throw fail(.click, .bodyPointerDown) }
+        // WebKit exposes no public per-press track handling here. A native
+        // testPart result is only the preflight hit, and the injected click
+        // and a later scroll do not establish what handled it.
+        throw fail(.click, .trackUnproven)
+    }
+
+    private func waitForHover(initial: Geometry, expected: Double,
+                              input: PreviewScrollTrackGroup.Input?) throws -> HoverEvidence {
+        guard var hovered = try candidate(for: initial) else { throw fail(.hover, .hitChanged) }
+        var beforeHover = try startPhase(.hover)
+        var stability = DisplayStability()
+        var clock: Clock?
+        var geometry = initial
+        var starts = 1
+        var comparisons = 0
+        var latestWebFrame = beforeHover.frames
+        var lastWebAdvanceAtDisplay = beforeHover.display
+        guard !observingTrial || (hovered.hit === web || hovered.hasNativeTrack) else { throw fail(.hover, .hitChanged) }
+        (observingTrial ? hovered.hit : web).mouseMoved(with: try host.previewMouseEvent(.mouseMoved, at: hovered.point, in: web))
+        let ready = try wait(.hover) { sample in
+            guard let current = try self.candidate(for: sample.geometry), current.matchesRoute(hovered) else {
+                throw self.fail(.hover, .hitChanged)
+            }
+            if current.point != hovered.point || sample.geometry != geometry {
+                hovered = current
+                geometry = sample.geometry
+                beforeHover = try self.startPhase(.hover)
+                starts += 1
+                stability = DisplayStability()
+                latestWebFrame = beforeHover.frames
+                lastWebAdvanceAtDisplay = beforeHover.display
+                self.timeline.append("hover restart \(starts): \(self.sampleDetails)")
+                (self.observingTrial ? current.hit : self.web).mouseMoved(with: try self.host.previewMouseEvent(.mouseMoved, at: current.point, in: self.web))
+                return false
+            }
+            stability.observe(sample)
+            let webAdvanced = sample.frames > latestWebFrame
+            if webAdvanced { lastWebAdvanceAtDisplay = sample.display }
+            latestWebFrame = sample.frames
+            guard abs(sample.geometry.y - expected) <= 1 else { return false }
+            if current.hasNativeTrack {
+                if current.part == .incrementPage { clock = .nativeScroller }
+            } else if input != .stopped && input != .geometryChange,
+                      webAdvanced, sample.frames - beforeHover.frames >= 16, sample.stable >= 3,
+                      sample.frameGeometry == sample.geometry.dom {
+                clock = .web
+                comparisons = sample.stable
+            } else if (input == nil || input == .stopped || (input == .geometryChange && starts > 1)),
+                      sample.display - lastWebAdvanceAtDisplay >= 16, stability.comparisons >= 3 {
+                clock = .display
+                comparisons = stability.comparisons
+            }
+            return clock != nil
+        }
+        guard let clock else { throw fail(.hover, .timeout) }
+        return HoverEvidence(target: hovered, clock: clock, sample: ready, phase: beforeHover,
+                             stableComparisons: comparisons, starts: starts)
+    }
+
+    private func candidate(for geometry: Geometry) throws -> Hover? {
+        let content = geometry.height, viewport = geometry.viewport
+        let available = content - viewport
+        guard available > 0, geometry.bounds.width > 10, geometry.bounds.height > 0 else { return nil }
+        let knobFraction = viewport / content
+        let knobEnd = (geometry.y / available) * (1 - knobFraction) + knobFraction
+        let fraction = max(0.7, min(0.88, knobEnd + (1 - knobEnd) / 2))
+        guard fraction > knobEnd else { return nil }
+        let point = NSPoint(x: geometry.bounds.width - 5, y: geometry.bounds.height * fraction)
+        lastPoint = point
+        let move = try host.previewMouseEvent(.mouseMoved, at: point, in: web)
+        guard let root = window.contentView,
+              let hit = root.hitTest(root.convert(move.locationInWindow, from: nil)) else { return nil }
+        lastHit = String(describing: type(of: hit))
+        guard hit === web || hit.isDescendant(of: web) else { return nil }
+        var scrollers = host.descendants(NSScroller.self, in: web)
+        if let enclosing = web.enclosingScrollView?.verticalScroller, !scrollers.contains(where: { $0 === enclosing }) {
+            scrollers.append(enclosing)
+        }
+        let tracks = scrollers.filter {
+            !$0.isHiddenOrHasHiddenAncestor && $0.bounds.height > $0.bounds.width && $0.alphaValue > 0
+        }
+        let track = tracks.first { $0 === hit || hit.isDescendant(of: $0) }
+        let scrollable: NSView = (track?.enclosingScrollView ?? hit.enclosingScrollView) as NSView? ?? web
+        return Hover(point: point, hit: hit, scrollable: scrollable,
+                     part: track?.testPart(move.locationInWindow), track: track,
+                     verticalTracks: tracks.map(ObjectIdentifier.init))
+    }
+
+    private struct Inventory: Equatable {
+        let dom: String
+        let native: String
+        let reviewed: Bool
+    }
+
+    private func reviewInput(_ trial: PreviewScrollTrackGroup.Trial, stage: Stage = .initial) throws -> Inventory {
+        let script = """
+            JSON.stringify([Array.from(document.scripts, e => [e.type, e.getAttribute('src'), e.textContent]),
+              Array.from(document.querySelectorAll('*')).flatMap(e => Array.from(e.attributes)
+                .filter(a => a.name.startsWith('on')).map(a => [a.name, a.value])),
+              document.querySelectorAll('iframe,object,embed').length])
+            """
+        guard let rendered = try evaluate(script, at: stage) as? String else { throw fail(stage, .javascript) }
+        let observer = PreviewScrollTrackGroup.writeObserver
+        let configured = web.configuration.userContentController.userScripts
+        let witnesses = configured.filter { $0.source == observer }
+        let expectsDocumentStart = trial.role == .witness && trial.input.markdown == nil
+        let witnessIsValid = witnesses.count == (expectsDocumentStart ? 1 : 0)
+            && witnesses.allSatisfy { $0.injectionTime == .atDocumentStart && $0.isForMainFrameOnly }
+        let registered = configured.filter { $0.source != observer }.enumerated().map { index, entry in
+            // The reviewed diagram bootstrap differs only in its two localized
+            // labels. Verify either real generated version before comparing.
+            let localizedViewer = index == 2 && entry.source == PreviewMermaidViewer.script(language: .english)
+            let source = localizedViewer ? PreviewMermaidViewer.script(language: .zhHans) : entry.source
+            return [String(index), String(entry.injectionTime.rawValue), entry.isForMainFrameOnly ? "main" : "all", source]
+        }
+        let dom = PreviewScrollTrackGroup.digest(Data(rendered.utf8))
+        let native = PreviewScrollTrackGroup.digest(try JSONEncoder().encode(registered))
+        let expected = trial.input.reviewedInventory
+        let worldsMatch: Bool
+        if trial.input.markdown != nil {
+            let pageWorld = try evaluate("""
+                typeof window.__md2CaptureAnchor === 'function' && typeof window.__md2RemoteImagesAllowed === 'undefined'
+                """, at: stage) as? Bool
+            let clientWorld = try evaluate("""
+                typeof window.__md2CaptureAnchor === 'undefined' && window.__md2RemoteImagesAllowed === false
+                """, at: stage, world: .defaultClient) as? Bool
+            worldsMatch = pageWorld == true && clientWorld == true
+        } else if expectsDocumentStart {
+            worldsMatch = try evaluate("typeof window.__md2TrackWrites === 'function'", at: stage) as? Bool == true
+        } else {
+            worldsMatch = true
+        }
+        let reviewed = dom == expected.dom && native == expected.native && witnessIsValid && worldsMatch
+            && trial.loadedFixtureSource == trial.input.fixtureSource
+            && !web.configuration.websiteDataStore.isPersistent && web.pageZoom == 1
+        if !reviewed { timeline.append("unreviewed input: DOM \(dom) user scripts \(native)") }
+        return Inventory(dom: dom, native: native, reviewed: reviewed)
+    }
+
+    private func verifyControlled(_ trial: PreviewScrollTrackGroup.Trial, inventory: Inventory,
+                                  hover: HoverEvidence, past target: Double) throws -> PreviewScrollTrackGroup.Sample {
+        let role = trial.role
+        let before = try read(.click, expression: "window.__md2TrackProbe.arm('\(role.rawValue)')")
+        guard before.geometry == hover.sample.geometry, let baseline = before.proof,
+              let layout = baseline["layout"] as? String,
+              let hidden = baseline["hidden"] as? Bool, hidden == (role == .hidden) else {
+            throw fail(.click, .trackUnproven)
+        }
+        guard let fresh = try candidate(for: before.geometry), fresh.matchesRoute(hover.target),
+              fresh.point == hover.target.point else { throw fail(.click, .hitChanged) }
+        // There is no public processing receipt for a visible native track in
+        // this harness. A synchronous mouseDown there can enter a tracking loop.
+        guard !fresh.hasNativeTrack, fresh.hit === web else { throw fail(.click, .trackUnproven) }
+        let flags: NSEvent.ModifierFlags = role == .option ? .option : []
+        let down = try host.previewMouseEvent(.leftMouseDown, at: fresh.point, in: web, modifiers: flags)
+        let up = try host.previewMouseEvent(.leftMouseUp, at: fresh.point, in: web, modifiers: flags)
+        guard down.window === window, up.window === window, down.locationInWindow == up.locationInWindow,
+              let root = window.contentView,
+              root.hitTest(root.convert(down.locationInWindow, from: nil)) === fresh.hit else {
+            throw fail(.click, .hitChanged)
+        }
+        let pressTick = display.count
+        presses += 1
+        fresh.hit.mouseDown(with: down)
+        releases += 1
+        fresh.hit.mouseUp(with: up)
+
+        var lastTick = pressTick
+        var samples = 0
+        var stable = DisplayStability()
+        let after = try wait(.click, newDisplayTicksOnly: true) { sample in
+            guard sample.geometry.hasSameViewport(as: before.geometry), let current = try self.candidate(for: before.geometry),
+                  current.matchesRoute(fresh) else { throw self.fail(.click, .hitChanged) }
+            self.interaction = self.evidence(hover, before: before, after: sample)
+            guard let proof = sample.proof, let events = proof["events"] as? [Int], events.count == 7,
+                  let integrity = proof["invalid"] as? Int, integrity == 0,
+                  let hidden = proof["hidden"] as? Bool, hidden == (role == .hidden) else {
+                throw self.fail(.click, .trackUnproven)
+            }
+            if role == .witness {
+                guard let writes = proof["writes"] as? [String: Int],
+                      let oldWrites = baseline["writes"] as? [String: Int] else { throw self.fail(.click, .trackUnproven) }
+                if writes != oldWrites {
+                    self.timeline.append("witness writes at press: \(oldWrites) → \(writes)")
+                    throw self.fail(.click, .bodyPointerDown)
+                }
+            }
+            if sample.display > lastTick { samples += 1; lastTick = sample.display }
+            if role == .hidden {
+                guard sample.geometry == before.geometry, sample.scrolls == before.scrolls, events[5] == 0, events[6] == 0 else {
+                    throw self.fail(.click, sample.downs > before.downs ? .bodyPointerDown : .trackUnproven)
+                }
+                return samples >= 32
+            }
+            stable.observe(sample)
+            return samples >= 32 && stable.comparisons >= 3 && sample.geometry.y > target
+                && sample.scrolls > before.scrolls && sample.lastScrollY == sample.geometry.y
+                && events[5] > 0 && events[6] == 1
+        }
+        guard let proof = after.proof, let events = proof["events"] as? [Int],
+              presses == 1, releases == 1, after.downs == before.downs + 1,
+              Array(events.prefix(4)) == [1, 1, 1, 1], events[4] == (role == .hidden ? 1 : 0),
+              proof["layout"] as? String == layout,
+              let positions = proof["coordinates"] as? [Double], positions.count == 4,
+              zip(positions, [fresh.point.x, fresh.point.y, fresh.point.x, fresh.point.y])
+                  .allSatisfy({ abs($0.0 - $0.1) <= 1 }) else { throw fail(.click, .trackUnproven) }
+        let reviewedAfter = try reviewInput(trial, stage: .click)
+        let final = try read(.click, expression: "window.__md2TrackProbe.snapshot()")
+        guard inventory.reviewed, reviewedAfter == inventory, final.geometry == after.geometry,
+              final.scrolls == after.scrolls, final.downs == after.downs,
+              final.proof?["events"] as? [Int] == events,
+              final.proof?["layout"] as? String == layout,
+              final.proof?["writes"] as? [String: Int] == proof["writes"] as? [String: Int]
+        else { throw fail(.click, .trackUnproven) }
+        guard let screenNumber, let token = UUID(uuidString: pageToken), let interaction else {
+            throw fail(.click, .pageChanged)
+        }
+        return .init(token: token, window: windowNumber, viewport: before.geometry.dom, point: fresh.point,
+                     windowPoint: down.locationInWindow, windowSize: window.frame.size, screen: screenNumber,
+                     layout: layout, receiver: String(describing: type(of: fresh.hit)), y: after.geometry.y,
+                     evidence: interaction)
+    }
+
+    private func evidence(_ hover: HoverEvidence, before: Sample, after: Sample) -> Evidence {
+        Evidence(clock: hover.clock, scrollsBefore: before.scrolls, scrollsAfter: after.scrolls,
+                 downsBefore: before.downs, downsAfter: after.downs, position: after.geometry.y,
+                 height: after.geometry.height, webFrames: after.frames,
+                 hoverWebFrames: hover.sample.frames - hover.phase.frames,
+                 hoverDisplayTicks: hover.sample.display - hover.phase.display,
+                 stableComparisons: hover.stableComparisons, hoverStarts: hover.starts)
+    }
+
+    private func startPhase(_ stage: Stage) throws -> Sample {
+        try read(stage, expression: "window.__md2TrackProbe?.start()")
+    }
+
+    private func wait(_ stage: Stage, newDisplayTicksOnly: Bool = false,
+                      until isReady: (Sample) throws -> Bool) throws -> Sample {
+        let start = ProcessInfo.processInfo.systemUptime
+        var last: Sample?
+        var error: Error?
+        var sampledTick = display.count
+        host.spin(until: {
+            guard !newDisplayTicksOnly || self.display.count > sampledTick else { return false }
+            sampledTick = self.display.count
+            do {
+                let sample = try read(stage, expression: "window.__md2TrackProbe?.snapshot()")
+                if try isReady(sample) { last = sample }
+            } catch let failure { error = failure }
+            return last != nil || error != nil
+        }, timeout: 3)
+        timeline.append("\(stage.rawValue) +\(ProcessInfo.processInfo.systemUptime - start)s: \(sampleDetails)")
+        if let error { throw error }
+        guard let last else { throw fail(stage, .timeout) }
+        return last
+    }
+
+    private func read(_ stage: Stage, expression: String) throws -> Sample {
+        // Request and record one sample at a time. Count its request tick, so
+        // frames passing while IPC is in flight cannot add stable comparisons.
+        if observingTrial { host.deliverTrackWindowEvents() }
+        let tick = display.count
+        let bounds = web.bounds
+        let response = try evaluate("""
+          (() => {
+            const value = \(expression);
+            return JSON.stringify({value, type:typeof window.__md2TrackProbe});
+          })()
+          """, at: stage)
+        let raw = response as? String
+        let envelope = raw.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String: Any]
+        let page = envelope?["value"] as? [String: Any]
+        let visible = page?["visibility"] as? String == "visible" && window.occlusionState.contains(.visible)
+        let coordinator = web.navigationDelegate as? MarkdownPreviewView.Coordinator
+        sampleDetails = "display=\(tick)->\(display.count) geometry=\(bounds) occlusion=\(window.occlusionState.rawValue) DOM=\(String(describing: response))"
+        guard window.isVisible, window.windowNumber == windowNumber, web.window === window, !web.isLoading,
+              window.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber == screenNumber,
+              web.url == pageURL, coordinator?.isLoaded != false,
+              let page, page["token"] as? String == pageToken, page["ready"] as? String == "complete",
+              !observingTrial || stage == .initial || visible,
+              navigation == nil || coordinator?.documentLoader.currentNavigation === navigation,
+              let geometry = page["geometry"] as? [Double], geometry.count == 6,
+              let scrolls = page["scrolls"] as? Int, let downs = page["downs"] as? Int,
+              let frames = page["frames"] as? Int, let stable = page["stable"] as? Int else {
+            throw fail(stage, .pageChanged)
+        }
+        if let input = previewInput {
+            guard coordinator?.viewportIsReady == true, coordinator?.hasContentInFlight == false,
+                  (coordinator?.lastFindQuery ?? "") == (input.findQuery ?? ""),
+                  host.store.text == input.markdown else { throw fail(stage, .pageChanged) }
+        }
+        guard bounds == web.bounds else { throw fail(stage, .hitChanged) }
+        return Sample(geometry: Geometry(dom: geometry, bounds: bounds), scrolls: scrolls,
+                      lastScrollY: page["lastScrollY"] as? Double,
+                      downs: downs, frames: frames, stable: stable,
+                      frameGeometry: page["frameGeometry"] as? [Double] ?? [], display: tick, visible: visible,
+                      proof: page["proof"] as? [String: Any])
+    }
+
+    private func evaluate(_ expression: String, at stage: Stage, world: WKContentWorld = .page) throws -> Any? {
+        var result: Result<Any?, Error>?
+        if world == .page {
+            web.evaluateJavaScript(expression) { value, error in
+                result = error.map(Result.failure) ?? .success(value)
+            }
+        } else {
+            web.evaluateJavaScript(expression, in: nil, in: world) { answer in
+                result = answer.map { $0 as Any? }
+            }
+        }
+        host.spin(until: { result != nil }, timeout: 0.6)
+        switch result {
+        case .success(let value): return value
+        case .failure(let error):
+            sampleDetails += " JavaScript=\(error)"
+            throw fail(stage, .javascript)
+        case nil:
+            sampleDetails += " JavaScript response timed out"
+            throw fail(stage, .javascript)
+        }
+    }
+
+    private func fail(_ stage: Stage, _ cause: Cause) -> Failure {
+        Failure(stage: stage, cause: cause,
+                description: "\(stage.rawValue) failed (\(cause.rawValue)). url=\(String(describing: web.url)) loading=\(web.isLoading) " +
+                "style=\(NSScroller.preferredScrollerStyle.rawValue) point=\(String(describing: lastPoint)) hit=\(lastHit) " +
+                "presses=\(presses) releases=\(releases) interaction=\(String(describing: interaction)) \(sampleDetails) timeline=\(timeline)")
+    }
+
+    private var observerScript: String {
+        """
+        (() => {
+          const geometry = () => [scrollY, document.documentElement.scrollHeight,
+              document.documentElement.clientHeight, innerWidth, document.documentElement.clientWidth, innerHeight];
+          let frames = 0, stable = 0, scrolls = 0, downs = 0, frameGeometry = [], lastFrameTime = 0;
+          let lastDown = null, lastScrollY = null;
+          const events = [];
+          const push = (...event) => {
+            events.push([performance.now(), ...event]);
+            if (events.length > 30) events.shift();
+          };
+          addEventListener('scroll', () => { ++scrolls; lastScrollY = scrollY; push('scroll', scrollY); }, {passive:true});
+          for (const type of ['pointermove', 'pointerdown', 'pointerup']) {
+            addEventListener(type, event => {
+              const detail = [event.clientX, event.clientY, event.target?.nodeName, event.target?.id];
+              if (type === 'pointerdown') { ++downs; lastDown = detail; }
+              push(type, ...detail);
+            }, {passive:true, capture:true});
+          }
+          const frame = (time) => {
+            const next = geometry();
+            stable = next.every((value, i) => value === frameGeometry[i]) ? stable + 1 : 0;
+            frameGeometry = next;
+            lastFrameTime = time;
+            ++frames;
+            requestAnimationFrame(frame);
+          };
+          requestAnimationFrame(frame);
+          let trial = null;
+          const kinds = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'scroll', 'scrollend'];
+          const counts = kinds.map(() => 0), coordinates = [];
+          let invalid = 0;
+          kinds.forEach((kind, index) => addEventListener(kind, event => {
+            if (trial === null) return;
+            if (!event.isTrusted || (index < 5 && (event.button !== 0 || event.defaultPrevented
+                || event.altKey !== (trial === 'option')))
+                || (index > 0 && index < 5 && counts[index - 1] !== 1)
+                || (index >= 5 && counts[0] !== 1)) invalid++;
+            counts[index]++;
+            if (index === 0 || index === 2) coordinates.push(event.clientX, event.clientY);
+            if (trial === 'sealed' && index < 5) event.stopImmediatePropagation();
+          }, {capture: true, passive: true}));
+          const box = element => {
+            const r = element.getBoundingClientRect();
+            return [r.x + scrollX, r.y + scrollY, r.width, r.height];
+          };
+          const proof = () => trial === null ? null : ({
+            events: [...counts], coordinates: [...coordinates], invalid,
+            hidden: getComputedStyle(document.documentElement).scrollbarWidth === 'none',
+            writes: trial === 'witness' ? window.__md2TrackWrites?.() : null,
+            layout: JSON.stringify([document.body.innerText, box(document.body),
+              box(document.querySelector('main') || document.body), devicePixelRatio, visualViewport.scale])
+          });
+          const snapshot = () => ({
+            token: '\(pageToken)', url: location.href, ready: document.readyState, geometry: geometry(),
+            frames, stable, frameGeometry, lastFrameTime, scrolls, lastScrollY, downs, lastDown, events: [...events],
+            visibility: document.visibilityState, proof: proof()
+          });
+          window.__md2TrackProbe = {
+            snapshot, arm: role => { trial = role; return snapshot(); },
+            start: () => { stable = 0; frameGeometry = []; return snapshot(); }
+          };
+          return true;
+        })()
+        """
+    }
+}

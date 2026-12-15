@@ -1,0 +1,430 @@
+import AppKit
+import WebKit
+import XCTest
+
+final class PreviewScrollTrackProbeTests: XCTestCase {
+    override func setUpWithError() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MD2_RUN_GUI_TESTS"] == "1", "Requires AppKit and WebKit")
+    }
+
+    @MainActor func testAuditForgeries() throws {
+        typealias Role = PreviewScrollTrackGroup.Role
+        let visible = "getComputedStyle(document.documentElement).scrollbarWidth !== 'none'"
+        let clickBlock = "addEventListener('click', event => { if (\(visible)) event.stopImmediatePropagation(); }, true);"
+        let hideOverlay = """
+            const style = document.createElement('style');
+            style.textContent = '::-webkit-scrollbar{display:none}';
+            document.head.appendChild(style);
+            """
+        let attacks: [(name: String, role: Role, script: String)] = [
+            ("delegated", .witness, """
+             document.addEventListener('pointerup', () => { if (\(visible)) { fired(); scrollTo(0, 722); } }, true);
+             """),
+            ("earlierWindowListener", .witness, hideOverlay + clickBlock + """
+             addEventListener('pointerup', () => { if (\(visible)) { fired(); scrollTo(0, 722); } }, true);
+             """),
+            ("smoothWrite", .witness, hideOverlay + clickBlock + """
+             addEventListener('pointerup', () => { if (\(visible)) { fired(); scrollTo({top: 722, behavior: 'smooth'}); } }, true);
+             """),
+            ("independentTimer", .witness, """
+             let scheduled = false;
+             addEventListener('scroll', () => {
+               if (!scheduled && scrollY === 152) {
+                 scheduled = true;
+                 fault.wake = performance.now();
+                 setTimeout(() => { if (\(visible)) { fired(); scrollTo(0, 722); } }, 340);
+               }
+             }, true);
+             """),
+            ("cachedScroll", .witness, """
+             const cached = window.scrollTo.bind(window);
+             addEventListener('pointerup', event => { if (!event.altKey && \(visible)) { fired(); cached(0, 722); } }, true);
+             """),
+            ("scrollTopSetter", .witness, """
+             addEventListener('pointerup', event => {
+               if (!event.altKey && \(visible)) { fired(); document.scrollingElement.scrollTop = 722; }
+             }, true);
+             """),
+            ("skipsWitnessAndOption", .ordinary, """
+             addEventListener('pointerup', event => {
+               if (!window.__md2TrackWrites && !event.altKey && \(visible)) { fired(); scrollTo(0, 722); }
+             }, true);
+             """),
+            ("erasesScript", .ordinary, """
+             addEventListener('pointerup', event => {
+               if (!window.__md2TrackWrites && !event.altKey && \(visible)) { fired(); scrollTo(0, 722); }
+             }, true);
+             document.currentScript.textContent = 'requestAnimationFrame = () => 0;';
+             """)
+        ]
+        let setup = Self.stoppedScript + """
+            window.fault = {wake: null, down: null, fired: null};
+            function fired() { fault.fired = performance.now(); }
+            addEventListener('pointerdown', () => { fault.down = performance.now(); }, true);
+            """
+        for attack in attacks {
+            for role in Role.allCases {
+                let trial = PreviewScrollTrackGroup.Trial(role: role, input: .stopped, observingFault: true)
+                try withPage(script: setup + attack.script, hidesTrack: false, trial: trial) { probe, web, loaded in
+                    let failure = try XCTUnwrap(captureFailure {
+                        _ = try probe.measure(try XCTUnwrap(loaded), from: 160, past: 170, reposition: true)
+                    })
+                    assertOnePress(probe, web: web)
+                    XCTAssertEqual(failure.stage, .click, failure.description)
+                    if role == attack.role {
+                        let required: PreviewScrollTrackProbe.Cause = role == .witness ? .bodyPointerDown : .trackUnproven
+                        XCTAssertEqual(failure.cause, required, failure.description)
+                        try assertFixture("fault.down !== null && fault.fired !== null && fault.down <= fault.fired", in: web)
+                        if attack.name == "independentTimer" {
+                            try assertFixture("fault.wake !== null && fault.wake < fault.down", in: web)
+                        }
+                        if attack.name == "erasesScript" {
+                            try assertFixture("document.scripts[0].textContent === 'requestAnimationFrame = () => 0;'", in: web)
+                        }
+                        print("Scroll fault \(attack.name) rejected at \(failure.stage.rawValue)/\(failure.cause.rawValue), \(role.rawValue) down/up=1/1")
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor private func captureFailure(_ run: () throws -> Void) rethrows -> PreviewScrollTrackProbe.Failure? {
+        do { try run(); return nil }
+        catch let failure as PreviewScrollTrackProbe.Failure { return failure }
+    }
+
+    @MainActor func testPositioningCannotPassWithoutMatchingGeometry() throws {
+        try withPage(script: "scrollTo = () => {}; requestAnimationFrame = () => 0;", hidesTrack: true) { probe, web in
+            try expectFailure(.initial, .timeout, from: probe)
+            XCTAssertEqual(web.presses, 0)
+        }
+    }
+
+    @MainActor func testWakeRequiresNewScrollAndExpectedPosition() throws {
+        try withPage(script: "scrollBy = () => {}; requestAnimationFrame = () => 0;", hidesTrack: true) { probe, web in
+            try expectFailure(.wake, .timeout, from: probe)
+            XCTAssertEqual(web.presses, 0)
+        }
+    }
+
+    @MainActor func testSingleClickMustAdvance() throws {
+        try withPage(script: "requestAnimationFrame = () => 0;", hidesTrack: true) { probe, web in
+            try expectFailure(.click, .timeout, from: probe)
+            XCTAssertEqual(web.presses, 1)
+        }
+    }
+
+    @MainActor func testBodyButtonCannotProveNativeScrollEvenWhenItAdvances() throws {
+        try withPage(script: """
+            requestAnimationFrame = () => 0;
+            document.querySelector('button').addEventListener('pointerdown', () => scrollTo(0,600));
+            """, hidesTrack: true) { probe, web in
+            try expectFailure(.click, .bodyPointerDown, from: probe, details: "BUTTON")
+            XCTAssertEqual(web.presses, 1)
+        }
+    }
+
+    @MainActor func testHoverCannotUseReplacedHit() throws {
+        try withPage(script: "requestAnimationFrame = () => 0;", hidesTrack: true) { probe, web in
+            web.onHover = {
+                guard let parent = web.superview else { return }
+                parent.addSubview(NSView(frame: web.frame), positioned: .above, relativeTo: web)
+            }
+            try expectFailure(.hover, .hitChanged, from: probe)
+            XCTAssertEqual(web.presses, 0)
+        }
+    }
+
+    @MainActor func testDelegatedBodyAndMainCannotProveTrack() throws {
+        for target in ["BODY", "MAIN"] {
+            try withPage(script: """
+                requestAnimationFrame = () => 0;
+                window.fault = {down: '', up: '', scheduled: false, fired: false};
+                addEventListener('pointerdown', event => { fault.down = event.target.tagName; }, true);
+                document.addEventListener('pointerup', event => {
+                  fault.up = event.target.tagName;
+                  fault.scheduled = true;
+                  setTimeout(() => { fault.fired = true; scrollTo(0,235); }, 15);
+                }, true);
+                """, hidesTrack: true, target: target) { probe, web in
+                try expectFailure(.click, .bodyPointerDown, from: probe, details: target)
+                try assertFixture("fault.down === '\(target)' && fault.up === '\(target)' && fault.scheduled && fault.fired", in: web)
+                let evidence = try XCTUnwrap(probe.interaction)
+                XCTAssertGreaterThan(evidence.downsAfter, evidence.downsBefore)
+                XCTAssertEqual(evidence.position, 235)
+                assertOnePress(probe, web: web)
+            }
+        }
+    }
+
+    @MainActor func testUnobservedDownCannotProveTrack() throws {
+        try withPage(script: """
+            requestAnimationFrame = () => 0;
+            window.fault = {down: '', stopped: false, up: false, fired: false};
+            addEventListener('pointerdown', event => { fault.down = event.target.tagName; }, true);
+            addEventListener('pointerdown', event => {
+              fault.stopped = true;
+              event.stopImmediatePropagation();
+            }, true);
+            document.addEventListener('pointerup', () => {
+              fault.up = true;
+              setTimeout(() => { fault.fired = true; scrollTo(0,235); }, 15);
+            }, true);
+            """, hidesTrack: true, target: "MAIN") { probe, web in
+            try expectFailure(.click, .trackUnproven, from: probe)
+            try assertFixture("fault.down === 'MAIN' && fault.stopped && fault.up && fault.fired", in: web)
+            let evidence = try XCTUnwrap(probe.interaction)
+            XCTAssertEqual(evidence.downsAfter, evidence.downsBefore)
+            XCTAssertEqual(evidence.position, 235)
+            assertOnePress(probe, web: web)
+        }
+    }
+
+    @MainActor func testCoincidentScrollCannotProveTrack() throws {
+        try withPage(script: """
+            requestAnimationFrame = () => 0;
+            window.fault = {wake: null, down: null, timer: null, stopped: false};
+            addEventListener('scroll', () => {
+              if (Math.abs(scrollY - 152) > 1 || fault.wake !== null) return;
+              fault.wake = performance.now();
+              setTimeout(() => {
+                fault.timer = performance.now();
+                scrollTo(0,235);
+              }, 340);
+            }, {passive: true});
+            addEventListener('pointerdown', () => { fault.down = performance.now(); }, true);
+            addEventListener('pointerdown', event => {
+              fault.stopped = true;
+              event.stopImmediatePropagation();
+            }, true);
+            """, hidesTrack: true, target: "MAIN") { probe, web in
+            try expectFailure(.click, .trackUnproven, from: probe)
+            try assertFixture("fault.stopped && fault.wake !== null && fault.wake < fault.down && fault.down < fault.timer", in: web)
+            let evidence = try XCTUnwrap(probe.interaction)
+            XCTAssertEqual(evidence.downsAfter, evidence.downsBefore)
+            XCTAssertEqual(evidence.position, 235)
+            assertOnePress(probe, web: web)
+        }
+    }
+
+    static let stoppedScript = "requestAnimationFrame = () => 0;"
+    static let geometryChangeScript = """
+            const nextFrame = requestAnimationFrame.bind(window);
+            const cancelFrame = cancelAnimationFrame.bind(window);
+            window.fixtureFrames = {count: 0, beforeHover: 0, stoppedAt: 0, stableBeforeChange: 0, height: 0};
+            const pendingFrames = new Set();
+            let run = true;
+            requestAnimationFrame = callback => {
+              if (!run) return 0;
+              const id = nextFrame(timestamp => {
+                pendingFrames.delete(id);
+                if (run) {
+                  fixtureFrames.count++;
+                  callback(timestamp);
+                }
+              });
+              pendingFrames.add(id);
+              return id;
+            };
+            window.stopAfterNewFrames = () => {
+              fixtureFrames.beforeHover = fixtureFrames.count;
+              let remaining = 5;
+              const change = () => {
+                if (--remaining > 0) { nextFrame(change); return; }
+                fixtureFrames.stableBeforeChange = window.__md2TrackProbe.snapshot().stable;
+                document.body.style.height = '6200px';
+                fixtureFrames.height = document.documentElement.scrollHeight;
+                run = false;
+                pendingFrames.forEach(id => cancelFrame(id));
+                pendingFrames.clear();
+                fixtureFrames.stoppedAt = fixtureFrames.count;
+              };
+              nextFrame(change);
+            };
+            """
+
+    @MainActor func testDisplaySamplesReestablishGeometryAfterWebFramesStop() throws {
+        try PreviewScrollTrackGroup.verify(.geometryChange) { trial in
+            try withPage(script: Self.geometryChangeScript, hidesTrack: false, trial: trial) { probe, web, trial in
+                web.onHover = { web.evaluateJavaScript("window.stopAfterNewFrames()") }
+                let sample = try probe.measure(try XCTUnwrap(trial), from: 160, past: 170, reposition: true)
+                let result = try XCTUnwrap(probe.interaction)
+                XCTAssertEqual(result.clock, .display)
+                XCTAssertEqual(result.height, 6200)
+                XCTAssertGreaterThan(result.hoverStarts, 1)
+                XCTAssertGreaterThan(result.webFrames, 0)
+                XCTAssertGreaterThanOrEqual(result.hoverDisplayTicks, 16)
+                XCTAssertGreaterThanOrEqual(result.stableComparisons, 3)
+                let host = try XCTUnwrap(web.fixtureHost)
+                let frames = try XCTUnwrap(host.js("window.fixtureFrames", web) as? [String: Int])
+                print("Scroll fixture frame evidence: \(frames)")
+                let beforeHover = try XCTUnwrap(frames["beforeHover"])
+                let stoppedAt = try XCTUnwrap(frames["stoppedAt"])
+                XCTAssertGreaterThan(beforeHover, 0)
+                XCTAssertGreaterThan(stoppedAt, beforeHover)
+                XCTAssertGreaterThanOrEqual(try XCTUnwrap(frames["stableBeforeChange"]), 3)
+                XCTAssertEqual(frames["height"], 6200)
+                XCTAssertEqual(frames["count"], stoppedAt)
+                return checkMeasuredClick(sample, trial: try XCTUnwrap(trial), probe: probe, web: web)
+            }
+        }
+    }
+
+    @MainActor func testNativeTrackAdvancesWithWebFramesEnabled() throws {
+        try PreviewScrollTrackGroup.verify(.normal) { trial in
+            try withPage(script: "", hidesTrack: false, trial: trial) { probe, web, trial in
+                let trial = try XCTUnwrap(trial)
+                let sample = try probe.measure(trial, from: 160, past: 170, reposition: true)
+                let result = try XCTUnwrap(probe.interaction)
+                XCTAssertGreaterThan(result.webFrames, 0)
+                XCTAssertEqual(result.clock, .web)
+                XCTAssertGreaterThanOrEqual(result.hoverWebFrames, 16)
+                XCTAssertGreaterThanOrEqual(result.stableComparisons, 3)
+                return checkMeasuredClick(sample, trial: trial, probe: probe, web: web)
+            }
+        }
+    }
+
+    @MainActor func testNativeTrackAdvancesWithoutWebFrames() throws {
+        try PreviewScrollTrackGroup.verify(.stopped) { trial in
+            try withPage(script: Self.stoppedScript, hidesTrack: false, trial: trial) { probe, web, trial in
+                let trial = try XCTUnwrap(trial)
+                let sample = try probe.measure(trial, from: 160, past: 170, reposition: true)
+                let result = try XCTUnwrap(probe.interaction)
+                XCTAssertEqual(result.clock, .display)
+                XCTAssertEqual(result.webFrames, 0)
+                XCTAssertGreaterThanOrEqual(result.hoverDisplayTicks, 16)
+                XCTAssertGreaterThanOrEqual(result.stableComparisons, 3)
+                return checkMeasuredClick(sample, trial: trial, probe: probe, web: web)
+            }
+        }
+    }
+
+    @MainActor private func checkMeasuredClick(_ sample: PreviewScrollTrackGroup.Sample,
+                                               trial: PreviewScrollTrackGroup.Trial,
+                                               probe: PreviewScrollTrackProbe, web: FixtureWebView)
+        -> PreviewScrollTrackGroup.Sample {
+        if trial.role != .hidden, let evidence = probe.interaction {
+            XCTAssertGreaterThan(evidence.position, 170)
+            XCTAssertGreaterThan(evidence.scrollsAfter, evidence.scrollsBefore)
+        }
+        assertOnePress(probe, web: web)
+        return sample
+    }
+
+    @MainActor private func assertFixture(_ expression: String, in web: FixtureWebView) throws {
+        guard let host = web.fixtureHost else { return XCTFail("Missing fixture host") }
+        let observed = try host.js(expression, web) as? Bool
+        XCTAssertEqual(observed, true, expression)
+    }
+
+    @MainActor private func assertOnePress(_ probe: PreviewScrollTrackProbe, web: FixtureWebView) {
+        XCTAssertEqual(probe.presses, 1)
+        XCTAssertEqual(probe.releases, 1)
+        XCTAssertEqual(web.presses, 1)
+        XCTAssertEqual(web.releases, 1)
+    }
+
+    @MainActor private func expectFailure(_ stage: PreviewScrollTrackProbe.Stage, _ cause: PreviewScrollTrackProbe.Cause,
+                                          from probe: PreviewScrollTrackProbe, details: String = "") throws {
+        do {
+            try probe.verify(from: 160, past: 170, reposition: true)
+            XCTFail("Expected failure in \(stage)")
+        } catch let error as PreviewScrollTrackProbe.Failure {
+            XCTAssertEqual(error.stage, stage, error.description)
+            XCTAssertEqual(error.cause, cause, error.description)
+            if !details.isEmpty { XCTAssertTrue(error.description.contains(details), error.description) }
+        }
+    }
+
+    @MainActor private func withPage(
+        script: String, hidesTrack: Bool, target: String? = nil,
+        body: (PreviewScrollTrackProbe, FixtureWebView) throws -> Void
+    ) throws {
+        try withPage(script: script, hidesTrack: hidesTrack, target: target, trial: nil) { probe, web, _ in
+            try body(probe, web)
+        }
+    }
+
+    @MainActor private func withPage<Result>(
+        script: String, hidesTrack: Bool, target: String? = nil, trial: PreviewScrollTrackGroup.Trial?,
+        body: (PreviewScrollTrackProbe, FixtureWebView, PreviewScrollTrackGroup.Trial?) throws -> Result
+    ) throws -> Result {
+        let rect = NSRect(x: 100, y: 100, width: 720, height: 610)
+        let window = NSPanel(contentRect: rect, styleMask: [.nonactivatingPanel, .borderless],
+                             backing: .buffered, defer: false)
+        window.ignoresMouseEvents = true
+        window.hasShadow = false
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        let host = InteractionTestWindow(window: window)
+        defer {
+            window.orderOut(nil)
+            UserDefaults(suiteName: host.suite)?.removePersistentDomain(forName: host.suite)
+        }
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        var trial = trial
+        trial?.loadedFixtureSource = script
+        if trial?.role == .witness {
+            config.userContentController.addUserScript(WKUserScript(source: PreviewScrollTrackGroup.writeObserver,
+                injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
+        }
+        let root = NSView(frame: NSRect(origin: .zero, size: rect.size))
+        let web = FixtureWebView(frame: root.bounds, configuration: config)
+        web.fixtureHost = host
+        root.addSubview(web)
+        window.contentView = root
+        // A fully transparent layer was eligible for 30 Hz throttling after
+        // earlier samples. Retain minimal drawing while ignoring system input.
+        root.wantsLayer = true
+        root.superview?.wantsLayer = true
+        root.superview?.layer?.opacity = 0.015
+        root.layer?.opacity = 1
+        window.orderFrontRegardless()
+        host.deliverTrackWindowEvents()
+        let trackCSS = hidesTrack ? "::-webkit-scrollbar {display:none}" : ""
+        let content: String
+        switch target {
+        case "BODY": content = ""
+        case "MAIN": content = "<main>Scrollable main</main>"
+        default: content = hidesTrack ? "<button id='body-button'>Body button</button>" : "Scrollable content"
+        }
+        web.loadHTMLString("""
+            <!doctype html><html><style>
+            body{margin:0;height:6000px} \(trackCSS)
+            main{height:100%}
+            button{position:fixed;inset:0;width:100%;height:100%;opacity:0.01}
+            </style><body id="md2-scroll-fixture">
+            \(content)
+            <script>\(script)</script></html>
+            """, baseURL: nil)
+        try host.waitForPage("document.readyState === 'complete' && document.body.id === 'md2-scroll-fixture' && document.documentElement.clientHeight === 610",
+                             in: web, context: "isolated scroll fixture", requireLoaded: false)
+        return try body(PreviewScrollTrackProbe(host: host, web: web), web, trial)
+    }
+
+    private final class FixtureWebView: WKWebView {
+        var presses = 0
+        var releases = 0
+        var onHover: (() -> Void)?
+        weak var fixtureHost: InteractionTestWindow?
+
+        override func mouseMoved(with event: NSEvent) {
+            super.mouseMoved(with: event)
+            let action = onHover
+            onHover = nil
+            action?()
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            presses += 1
+            super.mouseDown(with: event)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            releases += 1
+            super.mouseUp(with: event)
+        }
+    }
+}

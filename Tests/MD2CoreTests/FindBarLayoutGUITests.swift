@@ -111,59 +111,72 @@ final class FindBarLayoutGUITests: XCTestCase {
     }
 
     @MainActor func testPreviewFindLeavesTheHeadingMatchAndScrollbarAccessibleAt980Points() throws {
-        let filler = String(repeating: "Filler paragraph.\n\n", count: 65)
         for mode in [EditorMode.read, .split] {
-            for isLong in [false, true] {
-                let h = InteractionTestWindow()
-                defer { h.close() }
-                h.settings.newDocumentMode = mode
-                h.window.appearance = NSAppearance(named: mode == .read ? .aqua : .darkAqua)
-                h.store.text = isLong
-                    ? filler + "# Middle section\n\nNeedle in this section.\n\n" + filler
-                    : "# Needle in the heading\n\nFirst line below it."
-                h.host(ContentView(document: h.store, settings: h.settings, onOpen: {}), width: 980)
-                let web = try XCTUnwrap(h.descendants(WKWebView.self).first)
-                try h.waitForPage("document.querySelector('h1')?.nextElementSibling?.tagName === 'P'",
-                                  in: web, context: "fixture loaded")
-                let show = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: h.window.windowNumber,
-                    context: nil, characters: "f", charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 3))
-                XCTAssertTrue(web.performKeyEquivalent(with: show))
-                h.spin(until: { h.queryField != nil })
-                try h.enterQuery("Needle")
-                let visible = """
-                    (() => {
-                        const heading = document.querySelector('main h1');
-                        const current = Array.from(CSS.highlights.get('md2-find-current') || [])[0];
-                        return !!current && [heading, heading.nextElementSibling, current].every(element => {
-                            const r = element.getBoundingClientRect();
-                            return r.height > 0 && r.top >= 0 && r.bottom <= innerHeight;
-                        });
-                    })()
-                    """
-                try h.waitForPage(visible, in: web, context: "visible heading, first line and hit in \(mode), long=\(isLong)")
-                var responder: NSResponder? = h.queryField
-                while let current = responder, !(current is NativeFindPaneOwner) { responder = current.nextResponder }
-                XCTAssertEqual((responder as? NativeFindPaneOwner)?.findPane, .preview)
-                let bar = try XCTUnwrap((responder as? NSViewController)?.view)
-                let viewport = web.convert(web.bounds, to: nil)
-                let findBounds = bar.convert(bar.bounds, to: nil)
-                XCTAssertGreaterThan(findBounds.height, 20)
-                XCTAssertGreaterThanOrEqual(findBounds.minY, viewport.maxY - 0.5,
-                    "Find covers the WebKit viewport in \(mode): \(findBounds) vs \(viewport)")
-                let root = try XCTUnwrap(h.window.contentView)
-                for y in [viewport.minY + 2, viewport.midY, viewport.maxY - 2] {
-                    let edge = NSPoint(x: viewport.maxX - 2, y: y)
-                    let hit = try XCTUnwrap(root.hitTest(root.convert(edge, from: nil)))
-                    XCTAssertTrue(hit === web || hit.isDescendant(of: web),
-                                  "preview scrollbar lane hits \(hit) instead of WebKit in \(mode)")
-                }
-                let isDark = try XCTUnwrap(try h.js("matchMedia('(prefers-color-scheme: dark)').matches", web) as? Bool)
-                XCTAssertEqual(isDark, mode == .split)
-                try verifyPaintedMatch(in: web, h, expectedRGB: isDark ? [255, 189, 92] : [255, 172, 66], name: "preview-find-\(mode.rawValue)-\(isLong ? "middle" : "first-line")")
-                if isLong { try scrollViaTrack(in: web, h) }
+            _ = try checkPreviewFind(mode, trial: nil)
+            try PreviewScrollTrackGroup.verify(mode == .read ? .findRead : .findSplit) { trial in
+                let sample = try checkPreviewFind(mode, trial: trial)
+                return try XCTUnwrap(sample)
             }
         }
+    }
+
+    @MainActor private func checkPreviewFind(_ mode: EditorMode, trial: PreviewScrollTrackGroup.Trial?) throws
+        -> PreviewScrollTrackGroup.Sample? {
+        let isLong = trial != nil
+        let filler = String(repeating: "Filler paragraph.\n\n", count: 65)
+        let h = InteractionTestWindow()
+        defer { h.close() }
+        h.settings.newDocumentMode = mode
+        h.window.appearance = NSAppearance(named: mode == .read ? .aqua : .darkAqua)
+        h.store.text = isLong
+            ? filler + "# Middle section\n\nNeedle in this section.\n\n" + filler
+            : "# Needle in the heading\n\nFirst line below it."
+        h.host(ContentView(document: h.store, settings: h.settings, onOpen: {}), width: 980)
+        let web = try XCTUnwrap(h.descendants(WKWebView.self).first)
+        try h.waitForPage("document.querySelector('h1')?.nextElementSibling?.tagName === 'P'",
+                          in: web, context: "fixture loaded")
+        let show = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: h.window.windowNumber,
+            context: nil, characters: "f", charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 3))
+        XCTAssertTrue(web.performKeyEquivalent(with: show))
+        h.spin(until: { h.queryField != nil })
+        try h.enterQuery("Needle")
+        let visible = """
+            (() => {
+                const heading = document.querySelector('main h1');
+                const current = Array.from(CSS.highlights.get('md2-find-current') || [])[0];
+                return !!current && [heading, heading.nextElementSibling, current].every(element => {
+                    const r = element.getBoundingClientRect();
+                    return r.height > 0 && r.top >= 0 && r.bottom <= innerHeight;
+                });
+            })()
+            """
+        try h.waitForPage(visible, in: web, context: "visible heading, first line and hit in \(mode), long=\(isLong)")
+        var responder: NSResponder? = h.queryField
+        while let current = responder, !(current is NativeFindPaneOwner) { responder = current.nextResponder }
+        XCTAssertEqual((responder as? NativeFindPaneOwner)?.findPane, .preview)
+        let bar = try XCTUnwrap((responder as? NSViewController)?.view)
+        let viewport = web.convert(web.bounds, to: nil)
+        let findBounds = bar.convert(bar.bounds, to: nil)
+        XCTAssertGreaterThan(findBounds.height, 20)
+        XCTAssertGreaterThanOrEqual(findBounds.minY, viewport.maxY - 0.5,
+            "Find covers the WebKit viewport in \(mode): \(findBounds) vs \(viewport)")
+        let root = try XCTUnwrap(h.window.contentView)
+        for y in [viewport.minY + 2, viewport.midY, viewport.maxY - 2] {
+            let edge = NSPoint(x: viewport.maxX - 2, y: y)
+            let hit = try XCTUnwrap(root.hitTest(root.convert(edge, from: nil)))
+            XCTAssertTrue(hit === web || hit.isDescendant(of: web),
+                          "preview scrollbar lane hits \(hit) instead of WebKit in \(mode)")
+        }
+        let isDark = try XCTUnwrap(try h.js("matchMedia('(prefers-color-scheme: dark)').matches", web) as? Bool)
+        XCTAssertEqual(isDark, mode == .split)
+        try verifyPaintedMatch(in: web, h, expectedRGB: isDark ? [255, 189, 92] : [255, 172, 66], name: "preview-find-\(mode.rawValue)-\(isLong ? "middle" : "first-line")")
+        guard let trial else { return nil }
+        let foundAt = try XCTUnwrap(try h.js("scrollY", web) as? Double)
+        XCTAssertGreaterThan(foundAt, 0, "Find must reach the middle of the document")
+        let sample = try h.measurePreviewScrollTrack(trial, in: web, from: foundAt, past: foundAt + 10)
+        XCTAssertNotNil(h.queryField)
+        return sample
     }
 
     /// AppKit can cache an earlier frame of WebKit's remote layer even after a
@@ -224,15 +237,6 @@ final class FindBarLayoutGUITests: XCTestCase {
             }
         }
         return (frame, matching.count)
-    }
-
-    @MainActor private func scrollViaTrack(in web: WKWebView, _ h: InteractionTestWindow) throws {
-        let foundAt = try XCTUnwrap(try h.js("scrollY", web) as? Double)
-        XCTAssertGreaterThan(foundAt, 0, "Find must reach the middle of the document")
-        try h.clickPreviewScrollTrack(in: web)
-        try h.waitForPage("scrollY > \(foundAt + 10)", in: web,
-                          context: "native track click advances scrollbar past \(foundAt)")
-        XCTAssertNotNil(h.queryField)
     }
 
     @MainActor

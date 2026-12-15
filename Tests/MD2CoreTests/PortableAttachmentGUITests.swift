@@ -13,77 +13,80 @@ final class PortableAttachmentGUITests: XCTestCase {
 
     @MainActor
     func testNativeFilePasteUsesCopyDefaultAndExplicitLinkWithUndo() throws {
-        let saved = preservePasteboard()
-        defer { restorePasteboard(saved) }
-        for handling in [ImageFileHandling.copy, .link] {
-            let harness = try AttachmentWindow(handling: handling)
-            defer { harness.close() }
-            NSPasteboard.general.clearContents()
-            XCTAssertTrue(NSPasteboard.general.writeObjects([harness.imageURL as NSURL]))
-            let editor = try XCTUnwrap(harness.store.editorSession.textView as? MarkdownSourceTextView)
-            XCTAssertTrue(harness.window.makeFirstResponder(editor))
-            editor.setSelectedRange(NSRange(location: 4, length: 0))
-            editor.paste(nil)
-            try harness.waitUntil { harness.store.text != "text" && !harness.store.isWorkingOnAttachments }
-            let inserted = harness.store.text
-            XCTAssertTrue(inserted.hasPrefix("text!["))
-            if handling == .copy {
-                XCTAssertTrue(inserted.contains("(assets/"))
-                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: harness.documentDirectory.appendingPathComponent("assets").path).count, 1)
-            } else {
-                XCTAssertTrue(inserted.contains(ImageAttachmentManager.markdownLinkPath(harness.imageURL.path)))
-                XCTAssertFalse(FileManager.default.fileExists(atPath: harness.documentDirectory.appendingPathComponent("assets").path))
+        try NativeTestClipboard.run(#function) { scope, live in
+            for handling in [ImageFileHandling.copy, .link] {
+                let harness = try AttachmentWindow(handling: handling)
+                defer { harness.close() }
+                try scope.replace(with: ClipboardRecipe.appKit(live, allowing: NativeTestClipboard.fileTypes) {
+                    NativeTestClipboard.writeFileURL(harness.imageURL, to: $0)
+                })
+                let editor = try XCTUnwrap(harness.store.editorSession.textView as? MarkdownSourceTextView)
+                XCTAssertTrue(harness.window.makeFirstResponder(editor))
+                editor.setSelectedRange(NSRange(location: 4, length: 0))
+                let inserted = try scope.consume {
+                    editor.paste(nil)
+                    try harness.waitUntil { harness.store.text != "text" && !harness.store.isWorkingOnAttachments }
+                    return harness.store.text
+                } verify: { inserted in
+                    let hasImage = inserted.hasPrefix("text![")
+                    let assets = harness.documentDirectory.appendingPathComponent("assets")
+                    XCTAssertTrue(hasImage)
+                    if handling == .copy {
+                        let usesAssets = inserted.contains("(assets/")
+                        XCTAssertTrue(usesAssets)
+                        let count = try FileManager.default.contentsOfDirectory(atPath: assets.path).count
+                        XCTAssertEqual(count, 1)
+                        return hasImage && usesAssets && count == 1
+                    }
+                    let linksToImage = inserted.contains(ImageAttachmentManager.markdownLinkPath(harness.imageURL.path))
+                    let hasAssets = FileManager.default.fileExists(atPath: assets.path)
+                    XCTAssertTrue(linksToImage)
+                    XCTAssertFalse(hasAssets)
+                    return hasImage && linksToImage && !hasAssets
+                }
+                harness.store.undoManager.undo()
+                try harness.waitUntil { harness.store.text == "text" }
+                harness.store.undoManager.redo()
+                try harness.waitUntil { harness.store.text == inserted }
             }
-            harness.store.undoManager.undo()
-            try harness.waitUntil { harness.store.text == "text" }
-            harness.store.undoManager.redo()
-            try harness.waitUntil { harness.store.text == inserted }
         }
     }
 
     @MainActor
     func testNativeBitmapPasteAndCollectionUseRetainedEditorUndo() throws {
-        let saved = preservePasteboard()
-        defer { restorePasteboard(saved) }
-        let harness = try AttachmentWindow(handling: .link)
-        defer { harness.close() }
-        NSPasteboard.general.clearContents()
-        XCTAssertTrue(NSPasteboard.general.setData(try Data(contentsOf: harness.imageURL), forType: .png))
-        let editor = try XCTUnwrap(harness.store.editorSession.textView as? MarkdownSourceTextView)
-        editor.setSelectedRange(NSRange(location: 4, length: 0))
-        editor.paste(nil)
-        try harness.waitUntil { harness.store.text.contains("(assets/") && !harness.store.isWorkingOnAttachments }
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: harness.documentDirectory.appendingPathComponent("assets").path).count, 1)
-        harness.store.undoManager.undo()
-        try harness.waitUntil { harness.store.text == "text" }
-        editor.setSelectedRange(NSRange(location: 4, length: 0))
-        let original = "text\n" + ImageAttachmentManager.directImageReference(forFile: harness.imageURL)
-        editor.insertText("\n" + ImageAttachmentManager.directImageReference(forFile: harness.imageURL), replacementRange: NSRange(location: 4, length: 0))
-        try harness.waitUntil { harness.store.text == original }
-        Task { await harness.store.collectLocalImages(folder: "assets") }
-        try harness.waitUntil { harness.store.alert != nil && !harness.store.isWorkingOnAttachments }
-        XCTAssertTrue(harness.store.text.contains("(assets/"))
-        harness.store.alert = nil
-        harness.store.undoManager.undo()
-        try harness.waitUntil { harness.store.text == original }
+        try NativeTestClipboard.run(#function) { scope, live in
+            let harness = try AttachmentWindow(handling: .link)
+            defer { harness.close() }
+            let bytes = try Data(contentsOf: harness.imageURL)
+            try scope.replace(with: ClipboardRecipe.appKit(live, allowing: NativeTestClipboard.pngTypes) {
+                $0.setData(bytes, forType: .png)
+            })
+            let editor = try XCTUnwrap(harness.store.editorSession.textView as? MarkdownSourceTextView)
+            editor.setSelectedRange(NSRange(location: 4, length: 0))
+            try scope.consume {
+                editor.paste(nil)
+                try harness.waitUntil { harness.store.text.contains("(assets/") && !harness.store.isWorkingOnAttachments }
+            } verify: { _ in
+                let assets = harness.documentDirectory.appendingPathComponent("assets")
+                let count = try FileManager.default.contentsOfDirectory(atPath: assets.path).count
+                XCTAssertEqual(count, 1)
+                return count == 1
+            }
+            harness.store.undoManager.undo()
+            try harness.waitUntil { harness.store.text == "text" }
+            editor.setSelectedRange(NSRange(location: 4, length: 0))
+            let original = "text\n" + ImageAttachmentManager.directImageReference(forFile: harness.imageURL)
+            editor.insertText("\n" + ImageAttachmentManager.directImageReference(forFile: harness.imageURL), replacementRange: NSRange(location: 4, length: 0))
+            try harness.waitUntil { harness.store.text == original }
+            Task { await harness.store.collectLocalImages(folder: "assets") }
+            try harness.waitUntil { harness.store.alert != nil && !harness.store.isWorkingOnAttachments }
+            XCTAssertTrue(harness.store.text.contains("(assets/"))
+            harness.store.alert = nil
+            harness.store.undoManager.undo()
+            try harness.waitUntil { harness.store.text == original }
+        }
     }
 
-    @MainActor
-    private func preservePasteboard() -> [[(NSPasteboard.PasteboardType, Data)]] {
-        NSPasteboard.general.pasteboardItems?.map { item in
-            item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
-        } ?? []
-    }
-
-    @MainActor
-    private func restorePasteboard(_ saved: [[(NSPasteboard.PasteboardType, Data)]]) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.writeObjects(saved.map { entries in
-            let item = NSPasteboardItem()
-            for (type, data) in entries { item.setData(data, forType: type) }
-            return item
-        })
-    }
 }
 
 @MainActor

@@ -22,6 +22,15 @@ final class DocumentCopyFileReference: @unchecked Sendable, Equatable {
 
     deinit { Darwin.close(descriptor) }
 
+    func duplicateHandle() throws -> FileHandle {
+        while true {
+            let copy = fcntl(descriptor, F_DUPFD_CLOEXEC, 0)
+            if copy >= 0 { return FileHandle(fileDescriptor: copy, closeOnDealloc: true) }
+            let code = errno
+            if code != EINTR { throw DocumentFileAccessError.system(code) }
+        }
+    }
+
     // Atomic replacement can preserve the previous file's creation time.
     var birthTime: (second: Int, nanosecond: Int) {
         var info = stat()
@@ -36,91 +45,107 @@ final class DocumentCopyFileReference: @unchecked Sendable, Equatable {
     static func open(at url: URL, matching expected: DocumentCopyFileIdentity? = nil,
                      noFollowAncestors: Bool = false) throws -> DocumentCopyFileReference {
         let noFollow = noFollowAncestors ? O_NOFOLLOW_ANY : O_NOFOLLOW
-        let descriptor = Darwin.open(url.path, O_RDONLY | noFollow | O_NONBLOCK | O_CLOEXEC)
-        return try adopting(descriptor, matching: expected)
+        return try adopting(matching: expected) {
+            Darwin.open(url.path, O_RDONLY | noFollow | O_NONBLOCK | O_CLOEXEC)
+        }
     }
 
     static func open(at directory: Int32, name: String, matching expected: DocumentCopyFileIdentity) throws -> DocumentCopyFileReference {
-        let descriptor = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        return try adopting(descriptor, matching: expected)
+        try adopting(matching: expected) {
+            openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
     }
 
-    private static func adopting(_ descriptor: Int32, matching expected: DocumentCopyFileIdentity?) throws -> DocumentCopyFileReference {
-        guard descriptor >= 0 else { throw DocumentCopyOpenError.unavailable }
-        var info = stat()
-        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
-              expected == nil || DocumentCopyFileIdentity(info) == expected else {
+    private static func adopting(matching expected: DocumentCopyFileIdentity?,
+                                 openDescriptor: () -> Int32) throws -> DocumentCopyFileReference {
+        var descriptor = openDescriptor()
+        while descriptor < 0, errno == EINTR { descriptor = openDescriptor() }
+        guard descriptor >= 0 else { throw DocumentFileAccessError.system(errno) }
+        do {
+            let info = try DocumentStableRead.fileInfo(descriptor)
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+                  expected == nil || DocumentCopyFileIdentity(info) == expected else {
+                throw DocumentFileAccessError.identityChanged
+            }
+            return DocumentCopyFileReference(descriptor: descriptor, information: info)
+        } catch {
             Darwin.close(descriptor)
-            throw DocumentCopyOpenError.changed
+            throw error
         }
-        return DocumentCopyFileReference(descriptor: descriptor, information: info)
     }
 
     /// Refuse redirection, aliases and disappeared files. This is a gate, not a
     /// claim of filesystem CAS against arbitrary concurrent renames.
     func validate(at url: URL) throws {
-        var entry = stat()
-        var opened = stat()
-        guard lstat(url.path, &entry) == 0, fstat(descriptor, &opened) == 0 else {
-            throw DocumentCopyOpenError.unavailable
-        }
+        let entry = try DocumentStableRead.pathInfo(url, followingSymlink: false)
+        let opened = try DocumentStableRead.fileInfo(descriptor)
+        guard opened.st_nlink != 0 else { throw DocumentFileAccessError.missing }
         guard entry.st_mode & S_IFMT == S_IFREG, opened.st_mode & S_IFMT == S_IFREG,
               entry.st_nlink == 1, opened.st_nlink == 1,
               DocumentCopyFileIdentity(entry) == identity, DocumentCopyFileIdentity(opened) == identity else {
-            throw DocumentCopyOpenError.changed
+            throw DocumentFileAccessError.identityChanged
         }
     }
 
     /// Move handling uses the pinned object; it never falls back to a reused
     /// pathname when the object has been unlinked or acquired another link.
     func currentURL() -> URL? {
-        guard let path = currentPath() else { return nil }
-        let url = URL(fileURLWithPath: path)
-        guard !url.pathComponents.contains(".Trash"), !url.pathComponents.contains(".Trashes"),
-              (try? validate(at: url)) != nil else { return nil }
+        try? verifiedCurrentURL()
+    }
+
+    func verifiedCurrentURL() throws -> URL {
+        let info = try DocumentStableRead.fileInfo(descriptor)
+        guard info.st_nlink != 0 else { throw DocumentFileAccessError.missing }
+        guard info.st_nlink == 1 else { throw DocumentFileAccessError.identityChanged }
+        let url = URL(fileURLWithPath: try verifiedCurrentPath())
+        guard !url.pathComponents.contains(".Trash"), !url.pathComponents.contains(".Trashes") else {
+            throw DocumentFileAccessError.missing
+        }
+        try validate(at: url)
         return url
     }
 
     /// The exact kernel spelling of the pinned entry, before URL normalization.
     func currentPath() -> String? {
+        try? verifiedCurrentPath()
+    }
+
+    private func verifiedCurrentPath() throws -> String {
         var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        guard fcntl(descriptor, F_GETPATH, &path) == 0 else { return nil }
-        return String(validating: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        while fcntl(descriptor, F_GETPATH, &path) != 0 {
+            let code = errno
+            if code != EINTR { throw DocumentFileAccessError.system(code) }
+        }
+        guard let result = String(validating: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) else {
+            throw DocumentFileAccessError.io(EILSEQ)
+        }
+        return result
     }
 
     func read(at url: URL, expectedCount: Int? = nil, maximumCount: Int = Int.max) throws -> Data {
+        try stableRead(at: url, retainingBytes: true, expectedCount: expectedCount, maximumCount: maximumCount).bytes
+    }
+
+    func stableRead(at url: URL, retainingBytes: Bool, expectedCount: Int? = nil,
+                    maximumCount: Int = Int.max, checkCancellation: Bool = true) throws -> DocumentStableRead {
         try validate(at: url)
-        let data = try readPinned(expectedCount: expectedCount, maximumCount: maximumCount)
+        let result = try DocumentStableRead.read(descriptor, retainingBytes: retainingBytes,
+                                                expectedCount: expectedCount, maximumCount: maximumCount,
+                                                checkCancellation: checkCancellation)
         try validate(at: url)
-        return data
+        guard result.stamp == DocumentFileStamp(try DocumentStableRead.fileInfo(descriptor)) else {
+            throw DocumentFileAccessError.contentChanged
+        }
+        return result
     }
 
     /// Folder opens validate their directory-relative path independently. Read
     /// this descriptor directly so resolution cannot race with another open.
     func readPinned(expectedCount: Int? = nil, maximumCount: Int = Int.max) throws -> Data {
-        var before = stat()
-        guard fstat(descriptor, &before) == 0, before.st_size >= 0,
-              before.st_size <= maximumCount else { throw DocumentCopyOpenError.unavailable }
-        let count = Int(before.st_size)
-        guard expectedCount == nil || expectedCount == count else { throw DocumentCopyOpenError.changed }
-        var data = Data(count: count)
-        try data.withUnsafeMutableBytes { buffer in
-            var offset = 0
-            while offset < count {
-                try Task.checkCancellation()
-                let amount = pread(descriptor, buffer.baseAddress!.advanced(by: offset), min(count - offset, 64 * 1024), off_t(offset))
-                if amount < 0, errno == EINTR { continue }
-                guard amount > 0 else { throw DocumentCopyOpenError.changed }
-                offset += amount
-            }
-        }
-        var after = stat()
-        guard fstat(descriptor, &after) == 0, after.st_size == before.st_size,
-              after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec,
-              after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec,
-              after.st_ctimespec.tv_sec == before.st_ctimespec.tv_sec,
-              after.st_ctimespec.tv_nsec == before.st_ctimespec.tv_nsec else { throw DocumentCopyOpenError.changed }
-        return data
+        let result = try DocumentStableRead.read(descriptor, retainingBytes: true,
+            expectedCount: expectedCount, maximumCount: maximumCount)
+        guard result.stamp.links == 1 else { throw DocumentFileAccessError.identityChanged }
+        return result.bytes
     }
 }
 
@@ -155,7 +180,7 @@ struct DocumentCopyReader: Sendable {
 }
 
 /// Narrow save seams exercise real staged files and the atomic replacement
-/// boundary. They are used only by independently opened copy Stores.
+/// boundary for both ordinary and independently opened documents.
 @MainActor
 struct DocumentCopySaveIO {
     var writeTemporary: (Data, URL) throws -> Void = { try $0.write(to: $1) }

@@ -226,15 +226,79 @@ final class DirectFormulaEditingGUITests: XCTestCase {
         try h.waitForPage("document.querySelectorAll('\(selector)').length === \(actions)", in: web,
                           context: "native Read formula actions on the loaded page")
         XCTAssertTrue(h.window.makeFirstResponder(web))
+        _ = try h.js("""
+            (() => {
+                const witness = {document, actions: \(actions), tabs: 0};
+                window.__md2FormulaTab = witness;
+                document.addEventListener('keydown', event => {
+                    if (event.key === 'Tab') witness.tabs += 1;
+                }, {capture: true, passive: true});
+            })()
+            """, web)
         return web
     }
 
     @MainActor
     private func tabToAction(_ index: Int, in web: WKWebView, _ h: InteractionTestWindow) throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(5))
+        func read() throws -> [String: Int] {
+            var answer: [String: Int]?
+            var done = false
+            web.evaluateJavaScript("""
+                (() => {
+                    const w = window.__md2FormulaTab, buttons = document.querySelectorAll('\(selector)');
+                    const target = buttons[\(index)];
+                    if (!w || w.document !== document || document.readyState !== 'complete') return null;
+                    return {page: 1, count: Number(buttons.length === w.actions), tabs: w.tabs,
+                        target: Number(!!target && !target.disabled && target.getClientRects().length > 0 && target.tabIndex >= 0),
+                        focused: Number(document.activeElement === target)};
+                })()
+                """) { response, _ in
+                answer = response as? [String: Int]
+                done = true
+            }
+            while !done, clock.now < deadline {
+                _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            guard done, clock.now < deadline else { throw FormulaFocusFailure.notReady }
+            return answer ?? [:]
+        }
+        func readiness(_ phase: NativeReadiness.Phase, _ snapshot: [String: Int]) -> NativeReadiness {
+            var sample = NativeReadiness(phase: phase)
+            sample.add(.keyboard, NSApp.isFullKeyboardAccessEnabled)
+            let argument = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["AppleKeyboardUIMode"]
+            sample.add(.keyboardArgument, argument.map { .matching(String(describing: $0) == "2") } ?? .unknown)
+            sample.add(.window, web.window === h.window)
+            let responder = h.window.firstResponder as? NSView
+            sample.add(.focusedWindow, responder.map { $0 === web || $0.isDescendant(of: web) } == true)
+            sample.add(.identity, snapshot["page"] == 1)
+            sample.add(.mounted, snapshot["count"] == 1)
+            sample.add(.menuItem, snapshot["target"] == 1)
+            sample.add(.focus, snapshot["focused"] == 1)
+            return sample
+        }
+        let initial = try read()
+        let beforeFacts: [NativeReadiness.Fact] = [.window, .focusedWindow, .identity, .mounted, .menuItem]
+        let before = readiness(.formulaBefore, initial)
+        before.report(requiring: beforeFacts)
+        guard before.firstFailure(requiring: beforeFacts) == nil else { throw FormulaFocusFailure.notReady }
         try sendKey(code: 48, characters: "\t", in: web, window: h.window)
-        try h.waitForPage("document.activeElement === document.querySelectorAll('\(selector)')[\(index)]",
-                          in: web, context: "Tab focuses formula action \(index + 1)")
+        let afterFacts: [NativeReadiness.Fact] = [.window, .identity, .mounted, .focus]
+        var after = readiness(.formulaAfter, [:])
+        defer { after.report(requiring: afterFacts) }
+        repeat {
+            let snapshot = try read()
+            after = readiness(.formulaAfter, snapshot)
+            if let from = initial["tabs"], let to = snapshot["tabs"] { after.add(.delivered, to > from) }
+            else { after.add(.delivered, .unknown) }
+            if after.firstFailure(requiring: afterFacts) == nil { return }
+            _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        } while clock.now < deadline
+        throw FormulaFocusFailure.wrongTarget
     }
+
+    private enum FormulaFocusFailure: Error { case notReady, wrongTarget }
 
     @MainActor
     private func sendKey(code: UInt16, characters: String, in web: WKWebView, window: NSWindow) throws {

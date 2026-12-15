@@ -256,16 +256,24 @@ private extension FolderTestApplication {
         try activateForInput()
         XCTAssertEqual(AXUIElementPerformAction(browser, kAXRaiseAction as CFString), .success)
         let search = try element("folder-quick-open", in: browser)
+        let star = try element("folder-favorite-toggle", in: browser)
         try focus(search)
-        _ = try waitFor("the folder search field to receive keyboard focus") {
-            guard let window = focusedWindow, CFEqual(window, browser),
-                  let field = focusedElement, CFEqual(field, search) else { return nil }
-            return field
+        func waitForFocus(_ phase: NativeReadiness.Phase) throws {
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(12))
+            let required: [NativeReadiness.Fact] = [.live, .frontmost, .focusedWindow, .mounted, .menuItem, .focusRead, .focus]
+            var sample = NativeReadiness(phase: phase)
+            defer { sample.report(requiring: required) }
+            repeat {
+                sample = favoriteFocusSample(phase, browser: browser, search: search, star: star)
+                if sample.firstFailure(requiring: required) == nil, clock.now < deadline { return }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.03))
+            } while clock.now < deadline
+            throw FolderTestError("favorite keyboard target was not ready in \(phase.rawValue)")
         }
+        try waitForFocus(.favoriteBefore)
         try key(kVK_Tab, flags: .maskShift)
-        _ = try waitFor("Shift-Tab from search to focus the favorite star") {
-            focusedElement.flatMap { identifier($0) == "folder-favorite-toggle" ? $0 : nil }
-        }
+        try waitForFocus(.favoriteAfter)
         try key(kVK_Space)
     }
 }

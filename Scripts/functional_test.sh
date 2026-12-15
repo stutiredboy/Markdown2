@@ -29,9 +29,27 @@ python3 -m unittest discover -s Tests/WorkflowTests -p 'test_*.py'
 
 if $RUN_GUI; then
     GUI_LOG="$(mktemp -t md2-gui-tests.XXXXXX)"
+    manifest="$GUI_LOG.expected"
+    if ! swift test list --skip-build --disable-swift-testing > "$manifest"; then
+        echo "Could not enumerate XCTest cases" >&2
+        exit 1
+    fi
+    if [ ! -s "$manifest" ] || grep -Ev '^MD2CoreTests\.[[:alnum:]_]+/test[[:alnum:]_]+$' "$manifest" ||
+        [ "$(sort -u "$manifest" | wc -l)" -ne "$(wc -l < "$manifest")" ]; then
+        echo "Invalid XCTest manifest: $manifest" >&2
+        exit 1
+    fi
     echo "GUI results: $GUI_LOG"
-    MD2_RUN_GUI_TESTS=1 swift test --disable-swift-testing 2>&1 | tee "$GUI_LOG"
-    python3 Scripts/check_test_skips.py "$GUI_LOG" .github/gui-expected-skips.txt
+    if MD2_RUN_GUI_TESTS=1 swift test --disable-swift-testing 2>&1 | tee "$GUI_LOG"; then
+        rc=("${PIPESTATUS[@]}")
+    else
+        rc=("${PIPESTATUS[@]}")
+    fi
+    check_rc=0
+    python3 Scripts/check_test_skips.py "$GUI_LOG" .github/gui-expected-skips.txt --expected-tests "$manifest" || check_rc=$?
+    if [ "${rc[0]}" -ne 0 ]; then exit "${rc[0]}"; fi
+    if [ "${rc[1]}" -ne 0 ]; then exit "${rc[1]}"; fi
+    if [ "$check_rc" -ne 0 ]; then exit "$check_rc"; fi
 fi
 
 # Development bundle identity keeps settings and recovery separate from releases.

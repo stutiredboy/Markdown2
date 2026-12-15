@@ -71,7 +71,7 @@ enum OfflineExportImage {
         private func reject(_ parser: XMLParser) { valid = false; parser.abortParsing() }
 
         func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
-                    qualifiedName qName: String?, attributes attributes: [String: String]) {
+                    qualifiedName qName: String?, attributes: [String: String]) {
             depth += 1
             guard Self.elements.contains(elementName),
                   namespaceURI == nil || namespaceURI == "" || namespaceURI == "http://www.w3.org/2000/svg" else {

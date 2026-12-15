@@ -31,6 +31,7 @@ public enum MarkdownTableEditing {
         let column: Int
         let sourceUnits: Int
         let sourceLines: Int
+        let following: ArraySlice<String>
     }
 
     public static func edit(_ text: String, selection: NSRange, action: Action) -> MarkdownEditing.Edit? {
@@ -109,6 +110,10 @@ public enum MarkdownTableEditing {
         guard count <= maximumColumns else { throw Rejection.budget }
         guard rows.count <= maximumCells / count else { throw Rejection.budget }
         guard rows.allSatisfy({ $0.cells.count == count && $0.indent == rows[0].indent }) else { throw Rejection.unsupported }
+        let following = lines.dropFirst(last + 1).map(\.body)[...]
+        guard MarkdownRenderer.isEditableTable(selected.map(\.body), columns: count, following: following) else {
+            throw Rejection.unsupported
+        }
         let rowIndex = current - first
         guard rowIndex != 1 else { throw Rejection.selection }
         let local = NSRange(location: selection.location - selected[rowIndex].start, length: selection.length)
@@ -116,7 +121,7 @@ public enum MarkdownTableEditing {
             local.location >= $0.location && NSMaxRange(local) <= NSMaxRange($0)
         }) else { throw Rejection.selection }
         return Table(lines: selected, rows: rows, row: rowIndex, column: column,
-                     sourceUnits: source.length, sourceLines: lines.count)
+                     sourceUnits: source.length, sourceLines: lines.count, following: following)
     }
 
     /// Conservatively excludes raw block containers. Fence/list semantics are
@@ -426,7 +431,6 @@ public enum MarkdownTableEditing {
                         : NSRange(location: cell.location - 1, length: cell.length + 1)
                     mutable.deleteCharacters(in: range)
                     let original = parsed.body as NSString
-                    let nextFirst = original.substring(with: parsed.cells[column == 0 ? 1 : 0])
                     let nextLast = original.substring(with: parsed.cells[column == columns - 1 ? columns - 2 : columns - 1])
                     // A removed edge may expose an empty cell at any width.
                     // Preserve its separator as structure, and retain leading
@@ -438,8 +442,7 @@ public enum MarkdownTableEditing {
                        columns == 2 || (column == columns - 1 && (lastContent.isEmpty || lastContent.last == "|")) {
                         mutable.append("|")
                     }
-                    if !parsed.leadingPipe,
-                       columns == 2 || (column == 0 && (nextFirst.isEmpty || nextFirst.first?.isWhitespace == true)) {
+                    if !parsed.leadingPipe, columns == 2 || column == 0 {
                         mutable.insert("|", at: parsed.indent.utf16.count)
                     }
                 } else {
@@ -463,6 +466,22 @@ public enum MarkdownTableEditing {
             guard let parsed = MarkdownTableSyntax.row(body), parsed.cells.count == outputColumns,
                   parsed.indent == rows[0].indent else { throw Rejection.unsupported }
             return parsed
+        }
+        if action == .deleteColumn {
+            guard !outputRows[0].isDelimiter, outputRows[1].isDelimiter,
+                  MarkdownRenderer.isEditableTable(bodies, columns: outputColumns, following: table.following) else {
+                throw Rejection.unsupported
+            }
+            for (original, updated) in zip(rows, outputRows) {
+                let previous = original.body as NSString
+                let current = updated.body as NSString
+                for (index, cell) in updated.cells.enumerated() {
+                    let oldCell = original.cells[index < column ? index : index + 1]
+                    guard previous.substring(with: oldCell).utf8.elementsEqual(current.substring(with: cell).utf8) else {
+                        throw Rejection.unsupported
+                    }
+                }
+            }
         }
         let target = outputRows[targetRow]
         guard targetColumn < target.contents.count else { throw Rejection.unsupported }

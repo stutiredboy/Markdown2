@@ -216,3 +216,24 @@ struct MarkdownTableNativeTests {
         #expect(editor.string == sourceWithComposition)
     }
 }
+
+extension MarkdownTableNativeTests {
+    @Test func testDeleteFirstColumnPreservesUndoAndSelection() throws {
+        let source = "a|~~~|c\r\n---|---|---\r1|2|3\n\n# After"
+        let session = MarkdownEditorSession()
+        session.undoManager.groupsByEvent = false
+        let editor = try #require(session.loadTextView(text: source) as? MarkdownSourceTextView)
+        let selection = NSRange(location: 0, length: 1)
+        editor.setSelectedRange(selection)
+        #expect(editor.performMarkdownAction(.tableEdit(.deleteColumn)))
+        let edited = "|~~~|c\r\n|---|---\r|2|3\n\n# After"
+        #expect(editor.string.utf8.elementsEqual(edited.utf8))
+        #expect(editor.selectedRange() == NSRange(location: 1, length: 3))
+        session.undoManager.undo()
+        #expect(editor.string.utf8.elementsEqual(source.utf8))
+        #expect(editor.selectedRange() == selection && !session.undoManager.canUndo)
+        session.undoManager.redo()
+        #expect(editor.string.utf8.elementsEqual(edited.utf8))
+        #expect(editor.selectedRange() == NSRange(location: 1, length: 3))
+    }
+}

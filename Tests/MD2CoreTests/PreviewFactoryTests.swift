@@ -1,0 +1,346 @@
+import AppKit
+import XCTest
+
+@MainActor
+final class PreviewFactoryTests: XCTestCase {
+    private let page = URL(string: "md2-doc://document/AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA/index.html")!
+
+    func testProductionFactoryAndEntryFailClosedBeforeAcquire() throws {
+        let alternate = URL(string: "md2-doc://document/BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB/index.html")!
+        for sample in PreviewCopySample.allCases {
+            let badReferences = sample == .link ? ["missingField", "wrongTarget", "truncatedField"] : []
+            for bad in ["none", "peer", "release", "build", "context", "page", "sample", "style", "postContext",
+                        "reference", "install", "reentry", "witness", "ack"] + badReferences {
+                let pinned = DedicatedContentPlan(sample: sample, page: page, theme: .light)
+                var count = 0, plans = 0, contexts = 0, acquired = 0, installs = 0
+                func acquire() throws {
+                    count += 1
+                    if bad == "ack" { throw ClipboardFault.witness }
+                    acquired += 1
+                }
+                @MainActor func enter() throws {
+                    try NativeTestClipboard.enterPreview(prepare: {
+                        try PreviewPolicyFactory.make(supervised: true, sample: sample, text: pinned.text,
+                            href: pinned.href, page: page, styles: { [:] },
+                            peer: { if bad == "peer" { throw ClipboardFault.witness } },
+                            version: { (bad == "release" ? nil : "22625", bad == "build" ? nil : "22625.2.8.11.9") },
+                            context: {
+                                contexts += 1
+                                return bad != "context" && !(bad == "postContext" && contexts > 1)
+                            }, plan: {
+                                plans += 1
+                                if bad == "reentry" && plans > 2 { throw ClipboardFault.context }
+                                return .init(sample: bad == "sample" ? (sample == .bare ? .code : .bare) : sample,
+                                             page: bad == "page" ? alternate : page,
+                                             theme: bad == "style" && plans > 1 ? .dark : .light)
+                            }, reference: {
+                                if bad == "reference" { return Data() }
+                                guard sample == .link else { return Data([1]) }
+                                let field = AutolinkRTFFixture.service(pinned.text)
+                                switch bad {
+                                case "missingField": return AutolinkRTFFixture.native(pinned.text)
+                                case "wrongTarget": return AutolinkRTFFixture.service(pinned.text, href: "https://wrong.test/")
+                                case "truncatedField": return Data(field.dropLast())
+                                default: return field
+                                }
+                            }, install: { installs += 1; return bad != "install" }, reject: { _ in XCTFail() })
+                    }, hasWitness: bad != "witness") { policy in
+                        XCTAssertEqual(policy?.dedicatedContent, pinned)
+                        XCTAssertEqual(policy?.rtf, sample == .link ? AutolinkRTFFixture.native(pinned.text) : Data([1]))
+                        try acquire()
+                    }
+                }
+                if bad == "none" {
+                    try enter()
+                    XCTAssertEqual(acquired, 1)
+                } else {
+                    XCTAssertThrowsError(try enter())
+                    XCTAssertEqual(acquired, 0)
+                }
+                XCTAssertEqual(count, bad == "none" || bad == "ack" ? 1 : 0)
+                if badReferences.contains(bad) { XCTAssertEqual(installs, 0) }
+            }
+        }
+    }
+
+    func testOrdinaryFactoryDoesNotCallSpecializedDependencies() throws {
+        try NativeTestClipboard.enterPreview(prepare: {
+            try PreviewPolicyFactory.make(supervised: false, sample: .link, text: "a", href: nil, page: page,
+                styles: { ["font-size": ["16px"]] }, peer: {}, version: { XCTFail(); return (nil, nil) },
+                context: { true }, plan: { XCTFail(); throw ClipboardFault.context },
+                reference: { XCTFail(); return Data() }, install: { XCTFail(); return false }, reject: { _ in XCTFail() })
+        }, hasWitness: false) { policy in
+            let policy = try XCTUnwrap(policy)
+            XCTAssertFalse(policy.isDedicated)
+            XCTAssertNil(policy.dedicatedContent)
+            XCTAssertNil(policy.dedicatedRejection)
+            XCTAssertTrue(policy.approves(board: [.string, .html], rows: [[.string, .html]]))
+        }
+    }
+
+    func testAutolinkServiceStructureAndSoleNativeBytes() throws {
+        let link = DedicatedContentPlan.link
+        let service = AutolinkRTFFixture.service(link)
+        let native = AutolinkRTFFixture.native(link)
+        XCTAssertTrue(PreviewRTFReference.matches(service, text: link, href: link))
+        XCTAssertTrue(PreviewRTFReference.matches(native, text: link, href: nil))
+        XCTAssertFalse(PreviewRTFReference.matches(native, text: link, href: link))
+        XCTAssertEqual(PreviewRTFReference.nativeAutolink(from: service, link: link), native)
+        let signed = AutolinkRTFFixture.service(link, style: #"\b0\i0\expndtw-2\kerning+0 "#)
+        XCTAssertTrue(PreviewRTFReference.acceptsStructure(signed, text: link, href: link))
+        let table = #"{\rtf1\ansi{\fonttbl\f0\fnil\fcharset0 Helvetica;}{\*\expandedcolortbl;\cssrgb\c0\c0\c0;}\deftab720 "#
+        let flat = AutolinkRTFFixture.service(link, head: table, style: #"\f0\fsmilli16000 "#)
+        XCTAssertTrue(PreviewRTFReference.acceptsStructure(flat, text: link, href: link))
+        let raw = try XCTUnwrap(String(data: service, encoding: .ascii))
+        let blocked = [#"{\v1}"#, #"{\v-1}"#, #"{\v+1}"#, #"{\bin1x}"#, #"{\bin-1}"#,
+                       #"{\object1}"#, #"{\NeXTGraphic2}"#, #"{\*\unknown1}"#, #"{\annotation0}"#,
+                       #"{\field{\*\fldinst{HYPERLINK "https://wrong.test/"}}{\fldrslt x}}"#]
+        let invalid = blocked.map { Data((raw.dropLast() + $0 + "}").utf8) } + [
+            Data(service.dropLast()), Data(service.dropFirst()), service + Data("!".utf8), native,
+            AutolinkRTFFixture.service(link, href: "https://wrong.test/"),
+            AutolinkRTFFixture.service(String(link.dropLast()), href: link),
+            AutolinkRTFFixture.service(link, style: #"\b- "#),
+            Data(raw.replacingOccurrences(of: "fldrslt", with: "bogus").utf8),
+            Data(raw.replacingOccurrences(of: "HYPERLINK", with: "INCLUDETEXT").utf8),
+            Data(raw.replacingOccurrences(of: #"\b "# + link, with: #"\b x"# + link).utf8)
+        ]
+        for value in invalid {
+            XCTAssertFalse(PreviewRTFReference.acceptsStructure(value, text: link, href: link))
+            XCTAssertNil(PreviewRTFReference.nativeAutolink(from: value, link: link))
+        }
+    }
+
+    func testAutolinkNativeBytesRejectAllNonNativeVectors() throws {
+        let link = DedicatedContentPlan.link
+        let page = self.page
+        var total = 0
+        for (head, style) in [(#"{\rtf1\ansi "#, #"\b "#), (#"{\rtf1\ansi\deff0 "#, #"\i0\b0 "#)] {
+            let service = AutolinkRTFFixture.service(link, head: head, style: style)
+            let native = AutolinkRTFFixture.native(link, head: head, style: style)
+            let plan = DedicatedContentPlan(sample: .link, page: page, theme: .light)
+            let policy = try PreviewPolicyFactory.make(supervised: true, sample: .link, text: link, href: link,
+                page: page, styles: { [:] }, peer: {}, version: { ("22625", "22625.2.8.11.9") },
+                context: { true }, plan: { plan }, reference: { service }, install: { true }, reject: { _ in XCTFail() })
+            func verify(_ bytes: Data, native: Bool = false) {
+                XCTAssertEqual(policy.matches(.init(type: .rtf, bytes: bytes)), native)
+                total += 1
+            }
+            verify(service)
+            verify(native, native: true)
+            let literal = Data(link.utf8)
+            let target = try XCTUnwrap(service.range(of: literal))
+            let display = try XCTUnwrap(service.range(of: literal, in: target.upperBound..<service.endIndex))
+            for original in [service, native] {
+                for index in original.indices {
+                    var changed = original
+                    changed[index] ^= 1
+                    verify(changed)
+                    changed = original
+                    changed.remove(at: index)
+                    verify(changed)
+                    changed = original
+                    changed.insert(33, at: index)
+                    verify(changed)
+                }
+                verify(original + Data("!".utf8))
+                verify(Data([10]) + original + Data([10]))
+                verify(original.dropLast() + Data(#"{\v1}}"#.utf8))
+            }
+            var both = service
+            both[target.lowerBound] ^= 1
+            both[display.lowerBound] ^= 1
+            verify(both)
+            let split = min(service.count, native.count) / 2
+            verify(service.prefix(split) + native.suffix(from: split))
+            verify(native.prefix(split) + service.suffix(from: split))
+        }
+        XCTAssertEqual(total, 2074)
+    }
+
+    func testEachDeclarationEachThemeRejectsMissingValueAndPriorityDrift() throws {
+        let archive = NSPasteboard.PasteboardType("com.apple.webarchive")
+        var directional = 0, declarations = 0, positive = 0, leadingColon = 0
+        for sample in PreviewCopySample.allCases {
+            for theme in DedicatedContentPlan.Theme.allCases {
+                let plan = DedicatedContentPlan(sample: sample, page: page, theme: theme)
+                let expected = PreviewCopyRepresentations(text: plan.text, href: plan.href, page: page, styles: [:],
+                    rtf: Data([1]), dedicatedContent: plan)
+                let h = Self.independentHTML(sample, theme)
+                let wrapper = "<!DOCTYPE html><body dir=\"ltr\">"
+                let w = wrapper + h + "</body>"
+                @MainActor func approves(_ value: String, archived: Bool) throws -> Bool {
+                    let raw = Data(value.utf8)
+                    return try expected.matches(.init(type: archived ? archive : .html,
+                                                      bytes: archived ? webArchive(raw) : raw))
+                }
+                XCTAssertTrue(try approves(h, archived: false))
+                XCTAssertTrue(try approves(w, archived: true))
+                positive += 2
+                let clause = try XCTUnwrap(h.range(of: " style=\""))
+                let tail = h[clause.upperBound...]
+                let css = tail.prefix(while: { $0 != "\"" })
+                let properties = css.split(separator: ";", omittingEmptySubsequences: false).map(String.init)
+                XCTAssertEqual(properties.count - 1, sample == .link ? 17 : 20)
+                XCTAssertEqual(properties.last, "")
+                for index in properties.indices.dropLast() {
+                    let original = properties[index]
+                    let property = original.trimmingCharacters(in: .whitespaces)
+                    let split = try XCTUnwrap(property.firstIndex(of: ":"))
+                    let key = property[...split]
+                    for new in ["", key + " unknown", property.contains(" !important")
+                                    ? property.replacingOccurrences(of: " !important", with: "")
+                                    : property + " !important"] {
+                        var modified = properties
+                        if new.isEmpty {
+                            modified.remove(at: index)
+                            if index == 0 { modified[0] = modified[0].trimmingCharacters(in: .whitespaces) }
+                        } else {
+                            modified[index] = (original.hasPrefix(" ") ? " " : "") + new
+                        }
+                        var variation = h
+                        variation.replaceSubrange(css.startIndex..<css.endIndex, with: modified.joined(separator: ";"))
+                        XCTAssertNotEqual(variation, h)
+                        XCTAssertFalse(try approves(variation, archived: false))
+                        XCTAssertFalse(try approves(wrapper + variation + "</body>", archived: true))
+                        declarations += 2
+                    }
+                }
+                let negative = [
+                    h + " ", " " + h, "<body>" + h + "</body>", "<head></head>" + h,
+                    h + h, "<img>" + h, h.replacingOccurrences(of: plan.text, with: "different"),
+                    h.replacingOccurrences(of: " style=", with: " dir=\"rtl\" style="),
+                    h.replacingOccurrences(of: " style=", with: " id=\"x\" style="),
+                    h.replacingOccurrences(of: " style=", with: " style=\"\" style="),
+                    h.replacingOccurrences(of: ": ", with: ":  "),
+                    h.replacingOccurrences(of: "\" style=", with: "\"  style=").replacingOccurrences(of: "<span style=", with: "<span  style="),
+                    h.replacingOccurrences(of: "white-space: normal;", with: "white-space-collapse: collapse; text-wrap-mode: wrap;"),
+                    h.replacingOccurrences(of: "font-size:", with: "width: 16px; font-size:"),
+                    h.replacingOccurrences(of: "text-decoration: none;", with: "text-decoration: underline;"),
+                    h.replacingOccurrences(of: "normal;", with: "normal; normal;"),
+                    String(h.dropLast()), h.replacingOccurrences(of: "<", with: "<x"),
+                    h.replacingOccurrences(of: "background-color:", with: "background-color: transparent; background-color:")
+                ]
+                for variation in negative {
+                    XCTAssertNotEqual(variation, h)
+                    XCTAssertFalse(try approves(variation, archived: false))
+                    XCTAssertFalse(try approves(wrapper + variation + "</body>", archived: true))
+                    directional += 2
+                }
+                let colon = h.replacingOccurrences(of: "font-size:", with: ":font-size:")
+                XCTAssertFalse(try approves(colon, archived: false))
+                XCTAssertFalse(try approves(wrapper + colon + "</body>", archived: true))
+                leadingColon += 2
+                for variant in [w.replacingOccurrences(of: "\"ltr\"", with: "\"rtl\""), h, wrapper + h, w + "\n"] {
+                    XCTAssertFalse(try approves(variant, archived: true))
+                    directional += 1
+                }
+                for attachment in [["WebSubresources": [Data()]], ["WebSubframeArchives": [Data()]]] {
+                    let broken = try webArchive(Data(w.utf8), extras: attachment)
+                    XCTAssertFalse(expected.matches(.init(type: archive, bytes: broken)))
+                    directional += 1
+                }
+                let otherPage = "md2-doc://document/BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB/index.html"
+                XCTAssertFalse(try expected.matches(.init(type: archive, bytes: webArchive(Data(w.utf8), url: otherPage))))
+                directional += 1
+                let placeholder = "WebFakeResource"
+                var duplicate = try webArchive(Data(w.utf8), extras: [placeholder: []])
+                let offset = try XCTUnwrap(duplicate.range(of: Data(placeholder.utf8)))
+                duplicate.replaceSubrange(offset, with: Data("WebMainResource".utf8))
+                XCTAssertFalse(expected.matches(.init(type: archive, bytes: duplicate)))
+                directional += 1
+            }
+        }
+        XCTAssertEqual(positive, 12)
+        XCTAssertEqual(directional, 276)
+        XCTAssertEqual(declarations, 684)
+        XCTAssertEqual(leadingColon, 12)
+        print("MD2_FACTORY_MATRIX positives=\(positive) directed=\(directional) declarations=\(declarations) leadingColon=\(leadingColon)")
+    }
+
+    func testSixRepresentationBytesAreFrozenForAllSixFixtures() throws {
+        for sample in PreviewCopySample.allCases {
+            for theme in DedicatedContentPlan.Theme.allCases {
+                let plan = DedicatedContentPlan(sample: sample, page: page, theme: theme)
+                let h = Self.independentHTML(sample, theme)
+                let original = [try webArchive(Data(("<!DOCTYPE html><body dir=\"ltr\">" + h + "</body>").utf8)),
+                    Data("{\\rtf1 synthetic}".utf8), Data(h.utf8), Data(plan.text.utf8),
+                    PreviewCopyRepresentations.customVectors[0], Data([0xff, 0xfe]) + plan.text.data(using: .utf16LittleEndian)!]
+                let row = PreviewCopyRepresentations.row166, board = PreviewCopyRepresentations.board166
+                var outcomes: [DedicatedCaptureRejection] = []
+                let policy = PreviewCopyRepresentations(text: plan.text, href: plan.href, page: page, styles: [:],
+                    rtf: original[1], dedicatedContent: plan, dedicatedRejection: { outcomes.append($0) })
+                var reads: [Int] = []
+                @MainActor func capture(_ prior: ClipboardSample?, _ bytes: [Data], _ top: [PreviewCopyRepresentations.PasteType]) throws -> ClipboardSample {
+                    try policy.capture(reference: prior, generation: { 17 }, metadata: { (top, [row]) },
+                        types: { $0 }, data: { _, name in
+                            let index = row.firstIndex(of: name)!
+                            reads.append(index)
+                            return bytes[index]
+                        }, check: {})
+                }
+                let initial = try capture(nil, original, board)
+                XCTAssertEqual(try capture(initial, original, board), initial)
+                for index in original.indices {
+                    reads.removeAll()
+                    outcomes.removeAll()
+                    var changed = original
+                    changed[index].append(0)
+                    XCTAssertThrowsError(try capture(initial, changed, board)) {
+                        XCTAssertEqual($0 as? ClipboardFault, .representationBytes)
+                    }
+                    XCTAssertEqual(reads, Array(0...index))
+                    XCTAssertEqual(outcomes.map(\.cause), [.representationDrift])
+                }
+                reads.removeAll()
+                outcomes.removeAll()
+                XCTAssertThrowsError(try capture(nil, original, Array(board.reversed())))
+                XCTAssertTrue(reads.isEmpty)
+                XCTAssertEqual(outcomes.map(\.cause), [.layout])
+            }
+        }
+    }
+
+    static func independentHTML(_ sample: PreviewCopySample, _ theme: DedicatedContentPlan.Theme) -> String {
+        let syntheticHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let link = "https://example.test/" + syntheticHash
+        let bodyFont = "-apple-system, BlinkMacSystemFont, sans-serif"
+        let codeFont = "SF Mono, Menlo, Consolas, monospace"
+        let dark = theme == .dark
+        let ink = dark ? "rgb(243, 244, 246)" : "rgb(31, 35, 40)"
+        let body = dark ? "rgb(24, 24, 27)" : "rgb(255, 255, 255)"
+        let code = dark ? "rgb(39, 39, 42)" : "rgb(246, 248, 250)"
+        let common = "font-style: normal; font-variant-caps: normal; font-weight: 400; letter-spacing: normal; "
+            + "orphans: 2; text-align: start; text-indent: 0px; text-transform: none; white-space: normal; "
+            + "widows: 2; word-spacing: 0px; -webkit-text-stroke-width: 0px;"
+        if sample == .link {
+            return "<a href=\"\(link)\" style=\"color: var(--accent); text-decoration: none; font-family: \(bodyFont); "
+                + "font-size: 16px; \(common) background-color: \(body);\">\(link)</a>"
+        }
+        let font = sample == .code ? codeFont : bodyFont
+        let size = sample == .code ? "14.4px" : "16px"
+        let background = sample == .code ? code : body
+        return "<span style=\"caret-color: \(ink); color: \(ink); font-family: \(font); font-size: \(size); "
+            + "\(common) background-color: \(background); text-decoration: none; display: inline !important; float: none;\">"
+            + "\(syntheticHash)</span>"
+    }
+
+    private func webArchive(_ bytes: Data, url: String? = nil, extras: [String: Any] = [:]) throws -> Data {
+        var root = extras
+        root["WebMainResource"] = ["WebResourceData": bytes, "WebResourceMIMEType": "text/html",
+            "WebResourceURL": url ?? page.absoluteString, "WebResourceTextEncodingName": "UTF-8", "WebResourceFrameName": ""]
+        return try PropertyListSerialization.data(fromPropertyList: root, format: .binary, options: 0)
+    }
+}
+
+enum AutolinkRTFFixture {
+    static func service(_ title: String, href: String? = nil,
+                        head: String = #"{\rtf1\ansi "#, style: String = #"\b "#) -> Data {
+        let open = #"{\field{\*\fldinst{HYPERLINK ""#
+        let result = #""}}{\fldrslt "#
+        return Data((head + open + (href ?? title) + result + style + title + "}}}").utf8)
+    }
+
+    static func native(_ title: String, head: String = #"{\rtf1\ansi "#, style: String = #"\b "#) -> Data {
+        Data((head + style + title + "}").utf8)
+    }
+}

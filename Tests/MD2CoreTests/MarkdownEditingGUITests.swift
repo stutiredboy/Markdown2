@@ -94,47 +94,55 @@ final class MarkdownEditingGUITests: XCTestCase {
         XCTAssertEqual(harness.store.text, "()")
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 2, length: 0))
 
-        let pasteboard = NSPasteboard.general
-        let saved = pasteboard.pasteboardItems?.map { item in
-            item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
-        } ?? []
-        defer {
-            pasteboard.clearContents()
-            pasteboard.writeObjects(saved.map { entries in
-                let item = NSPasteboardItem()
-                for (type, data) in entries { item.setData(data, forType: type) }
-                return item
+        try NativeTestClipboard.run(#function) { scope, live in
+            try scope.replace(with: ClipboardRecipe.appKit(live, allowing: NativeTestClipboard.textTypes) {
+                $0.setString("[", forType: .string)
             })
+            _ = try scope.consume {
+                editor.paste(nil)
+                harness.spin()
+                return harness.store.text
+            } verify: { actual in
+                XCTAssertEqual(actual, "()[", "a one-character paste must not create a pair")
+                return actual == "()["
+            }
+
+            let linkHarness = try EditingWindow("selected label")
+            defer { linkHarness.close() }
+            try scope.replace(with: ClipboardRecipe.appKit(live, allowing: NativeTestClipboard.textTypes) {
+                $0.setString("https://example.com", forType: .string)
+            })
+            linkHarness.editor.setSelectedRange(NSRange(location: 0, length: linkHarness.editor.string.utf16.count))
+            _ = try scope.consume {
+                linkHarness.editor.paste(nil)
+                linkHarness.spin()
+                return linkHarness.store.text
+            } verify: { actual in
+                XCTAssertEqual(actual, "[selected label](https://example.com)")
+                return actual == "[selected label](https://example.com)"
+            }
+
+            let prefix = "正文🙂 "
+            let suffix = " 结尾"
+            let composingHarness = try EditingWindow(prefix + suffix)
+            defer { composingHarness.close() }
+            let composingEditor = composingHarness.editor
+            composingEditor.setMarkedText("nihao", selectedRange: NSRange(location: 0, length: 2),
+                                          replacementRange: NSRange(location: prefix.utf16.count, length: 0))
+            XCTAssertTrue(composingEditor.hasMarkedText())
+            XCTAssertEqual(composingEditor.selectedRange(), NSRange(location: prefix.utf16.count, length: 2))
+            _ = try scope.consume {
+                composingEditor.paste(nil)
+                composingHarness.spin()
+                return (composingEditor.hasMarkedText(), composingHarness.store.text)
+            } verify: { result in
+                let (hasMarkedText, actual) = result
+                let expected = prefix + "nihaohttps://example.com" + suffix
+                XCTAssertFalse(hasMarkedText)
+                XCTAssertEqual(actual, expected, "native paste commits the marked text and pastes the URL as text")
+                return !hasMarkedText && actual == expected
+            }
         }
-        pasteboard.clearContents()
-        pasteboard.setString("[", forType: .string)
-        editor.paste(nil)
-        harness.spin()
-        XCTAssertEqual(harness.store.text, "()[", "a one-character paste must not create a pair")
-
-        let linkHarness = try EditingWindow("selected label")
-        defer { linkHarness.close() }
-        pasteboard.clearContents()
-        pasteboard.setString("https://example.com", forType: .string)
-        linkHarness.editor.setSelectedRange(NSRange(location: 0, length: linkHarness.editor.string.utf16.count))
-        linkHarness.editor.paste(nil)
-        linkHarness.spin()
-        XCTAssertEqual(linkHarness.store.text, "[selected label](https://example.com)")
-
-        let prefix = "正文🙂 "
-        let suffix = " 结尾"
-        let composingHarness = try EditingWindow(prefix + suffix)
-        defer { composingHarness.close() }
-        let composingEditor = composingHarness.editor
-        composingEditor.setMarkedText("nihao", selectedRange: NSRange(location: 0, length: 2),
-                                      replacementRange: NSRange(location: prefix.utf16.count, length: 0))
-        XCTAssertTrue(composingEditor.hasMarkedText())
-        XCTAssertEqual(composingEditor.selectedRange(), NSRange(location: prefix.utf16.count, length: 2))
-        composingEditor.paste(nil)
-        composingHarness.spin()
-        XCTAssertFalse(composingEditor.hasMarkedText())
-        XCTAssertEqual(composingHarness.store.text, prefix + "nihaohttps://example.com" + suffix,
-                       "native paste commits the marked text and pastes the URL as text")
     }
 
     @MainActor
@@ -479,5 +487,65 @@ private final class EditingWindow: NSObject, NSWindowDelegate {
         NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
                          windowNumber: window.windowNumber, context: nil, characters: characters,
                          charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)!
+    }
+}
+
+extension MarkdownEditingGUITests {
+    @MainActor
+    func testContainerConversionIsAtomicAndUndoable() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MD2_RUN_GUI_TESTS"] == "1", "Requires AppKit undo and responder chain")
+        let text = "- first\n  > quoted\n  - child"
+        let harness = try EditingWindow(text)
+        defer { harness.close() }
+        let editor = harness.editor
+        let partial = NSRange(location: 2, length: 16)
+        editor.setSelectedRange(partial)
+        let dirty = harness.store.isDirty
+        XCTAssertTrue(editor.performMarkdownAction(.paragraph(.orderedList)))
+        XCTAssertEqual(Array(editor.string.utf8), Array(text.utf8))
+        XCTAssertEqual(editor.selectedRange(), partial)
+        XCTAssertEqual(harness.store.isDirty, dirty)
+        XCTAssertEqual(harness.store.formatRejection, .formatParagraphUnavailable)
+        XCTAssertFalse(harness.store.undoManager.canUndo)
+        editor.setSelectedRange(NSRange(location: 0, length: text.utf16.count))
+        XCTAssertTrue(editor.performMarkdownAction(.paragraph(.orderedList)))
+        harness.spin()
+        let result = "1. first\n   > 1. quoted\n   1. child"
+        XCTAssertEqual(harness.store.text, result)
+        let rendered = MarkdownRenderer().render(result).body
+        XCTAssertTrue(rendered.contains("<li data-md2-source-line=\"1\" data-md2-source-end-line=\"3\">first"))
+        harness.store.undoManager.undo()
+        harness.spin()
+        XCTAssertEqual(Array(harness.store.text.utf8), Array(text.utf8))
+        XCTAssertFalse(harness.store.undoManager.canUndo)
+        harness.store.undoManager.redo()
+        harness.spin()
+        XCTAssertEqual(harness.store.text, result)
+    }
+
+    @MainActor
+    func testMathRefusalPreservesSelectionAndUndo() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MD2_RUN_GUI_TESTS"] == "1", "Requires AppKit undo and responder chain")
+        let source = "- x\n  - nested\n\n正文😀"
+        let harness = try EditingWindow(source)
+        defer { harness.close() }
+        let editor = harness.editor
+        let rejected = (source as NSString).range(of: "x")
+        editor.setSelectedRange(rejected)
+        XCTAssertTrue(editor.performMarkdownAction(.mathBlock))
+        XCTAssertEqual(editor.selectedRange(), rejected)
+        XCTAssertEqual(Array(harness.store.text.utf8), Array(source.utf8))
+        XCTAssertEqual(harness.store.formatRejection, .formatMathUnavailable)
+        XCTAssertTrue(L10n.text(.formatMathUnavailable, language: .english).contains("top-level"))
+        XCTAssertTrue(L10n.text(.formatMathUnavailable, language: .zhHans).contains("顶层"))
+        XCTAssertFalse(harness.store.undoManager.canUndo)
+        editor.setSelectedRange((source as NSString).range(of: "正文😀"))
+        XCTAssertTrue(editor.performMarkdownAction(.mathBlock))
+        harness.spin()
+        XCTAssertTrue(harness.store.text.hasSuffix("$$正文😀$$"))
+        harness.store.undoManager.undo()
+        harness.spin()
+        XCTAssertEqual(harness.store.text, source)
+        XCTAssertFalse(harness.store.undoManager.canUndo)
     }
 }

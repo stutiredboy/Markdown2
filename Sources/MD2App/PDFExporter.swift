@@ -237,14 +237,20 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard !hasFinished, navigationAction.targetFrame?.isMainFrame == true,
-              let url = navigationAction.request.url, let page = documentLoader.documentPageURL else {
-            decisionHandler(.cancel); return
+                 decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+        decisionHandler(Self.navigationPolicy(hasFinished: hasFinished,
+            isMainFrame: navigationAction.targetFrame?.isMainFrame,
+            requestedURL: navigationAction.request.url, pageURL: documentLoader.documentPageURL))
+    }
+
+    static func navigationPolicy(hasFinished: Bool, isMainFrame: Bool?, requestedURL: URL?,
+                                 pageURL: URL?) -> WKNavigationActionPolicy {
+        guard !hasFinished, isMainFrame == true, let url = requestedURL, let page = pageURL else {
+            return .cancel
         }
         var candidate = URLComponents(url: url, resolvingAgainstBaseURL: false)
         candidate?.fragment = nil
-        decisionHandler(candidate?.url == page ? .allow : .cancel)
+        return candidate?.url == page ? .allow : .cancel
     }
 
     /// Polls the rendered page for the diagram-settled signal, then captures. A page

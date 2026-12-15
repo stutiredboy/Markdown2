@@ -1,5 +1,120 @@
 import CryptoKit
+import Darwin
 import Foundation
+
+enum DocumentFileAccessError: Error, Equatable {
+    case missing
+    case identityChanged
+    case contentChanged
+    case busy
+    case io(Int32)
+    case publishedUnverified
+
+    static func system(_ code: Int32) -> Self {
+        switch code {
+        case ENOENT: .missing
+        case ELOOP, ENOTDIR: .identityChanged
+        case EWOULDBLOCK: .busy
+        default: .io(code)
+        }
+    }
+}
+
+struct DocumentFileStamp: Equatable {
+    let identity: DocumentCopyFileIdentity
+    let links: nlink_t
+    let size: off_t
+    let modification: timespec
+    let change: timespec
+
+    init(_ info: stat) {
+        identity = DocumentCopyFileIdentity(info)
+        links = info.st_nlink
+        size = info.st_size
+        modification = info.st_mtimespec
+        change = info.st_ctimespec
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.identity == rhs.identity && lhs.links == rhs.links && lhs.size == rhs.size
+            && lhs.modification.tv_sec == rhs.modification.tv_sec
+            && lhs.modification.tv_nsec == rhs.modification.tv_nsec
+            && lhs.change.tv_sec == rhs.change.tv_sec
+            && lhs.change.tv_nsec == rhs.change.tv_nsec
+    }
+}
+
+struct DocumentStableRead {
+    let stamp: DocumentFileStamp
+    let hash: Data
+    let bytes: Data
+
+    var fingerprint: DocumentFileFingerprint {
+        let modified = stamp.modification
+        return DocumentFileFingerprint(
+            modificationDate: Date(timeIntervalSince1970: Double(modified.tv_sec) + Double(modified.tv_nsec) / 1e9),
+            contentHash: hash)
+    }
+
+    static func read(_ descriptor: Int32, retainingBytes: Bool, expectedCount: Int? = nil,
+                     maximumCount: Int = Int.max, checkCancellation: Bool = true) throws -> Self {
+        if checkCancellation { try Task.checkCancellation() }
+        let info = try fileInfo(descriptor)
+        guard info.st_mode & S_IFMT == S_IFREG else { throw DocumentFileAccessError.identityChanged }
+        let before = DocumentFileStamp(info)
+        guard before.size >= 0, before.size <= maximumCount else { throw DocumentFileAccessError.io(EFBIG) }
+        guard expectedCount == nil || expectedCount == Int(before.size) else {
+            throw DocumentFileAccessError.contentChanged
+        }
+        var buffer = Data(count: min(Int(before.size), 64 * 1024))
+        var bytes = Data()
+        if retainingBytes { bytes.reserveCapacity(Int(before.size)) }
+        var digest = SHA256()
+        var offset: off_t = 0
+        while offset < before.size {
+            if checkCancellation { try Task.checkCancellation() }
+            let requested = min(Int(before.size - offset), buffer.count)
+            let amount = buffer.withUnsafeMutableBytes { pread(descriptor, $0.baseAddress, requested, offset) }
+            if amount < 0 {
+                let code = errno
+                if code == EINTR { continue }
+                throw DocumentFileAccessError.system(code)
+            }
+            guard amount > 0 else { throw DocumentFileAccessError.contentChanged }
+            buffer.withUnsafeBytes { storage in
+                let chunk = UnsafeRawBufferPointer(rebasing: storage[..<amount])
+                digest.update(bufferPointer: chunk)
+                if retainingBytes { bytes.append(chunk.bindMemory(to: UInt8.self)) }
+            }
+            offset += off_t(amount)
+        }
+        if checkCancellation { try Task.checkCancellation() }
+        let after = DocumentFileStamp(try fileInfo(descriptor))
+        guard before.identity == after.identity, before.links == after.links else {
+            throw DocumentFileAccessError.identityChanged
+        }
+        guard before == after else { throw DocumentFileAccessError.contentChanged }
+        return Self(stamp: after, hash: Data(digest.finalize()), bytes: bytes)
+    }
+
+    static func fileInfo(_ descriptor: Int32) throws -> stat {
+        var info = stat()
+        while fstat(descriptor, &info) != 0 {
+            let code = errno
+            if code != EINTR { throw DocumentFileAccessError.system(code) }
+        }
+        return info
+    }
+
+    static func pathInfo(_ url: URL, followingSymlink: Bool) throws -> stat {
+        var info = stat()
+        while (followingSymlink ? stat(url.path, &info) : lstat(url.path, &info)) != 0 {
+            let code = errno
+            if code != EINTR { throw DocumentFileAccessError.system(code) }
+        }
+        return info
+    }
+}
 
 /// The last content this app read from or wrote to a document's backing file:
 /// its modification date plus a SHA-256 of the bytes. The hash — not the date —
@@ -23,15 +138,14 @@ struct DocumentFileFingerprint: Codable, Equatable, Sendable {
     /// The file's on-disk fingerprint right now, or `nil` when it is missing
     /// or unreadable (deleted, moved, mid-replacement).
     static func current(at url: URL, reference: DocumentCopyFileReference? = nil) -> DocumentFileFingerprint? {
-        guard reference != nil || isReadableRegularFile(at: url),
-              let data = try? (reference?.read(at: url) ?? Data(contentsOf: url)) else { return nil }
-        return of(data: data, at: url)
+        try? read(at: url, reference: reference).fingerprint
     }
 
-    static func isReadableRegularFile(at url: URL) -> Bool {
-        var info = stat()
-        return url.isFileURL && stat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
-            && access(url.path, R_OK) == 0
+    static func read(at url: URL, reference: DocumentCopyFileReference? = nil,
+                     retainingBytes: Bool = false) throws -> DocumentStableRead {
+        if let reference { return try reference.stableRead(at: url, retainingBytes: retainingBytes) }
+        let file = try DocumentSaveDestination.Existing(at: url, noFollowAncestors: false)
+        return try file.read(retainingBytes: retainingBytes)
     }
 
     static func modificationDate(at url: URL) -> Date? {

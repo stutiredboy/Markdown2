@@ -338,12 +338,21 @@ final class MarkdownEditorSession: NSObject, NSTextViewDelegate, @preconcurrency
         }
     }
 
+    func scheduleFinishedComposition(in textView: NSTextView) {
+        if let coordinator {
+            coordinator.scheduleStyle(in: textView)
+        } else {
+            styling.schedule(in: textView, sourceRevision: { [weak self] in self?.structuredSourceRevision })
+        }
+    }
+
     func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions,
                      range editedRange: NSRange, changeInLength delta: Int) {
         guard editedMask.contains(.editedCharacters) else { return }
         sourceIndex.invalidate(from: editedRange.location)
         structuredSourceRevision &+= 1
         if let textView { structuredCommands.observedCharacterChange(in: textView, range: editedRange, delta: delta) }
+        styling.recordCharacterEdit(in: textStorage, revision: structuredSourceRevision, range: editedRange, delta: delta)
     }
 }
 

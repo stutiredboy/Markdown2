@@ -31,10 +31,10 @@ The Paragraph commands act on the current line or the selected lines. Blank
 lines within a multi-line selection stay blank. Selecting an entire nested list
 lets the editor adjust child indentation when the parent marker changes width.
 Select the children as well if the editor warns that converting just a parent
-could detach them. Code blocks are excluded. Ordered lists keep existing
+could detach them. Conversions preserve the order of list and quote containers and apply in one undo step. Code blocks and selections with ambiguous parentage are refused without changing the text, selection, or undo history. Ordered lists keep existing
 checkbox text. Use Task List for interactive checkboxes in the preview.
 
-For math blocks, select the TeX without its delimiters. On a single-line
+For math blocks, select the TeX in top-level text without its double-dollar delimiters. List items, quotes, code, tables, and selections crossing block boundaries are refused. On a single-line
 formula, repeating the command on the payload removes the surrounding dollar
 signs. A multi-line payload keeps its authored line breaks. Use Undo to reverse
 the entire insertion, including any new line breaks around the block.
@@ -43,6 +43,10 @@ In code blocks Return preserves indentation without continuing literal Markdown
 markers. List indentation shares the renderer's column calculation: tabs advance
 to the next four-column tab stop and marker gaps of five or more spaces use a one-column gap.
 The task checkbox is not part of that column calculation.
+
+Strikethrough follows the preview's inline parsing. A pair of delimiters can enclose a complete inline code span or link. To format only a link label, keep both delimiters inside the label. The command leaves the text, selection, and undo history untouched when the edit would split a link or change the surrounding block structure.
+
+Deleting the first column of a pipe table adds a leading pipe to rows that lack one. The remaining cells and line endings stay intact. If the changed rows would no longer render as the same table, the command leaves the source untouched.
 
 Code-block and table insertion retain the surrounding line-ending style,
 including CRLF or CR when inserting at the end of a document. Links inserted

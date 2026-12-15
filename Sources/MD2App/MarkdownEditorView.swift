@@ -2288,12 +2288,23 @@ final class MarkdownSourceTextView: NSTextView {
             super.insertText(insertString, replacementRange: replacementRange)
         }
         guard !hasMarkedText() else { return }
+        if wasComposing {
+            (delegate as? MarkdownEditorSession)?.scheduleFinishedComposition(in: self)
+        }
         if typewriterKeyInsertedText != nil {
             typewriterKeyInsertedText = true
         } else if wasComposing {
             // Some input methods deliver the committed text through the
             // input context outside the text view's keyDown call.
             (delegate as? MarkdownEditorSession)?.centerTypewriterCaret(in: self)
+        }
+    }
+
+    override func unmarkText() {
+        let wasComposing = hasMarkedText()
+        super.unmarkText()
+        if wasComposing, !hasMarkedText() {
+            (delegate as? MarkdownEditorSession)?.scheduleFinishedComposition(in: self)
         }
     }
 

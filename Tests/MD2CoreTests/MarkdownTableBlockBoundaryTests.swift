@@ -64,3 +64,27 @@ struct MarkdownTableBlockBoundaryTests {
             .map { body.substring(with: $0.range(at: 1)) }
     }
 }
+
+extension MarkdownTableBlockBoundaryTests {
+    @Test(arguments: ["~~~", "# Title", "> Title", "- List", "***", "$$x$$"])
+    func deletingFirstColumnPreservesBlockAndFollowingHeading(exposed: String) throws {
+        for newline in ["\n", "\r", "\r\n"] {
+            for rail in ["", "|"] {
+                let lines = ["a|\(exposed)|c", "---|---|---", "1|2|3"]
+                let input = lines.enumerated().map { $0.offset == 2 ? rail + $0.element : $0.element }.joined(separator: newline)
+                    + newline + newline + "# After"
+                let selection = (input as NSString).range(of: "a")
+                let edit = try MarkdownTableEditing.result(input, selection: selection, action: .deleteColumn).get()
+                let output = (input as NSString).replacingCharacters(in: edit.range, with: edit.replacement)
+                let expected = ["|\(exposed)|c", "|---|---", "|2|3", "", "# After"].joined(separator: newline)
+                #expect(output.utf8.elementsEqual(expected.utf8))
+                let page = MarkdownRenderer().render(output)
+                #expect(page.body.contains("<table data-md2-source-line=\"1\" data-md2-source-end-line=\"3\">"))
+                #expect(page.body.contains("<h1") && page.body.contains(">After</h1>"))
+                #expect(!page.body.contains("<pre"))
+                #expect(page.outline.map(\.line) == [5])
+                #expect(try cells(output, tag: "td") == ["2", "3"])
+            }
+        }
+    }
+}

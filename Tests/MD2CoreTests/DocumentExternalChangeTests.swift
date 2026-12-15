@@ -290,7 +290,8 @@ struct DocumentExternalChangeTests {
         }
 
         // The outstanding encoding sheet can complete without changing a single code unit.
-        store.resolveEncodingConversion(convertToUTF8: true)
+        let encoding = try #require(store.encodingConversionRequest)
+        store.resolveEncodingConversion(requestID: encoding.id, convertToUTF8: true)
         if duringViewportCapture {
             store.completeExternalReload(anchor: nil)
         } else {
@@ -322,6 +323,156 @@ struct DocumentExternalChangeTests {
         #expect(store.text == "Editor draft" && store.isDirty)
         #expect(store.hasExternalConflict && store.externalConflictRequest != nil)
         #expect(try Data(contentsOf: url) == latest)
+    }
+
+    enum EncodingReplyBoundary: CaseIterable {
+        case edited, reloaded, openedAnotherFile, closed, restored
+    }
+
+    @Test(.serialized, arguments: EncodingReplyBoundary.allCases, [true, false])
+    func encodingSheetReplyIsBoundToDraft(boundary: EncodingReplyBoundary, confirm: Bool) async throws {
+        let url = try makeTempDocument("")
+        let directory = url.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let other = directory.appendingPathComponent("another.md")
+        let original = Data([0xd6, 0xdc, 0xb1, 0xa8])
+        try original.write(to: url)
+        try original.write(to: other)
+        let recovery = DocumentRecoveryRepository(directory: directory.appendingPathComponent("drafts"))
+        let watcher = FakeFileWatcher()
+        let store = DocumentStore(fileWatcherFactory: { watcher }, recoveryRepository: recovery,
+                                  autosaveDelay: 0.04, recoveryDelay: 30)
+        defer { store.closeDocument(discardRecovery: true) }
+        store.open(url)
+        let view = store.editorSession.loadTextView(text: store.text)
+        store.undoManager.groupsByEvent = false
+        func edit(to text: String) throws {
+            store.undoManager.beginUndoGrouping()
+            defer { store.undoManager.endUndoGrouping() }
+            try #require(store.editorSession.applyUndoableEdit(changing: store.text, to: text))
+        }
+        try edit(to: "周报🚀")
+        try #require(await waitUntil(timeout: 15) { store.encodingConversionRequest != nil })
+        let requestA = try #require(store.encodingConversionRequest)
+
+        var expectedDisk = original
+        var requestB: DocumentStore.EncodingConversionRequest?
+        switch boundary {
+        case .edited:
+            try edit(to: "周报🚀 B")
+            try #require(await waitUntil(timeout: 15) { store.encodingConversionRequest != nil })
+            let next: DocumentStore.EncodingConversionRequest = try #require(store.encodingConversionRequest)
+            requestB = next
+            #expect(next.id != requestA.id)
+        case .reloaded:
+            expectedDisk += Data(" 2".utf8)
+            try expectedDisk.write(to: url)
+            watcher.fire()
+            try #require(await waitUntil(timeout: 15) { store.hasExternalConflict })
+            try await resolveDisplayedConflict(in: store, reloadingFromDisk: true)
+            store.completeExternalReload(anchor: nil)
+            #expect(!store.isDirty && store.text == "周报 2")
+        case .openedAnotherFile:
+            store.open(other)
+            #expect(store.fileURL == other && !store.isDirty)
+        case .closed:
+            #expect(store.persistRecoveryNow())
+            #expect(store.closeDocument(discardRecovery: false))
+        case .restored:
+            #expect(store.persistRecoveryNow())
+            let snapshot = try #require(recovery.load().first)
+            store.restore(snapshot)
+            try #require(await waitUntil(timeout: 15) { store.encodingConversionRequest != nil })
+            let next: DocumentStore.EncodingConversionRequest = try #require(store.encodingConversionRequest)
+            requestB = next
+            #expect(next.id != requestA.id)
+        }
+
+        let retainedURL = try #require(store.fileURL)
+        let diskIdentity = try DocumentFileFingerprint.read(at: retainedURL).stamp.identity
+        let selection = view.selectedRange()
+        let hadUndo = store.undoManager.canUndo, wasDirty = store.isDirty, draft = store.text
+        let beforeRecovery = try recovery.load().first
+        store.resolveEncodingConversion(requestID: requestA.id, convertToUTF8: confirm)
+        #expect(store.encodingConversionRequest?.id == requestB?.id)
+        #expect(store.fileURL == retainedURL && store.fileFormat.encoding == .gbk)
+        #expect(store.isDirty == wasDirty && store.text == draft)
+        #expect(store.undoManager.canUndo == hadUndo && view.selectedRange() == selection)
+        #expect(try Data(contentsOf: url) == expectedDisk)
+        #expect(try Data(contentsOf: other) == original)
+        #expect(try DocumentFileFingerprint.read(at: retainedURL).stamp.identity == diskIdentity)
+        let afterRecovery = try recovery.load().first
+        #expect(afterRecovery?.format == beforeRecovery?.format && afterRecovery?.text == beforeRecovery?.text)
+        #expect(afterRecovery?.fingerprint == beforeRecovery?.fingerprint)
+        if let requestB {
+            store.resolveEncodingConversion(requestID: requestB.id, convertToUTF8: true)
+            #expect(store.encodingConversionRequest == nil && !store.isDirty)
+            #expect(try Data(contentsOf: url) == Data(draft.utf8))
+        }
+    }
+
+    @Test(.serialized, arguments: [true, false])
+    func confirmedFormatSurvivesFailedSaveAndRecovery(automatic: Bool) async throws {
+        let url = try makeTempDocument("")
+        let directory = url.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let original = Data([0xd6, 0xdc, 0xb1, 0xa8])
+        let draft = "周报🚀"
+        try original.write(to: url)
+        let recovery = DocumentRecoveryRepository(directory: directory.appendingPathComponent("drafts"))
+        let store = DocumentStore(fileWatcherFactory: { FakeFileWatcher() }, recoveryRepository: recovery,
+                                  autosaveDelay: automatic ? 0.04 : 30, confirmEncodingConversion: { _ in true })
+        defer { store.closeDocument(discardRecovery: true) }
+        store.open(url)
+        let before = try DocumentFileFingerprint.read(at: url)
+        store.copySaveIO.writeTemporary = { _, _ in throw POSIXError(.ENOSPC) }
+        store.text = draft
+        if automatic {
+            try #require(await waitUntil(timeout: 15) { store.encodingConversionRequest != nil })
+            let request = try #require(store.encodingConversionRequest)
+            store.resolveEncodingConversion(requestID: request.id, convertToUTF8: true)
+        } else {
+            #expect(!store.save())
+        }
+        #expect(store.isDirty && store.encodingConversionRequest == nil)
+        let snapshot = try #require(recovery.load().first)
+        #expect(store.fileFormat.encoding == (automatic ? .utf8 : .gbk))
+        #expect(snapshot.isDirty && snapshot.text == draft && snapshot.format == store.fileFormat)
+        #expect(snapshot.fingerprint?.contentHash == before.hash)
+        #expect(try Data(contentsOf: url) == original)
+        #expect(try DocumentFileFingerprint.read(at: url).stamp.identity == before.stamp.identity)
+        #expect(store.prepareForTermination())
+        #expect(store.closeDocument(discardRecovery: false))
+
+        let restored = DocumentStore(fileWatcherFactory: { FakeFileWatcher() }, recoveryRepository: recovery,
+                                     autosaveDelay: 30)
+        defer { restored.closeDocument(discardRecovery: true) }
+        restored.restore(snapshot)
+        let external = original + Data(" 2".utf8)
+        try external.write(to: url)
+        #expect(!restored.save())
+        try await resolveDisplayedConflict(in: restored, reloadingFromDisk: false)
+        let newer = original + Data(" 3".utf8)
+        var staged = false
+        restored.copySaveIO.writeTemporary = { data, temporary in
+            staged = true
+            try data.write(to: temporary)
+            try newer.write(to: url)
+        }
+        if automatic {
+            #expect(!restored.save())
+        } else {
+            restored.convertRecoveredDraftToUTF8()
+        }
+        #expect(staged && restored.hasExternalConflict && restored.isDirty)
+        #expect(try Data(contentsOf: url) == newer)
+        #expect(try DocumentFileFingerprint.read(at: url).stamp.identity == before.stamp.identity)
+        #expect(try recovery.load().first?.format.encoding == .utf8)
+        #expect(try recovery.load().first?.requiresConflictReview == true)
+        try await resolveDisplayedConflict(in: restored, reloadingFromDisk: false)
+        restored.copySaveIO = DocumentCopySaveIO()
+        #expect(restored.save() && !restored.isDirty)
+        #expect(try Data(contentsOf: url) == Data(draft.utf8))
     }
 
     @Test(arguments: [true, false])
@@ -583,5 +734,37 @@ struct DispatchSourceFileWatcherTests {
         let secondFired = await waitUntil(timeout: 4) { events > baseline }
         #expect(secondFired)
         watcher.stop()
+    }
+}
+
+extension DocumentFileFingerprintTests {
+    @Test func cancelMissingIdentityAndIOAreDistinct() async throws {
+        let file = try makeTempDocument("")
+        let directory = file.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let canceled = Task {
+            while !Task.isCancelled { await Task.yield() }
+            _ = try DocumentFileFingerprint.read(at: file)
+        }
+        canceled.cancel()
+        await #expect(throws: CancellationError.self) { try await canceled.value }
+
+        let reference = try DocumentCopyFileReference.open(at: file)
+        let alias = directory.appendingPathComponent("alias.md")
+        try FileManager.default.linkItem(at: file, to: alias)
+        #expect(throws: DocumentFileAccessError.identityChanged) {
+            try DocumentFileFingerprint.read(at: file, reference: reference)
+        }
+        try FileManager.default.removeItem(at: alias)
+        try FileManager.default.removeItem(at: file)
+        #expect(throws: DocumentFileAccessError.missing) { try DocumentFileFingerprint.read(at: file) }
+        try Data("Unreadable".utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o200], ofItemAtPath: file.path)
+        #expect(throws: DocumentFileAccessError.io(EACCES)) { try DocumentFileFingerprint.read(at: file) }
+        #expect(DocumentFileAccessError.system(EIO) == .io(EIO))
+        #expect(DocumentFileAccessError.system(EWOULDBLOCK) == .busy)
+        try FileManager.default.removeItem(at: file)
+        try #require(mkfifo(file.path, 0o600) == 0)
+        #expect(throws: DocumentFileAccessError.identityChanged) { try DocumentFileFingerprint.read(at: file) }
     }
 }
