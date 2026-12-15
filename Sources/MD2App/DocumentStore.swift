@@ -2132,10 +2132,10 @@ final class DocumentStore: ObservableObject {
                 return WatchedVersion(fingerprint: read.fingerprint, identity: read.stamp.identity)
             }
             await MainActor.run { [weak self] in
-                guard let self, watcherGeneration == generation, watcherObservation == observation,
-                      documentIdentity == documentID, fileURL == url, lastKnownFingerprint == lastKnown,
-                      copyFileReference === reference, !isClosed, !hasExternalConflict else { return }
-                applyExternalChange(result, lastKnown: lastKnown, url: url)
+                guard let self, self.watcherGeneration == generation, self.watcherObservation == observation,
+                      self.documentIdentity == documentID, self.fileURL == url, self.lastKnownFingerprint == lastKnown,
+                      self.copyFileReference === reference, !self.isClosed, !self.hasExternalConflict else { return }
+                self.applyExternalChange(result, lastKnown: lastKnown, url: url)
             }
         }
     }
