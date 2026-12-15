@@ -26,16 +26,27 @@ final class PreviewCopyPolicyTests: XCTestCase {
 
     func testOrderedMetadataAllowsOnlyTheSelectedPolicy() {
         let strict = policy(), p = policy(dedicated: false)
-        let board = PreviewCopyRepresentations.board166, item = PreviewCopyRepresentations.row166
+        let board: [NSPasteboard.PasteboardType] = PreviewCopyRepresentations.board166
+        let item: [NSPasteboard.PasteboardType] = PreviewCopyRepresentations.row166
         XCTAssertTrue(strict.approves(board: board, rows: [item]))
         XCTAssertFalse(p.approves(board: board, rows: [item]))
         XCTAssertTrue(p.approves(board: [.html, .string], rows: [[.string, .html]]))
         XCTAssertFalse(p.approves(board: [], rows: [[.string]]))
         XCTAssertFalse(strict.approves(board: [.html, .string], rows: [[.string, .html]]))
-        for (top, rows) in [(Array(board.reversed()), [item]), (board, [item.reversed().map { $0 }]),
-                            (Array(board.dropLast()), [item]), (board, [Array(item.dropLast())]),
-                            (board, [item + [board.last!]]), (board, [item, [.string]]),
-                            (board + [board[0]], [item]), (board + [.png], [item])] {
+        let reversedBoard: [NSPasteboard.PasteboardType] = Array(board.reversed())
+        let reversedItem: [NSPasteboard.PasteboardType] = Array(item.reversed())
+        let shortBoard: [NSPasteboard.PasteboardType] = Array(board.dropLast())
+        let shortItem: [NSPasteboard.PasteboardType] = Array(item.dropLast())
+        let extraItemType: [NSPasteboard.PasteboardType] = item + [board.last!]
+        let duplicateBoardType: [NSPasteboard.PasteboardType] = board + [board[0]]
+        let extraBoardType: [NSPasteboard.PasteboardType] = board + [.png]
+        let cases: [([NSPasteboard.PasteboardType], [[NSPasteboard.PasteboardType]])] = [
+            (reversedBoard, [item]), (board, [reversedItem]),
+            (shortBoard, [item]), (board, [shortItem]),
+            (board, [extraItemType]), (board, [item, [.string]]),
+            (duplicateBoardType, [item]), (extraBoardType, [item])
+        ]
+        for (top, rows) in cases {
             XCTAssertFalse(strict.approves(board: top, rows: rows))
         }
     }

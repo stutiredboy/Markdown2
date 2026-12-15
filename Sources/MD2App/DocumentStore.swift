@@ -11,6 +11,14 @@ enum RemoteImageOverride: Equatable {
 }
 
 @MainActor
+protocol DocumentRecoveryWriting {
+    func write(_ snapshot: DocumentRecoverySnapshot) throws
+    func remove(_ id: UUID) throws
+}
+
+extension DocumentRecoveryRepository: DocumentRecoveryWriting {}
+
+@MainActor
 final class DocumentStore: ObservableObject {
     @Published var text: String {
         didSet {
@@ -204,7 +212,7 @@ final class DocumentStore: ObservableObject {
     private var approvedDiskVersion: ExternalConflictComparison.DiskVersion?
     private var requiresConflictReview = false
     private var autosaveError: DocumentFileAccessError?
-    private let recoveryRepository: DocumentRecoveryRepository?
+    private let recoveryRepository: (any DocumentRecoveryWriting)?
     // The on-disk intent keeps its original destination, baseline and output
     // format even if a failed save is followed by another draft checkpoint.
     private var linkedSaveCheckpoint: DocumentRecoverySnapshot?
@@ -422,7 +430,7 @@ final class DocumentStore: ObservableObject {
     private var autosaveEpoch = 0
     private var autosaveIdleID: UUID?
     private var autosaveDeadlineID: UUID?
-    private var autosaveExecutionID: UUID?
+    private(set) var autosaveExecutionID: UUID?
     private let autosaveDelay: TimeInterval
     private let maximumAutosaveDelay: TimeInterval
     private let recoveryDelay: TimeInterval
@@ -430,6 +438,7 @@ final class DocumentStore: ObservableObject {
     /// Created lazily on first load/save of a file-backed document; injected so
     /// tests can drive events deterministically.
     private let fileWatcherFactory: @MainActor () -> DocumentFileWatching
+    private let externalChangeIO: ExternalChangeIO?
     private var fileWatcher: DocumentFileWatching?
     private var watcherGeneration = 0
     private var watcherObservation = 0
@@ -437,9 +446,9 @@ final class DocumentStore: ObservableObject {
     /// backing file. The reference every external event and every write is
     /// checked against, so nothing is silently overwritten or needlessly
     /// reloaded.
-    private var lastKnownFingerprint: DocumentFileFingerprint?
+    private(set) var lastKnownFingerprint: DocumentFileFingerprint?
     /// Carries the user's approval through asynchronous viewport capture.
-    private var pendingConflictReload: ExternalConflictComparison?
+    private(set) var pendingConflictReload: ExternalConflictComparison?
     /// Coalesces the full-document render that feeds the preview/stats so a burst
     /// of typing renders once when the user pauses instead of synchronously on
     /// every keystroke. Bumped on each schedule so only the latest one fires.
@@ -492,14 +501,15 @@ final class DocumentStore: ObservableObject {
         syntaxConfigProvider: @escaping @MainActor () -> (InlineFeatures, AlertLanguage) = { (.init(), .english) },
         alertTextProvider: @escaping @MainActor (L10nKey) -> String = { L10n.text($0, language: .english) },
         fileWatcherFactory: @escaping @MainActor () -> DocumentFileWatching = { DispatchSourceFileWatcher() },
-        recoveryRepository: DocumentRecoveryRepository? = nil,
+        recoveryRepository: (any DocumentRecoveryWriting)? = nil,
         historyRepository: DocumentHistoryRepository? = nil,
         keepsLocalHistory: @escaping @MainActor () -> Bool = { true },
         autosaveDelay: TimeInterval = 5,
         maximumAutosaveDelay: TimeInterval = 30,
         recoveryDelay: TimeInterval = 1,
         confirmEncodingConversion: @escaping @MainActor (String) -> Bool = { _ in false },
-        renderWorker: DocumentRenderWorker = DocumentRenderWorker()
+        renderWorker: DocumentRenderWorker = DocumentRenderWorker(),
+        externalChangeIO: ExternalChangeIO? = nil
     ) {
         self.pdfDestinationPicker = pdfDestinationPicker
         self.htmlDestinationPicker = htmlDestinationPicker
@@ -523,6 +533,7 @@ final class DocumentStore: ObservableObject {
         self.recoveryDelay = recoveryDelay
         self.confirmEncodingConversion = confirmEncodingConversion
         self.renderWorker = renderWorker
+        self.externalChangeIO = externalChangeIO
 
         let starterText = Self.starterMarkdown
         text = starterText
@@ -2089,8 +2100,33 @@ final class DocumentStore: ObservableObject {
 
     // MARK: External file changes
 
+    struct WatchedVersion: Sendable {
+        let fingerprint: DocumentFileFingerprint
+        let identity: DocumentCopyFileIdentity
+    }
+
+    /// In-memory inputs for driving the external-change state machine without
+    /// filesystem access or waiting on timers. Normal stores use the file APIs.
+    @MainActor
+    struct ExternalChangeIO {
+        let resolveLocation: (URL) throws -> URL
+        let observe: (URL, @escaping @MainActor (Result<WatchedVersion, Error>) -> Void) -> Void
+        let readReload: (URL) throws -> (ExternalConflictComparison.DiskVersion, Data)
+        let makeIdentity: (URL) -> DocumentFileIdentity
+        let modificationDate: (URL) -> Date?
+        let scheduleAutosave: (TimeInterval, @escaping @MainActor () -> Void) -> Task<Void, Never>
+        let attemptAutosave: () -> Void
+    }
+
+    func installInMemoryBacking(at url: URL, data: Data, fingerprint: DocumentFileFingerprint) {
+        guard !isClosed, let externalChangeIO, let decoded = MarkdownFileDecoder.decode(data) else { return }
+        installLoadedFile(decoded, url: url, data: data, fingerprint: fingerprint,
+                          identity: externalChangeIO.makeIdentity(url), historyID: nil)
+    }
+
     /// Re-arm the same watcher while invalidating callbacks from its old binding.
     private func startWatchingFile() {
+        guard !isClosed else { return }
         guard let fileURL, !(backingFileMissing && fileIdentity?.isFolderFile == true) else {
             stopWatchingFile()
             return
@@ -2113,11 +2149,6 @@ final class DocumentStore: ObservableObject {
         fileWatcher?.stop()
     }
 
-    private struct WatchedVersion: Sendable {
-        let fingerprint: DocumentFileFingerprint
-        let identity: DocumentCopyFileIdentity
-    }
-
     private func evaluateExternalChange() {
         guard case .success(let url)? = refreshFileLocation(), !isLoading, !isClosed, !hasExternalConflict else { return }
         let lastKnown = lastKnownFingerprint
@@ -2126,17 +2157,24 @@ final class DocumentStore: ObservableObject {
         let generation = watcherGeneration
         watcherObservation &+= 1
         let observation = watcherObservation
-        Task.detached(priority: .utility) { [weak self] in
+        let complete: @MainActor (Result<WatchedVersion, Error>) -> Void = { [weak self] result in
+            guard let self, self.watcherGeneration == generation, self.watcherObservation == observation,
+                  self.documentIdentity == documentID, self.fileURL == url, self.lastKnownFingerprint == lastKnown,
+                  self.copyFileReference === reference, !self.isClosed, !self.hasExternalConflict,
+                  !self.backingFileMissing else { return }
+            self.watcherObservation &+= 1
+            self.applyExternalChange(result, lastKnown: lastKnown, url: url)
+        }
+        if let externalChangeIO {
+            externalChangeIO.observe(url, complete)
+            return
+        }
+        Task.detached(priority: .utility) {
             let result = Result {
                 let read = try DocumentFileFingerprint.read(at: url, reference: reference)
                 return WatchedVersion(fingerprint: read.fingerprint, identity: read.stamp.identity)
             }
-            await MainActor.run { [weak self] in
-                guard let self, self.watcherGeneration == generation, self.watcherObservation == observation,
-                      self.documentIdentity == documentID, self.fileURL == url, self.lastKnownFingerprint == lastKnown,
-                      self.copyFileReference === reference, !self.isClosed, !self.hasExternalConflict else { return }
-                self.applyExternalChange(result, lastKnown: lastKnown, url: url)
-            }
+            await complete(result)
         }
     }
 
@@ -2168,8 +2206,7 @@ final class DocumentStore: ObservableObject {
             return
         }
         lastKnownFingerprint = current.fingerprint
-        if copyFileReference == nil { fileIdentity = DocumentFileIdentity(url: url) }
-        backingFileMissing = false
+        if copyFileReference == nil { fileIdentity = externalFileIdentity(at: url) }
         autosaveError = nil
         updateHistoryIdentity(historyIdentity(at: url))
     }
@@ -2178,7 +2215,7 @@ final class DocumentStore: ObservableObject {
     /// `pendingExternalReload`, captures the active surface's live anchor, and
     /// calls `completeExternalReload(anchor:)`.
     private func beginExternalReload() {
-        guard pendingExternalReload == nil else { return }
+        guard !isClosed, !backingFileMissing, pendingExternalReload == nil else { return }
         stopConversion(sourceChanged: true)
         pendingExternalReload = UUID()
     }
@@ -2189,10 +2226,14 @@ final class DocumentStore: ObservableObject {
     /// the reload request and this completion downgrades to the conflict
     /// prompt rather than clobbering it.
     func completeExternalReload(anchor: ViewportAnchor?) {
-        guard pendingExternalReload != nil else { return }
-        pendingExternalReload = nil
+        guard let pendingExternalReload else { return }
+        completeExternalReload(requestID: pendingExternalReload, anchor: anchor)
+    }
+
+    func completeExternalReload(requestID: UUID, anchor: ViewportAnchor?) {
+        guard !isClosed, pendingExternalReload == requestID else { return }
         let compared = pendingConflictReload
-        pendingConflictReload = nil
+        clearPendingExternalReload()
         guard !hasExternalConflict || compared != nil else { return }
         refreshFileLocation()
         guard let fileURL else { return }
@@ -2208,14 +2249,20 @@ final class DocumentStore: ObservableObject {
         } else if let compared {
             // The disk can change again while ContentView captures its viewport.
             // Validate identity and bytes before touching the editor or its Undo history.
-            let reference = copyFileReference ?? (FolderIndex.isMarkdownExtension(fileURL.pathExtension)
+            let reference = copyFileReference ?? (externalChangeIO == nil && FolderIndex.isMarkdownExtension(fileURL.pathExtension)
                 ? try? DocumentCopyFileReference.open(at: fileURL) : nil)
-            guard let (version, bytes) = try? ExternalConflictComparison.DiskVersion.read(at: fileURL, reference: reference),
-                  version == compared.disk else {
+            let diskRead = if let externalChangeIO {
+                try? externalChangeIO.readReload(fileURL)
+            } else {
+                try? ExternalConflictComparison.DiskVersion.read(at: fileURL, reference: reference)
+            }
+            guard let (version, bytes) = diskRead, version == compared.disk else {
                 raiseExternalConflict()
                 return
             }
             loaded = (bytes, bytes.count <= FolderIndex.maximumOpenBytes ? reference : copyFileReference)
+        } else if let externalChangeIO {
+            loaded = (try? externalChangeIO.readReload(fileURL)).map { ($0.1, nil) }
         } else if let copyFileReference {
             loaded = (try? copyFileReference.read(at: fileURL)).map { ($0, copyFileReference) }
         } else {
@@ -2261,7 +2308,7 @@ final class DocumentStore: ObservableObject {
         requiresConflictReview = false
         fileFormat = decoded.format
         diskFileFormat = decoded.format
-        if copyFileReference == nil { fileIdentity = DocumentFileIdentity(url: fileURL) }
+        if copyFileReference == nil { fileIdentity = externalFileIdentity(at: fileURL) }
         backingFileMissing = false
         beginDraftGeneration()
         isLoading = true
@@ -2269,13 +2316,19 @@ final class DocumentStore: ObservableObject {
         isDirty = false
         renderImmediately()
         isLoading = false
-        lastKnownFingerprint = DocumentFileFingerprint.of(data: data, at: fileURL)
+        lastKnownFingerprint = DocumentFileFingerprint(modificationDate: externalModificationDate(at: fileURL),
+                                                      contentHash: DocumentFileFingerprint.hash(of: data))
         hasExternalConflict = false
         externalConflictRequest = nil
         startWatchingFile()
         onRemoteImageBackingChanged?()
         persistRecoveryNow()
         recordHistory(data, reason: .externalReload, fileID: historyID)
+    }
+
+    private func clearPendingExternalReload() {
+        pendingConflictReload = nil
+        if pendingExternalReload != nil { pendingExternalReload = nil }
     }
 
     /// Enters the conflict state: writes stop, autosave is suspended, and the
@@ -2358,7 +2411,21 @@ final class DocumentStore: ObservableObject {
         }
         let disk = await withTaskCancellationHandler { try? await task.value } onCancel: { task.cancel() }
         refreshFileLocation()
-        guard !Task.isCancelled, disk == comparison.disk, isCurrentConflict(comparison),
+        guard !Task.isCancelled, disk == comparison.disk else { return false }
+        return applyExternalConflictDecision(comparison, reloadingFromDisk: reloadingFromDisk)
+    }
+
+    func resolveInMemoryConflict(reloadingFromDisk: Bool) throws -> Bool {
+        guard let externalChangeIO, let request = externalConflictRequest, let url = fileURL else { return false }
+        let (disk, bytes) = try externalChangeIO.readReload(url)
+        let comparison = ExternalConflictComparison(request: request, documentID: documentIdentity,
+            editorRevision: textMutationRevision, editorText: text, editorFormat: fileFormat,
+            url: url, disk: disk, decoded: MarkdownFileDecoder.decode(bytes))
+        return applyExternalConflictDecision(comparison, reloadingFromDisk: reloadingFromDisk)
+    }
+
+    private func applyExternalConflictDecision(_ comparison: ExternalConflictComparison, reloadingFromDisk: Bool) -> Bool {
+        guard !reloadingFromDisk || comparison.decoded != nil, isCurrentConflict(comparison),
               editorSession.textView?.hasMarkedText() != true else { return false }
 
         externalConflictRequest = nil
@@ -2367,14 +2434,14 @@ final class DocumentStore: ObservableObject {
             beginExternalReload()
         } else {
             // A clean reload may still be waiting for its viewport anchor.
-            pendingExternalReload = nil
+            clearPendingExternalReload()
             clearLinkedSaveCheckpoint()
-            lastKnownFingerprint = DocumentFileFingerprint(modificationDate: DocumentFileFingerprint.modificationDate(at: url),
+            lastKnownFingerprint = DocumentFileFingerprint(modificationDate: externalModificationDate(at: comparison.url),
                                                           contentHash: comparison.disk.contentHash)
             diskFileFormat = comparison.decoded?.format
             approvedDiskVersion = comparison.disk
             requiresConflictReview = false
-            if copyFileReference == nil { fileIdentity = DocumentFileIdentity(url: url) }
+            if copyFileReference == nil { fileIdentity = externalFileIdentity(at: comparison.url) }
             // The retained editor version needs saving even without a local edit.
             if !isDirty { isDirty = true }
             hasExternalConflict = false
@@ -2409,14 +2476,14 @@ final class DocumentStore: ObservableObject {
         autosaveTask?.cancel()
         let idle = UUID()
         autosaveIdleID = idle
-        autosaveTask = delayedTask(after: autosaveDelay) {
+        autosaveTask = delayedAutosave(after: autosaveDelay) {
             $0.autosaveTimerFired(epoch: epoch, documentID: documentID, id: idle, isDeadline: false)
         }
         // Starts at the first unsaved edit, never postponed by more typing.
         if autosaveDeadlineTask == nil {
             let deadline = UUID()
             autosaveDeadlineID = deadline
-            autosaveDeadlineTask = delayedTask(after: maximumAutosaveDelay) {
+            autosaveDeadlineTask = delayedAutosave(after: maximumAutosaveDelay) {
                 $0.autosaveTimerFired(epoch: epoch, documentID: documentID, id: deadline, isDeadline: true)
             }
         }
@@ -2455,9 +2522,21 @@ final class DocumentStore: ObservableObject {
         }
     }
 
+    private func delayedAutosave(after seconds: TimeInterval,
+                                 action: @escaping @MainActor (DocumentStore) -> Void) -> Task<Void, Never> {
+        guard let externalChangeIO else { return delayedTask(after: seconds, action: action) }
+        return externalChangeIO.scheduleAutosave(seconds) { [weak self] in
+            if let self { action(self) }
+        }
+    }
+
     private func autosaveNow() {
         guard isDirty, !hasExternalConflict, !backingFileMissing, !requiresConflictReview else { return }
-        _ = performSave(automatically: true)
+        if let externalChangeIO {
+            externalChangeIO.attemptAutosave()
+        } else {
+            _ = performSave(automatically: true)
+        }
     }
 
     /// Resolve a move before touching the original path. A failed read or
@@ -2468,18 +2547,11 @@ final class DocumentStore: ObservableObject {
         let resolved: URL
         do {
             try Task.checkCancellation()
-            guard let identity = fileIdentity else { throw DocumentFileAccessError.identityChanged }
-            resolved = try identity.resolveVerified(fallback: previous)
-            if identity.isFolderFile, copyFileReference == nil {
-                let reference = try identity.verifiedFolderFile(at: resolved)
-                copyFileReference = reference
-                fileIdentity = DocumentFileIdentity(folderReference: reference)
-                backingFileMissing = false
-                startWatchingFile()
-            } else if let copyFileReference {
-                try copyFileReference.validate(at: resolved)
+            if let externalChangeIO {
+                resolved = try externalChangeIO.resolveLocation(previous)
+            } else {
+                resolved = try verifiedExternalLocation(from: previous)
             }
-            _ = try DocumentSaveDestination.Existing(at: resolved, noFollowAncestors: identity.isFolderFile)
         } catch {
             switch error as? DocumentFileAccessError {
             case .missing:
@@ -2496,7 +2568,7 @@ final class DocumentStore: ObservableObject {
         if resolved != previous {
             let wasAwaitingEncoding = encodingConversionRequest != nil
             fileURL = resolved
-            if copyFileReference == nil { fileIdentity = DocumentFileIdentity(url: resolved) }
+            if copyFileReference == nil { fileIdentity = externalFileIdentity(at: resolved) }
             startWatchingFile()
             renderImmediately()
             persistRecoveryNow()
@@ -2506,7 +2578,35 @@ final class DocumentStore: ObservableObject {
         return .success(resolved)
     }
 
+    private func verifiedExternalLocation(from previous: URL) throws -> URL {
+        guard let identity = fileIdentity else { throw DocumentFileAccessError.identityChanged }
+        let resolved = try identity.resolveVerified(fallback: previous)
+        if identity.isFolderFile, copyFileReference == nil {
+            let reference = try identity.verifiedFolderFile(at: resolved)
+            copyFileReference = reference
+            fileIdentity = DocumentFileIdentity(folderReference: reference)
+            backingFileMissing = false
+            startWatchingFile()
+        } else if let copyFileReference {
+            try copyFileReference.validate(at: resolved)
+        }
+        _ = try DocumentSaveDestination.Existing(at: resolved, noFollowAncestors: identity.isFolderFile)
+        return resolved
+    }
+
+    private func externalFileIdentity(at url: URL) -> DocumentFileIdentity {
+        if let externalChangeIO { return externalChangeIO.makeIdentity(url) }
+        return DocumentFileIdentity(url: url)
+    }
+
+    private func externalModificationDate(at url: URL) -> Date? {
+        if let externalChangeIO { return externalChangeIO.modificationDate(url) }
+        return DocumentFileFingerprint.modificationDate(at: url)
+    }
+
     private func markBackingFileMissing() {
+        watcherObservation &+= 1
+        clearPendingExternalReload()
         backingFileMissing = true
         onRemoteImageBackingChanged?()
         isDirty = true
@@ -2792,6 +2892,7 @@ final class DocumentStore: ObservableObject {
             }
         }
         isClosed = true
+        clearPendingExternalReload()
         beginDraftGeneration()
         previewTableColumnWidths.removeAll()
         resetRemoteImageChoices()

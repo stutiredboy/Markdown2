@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import MD2Core
 import Testing
 @testable import MD2App
 
@@ -766,5 +768,731 @@ extension DocumentFileFingerprintTests {
         try FileManager.default.removeItem(at: file)
         try #require(mkfifo(file.path, 0o600) == 0)
         #expect(throws: DocumentFileAccessError.identityChanged) { try DocumentFileFingerprint.read(at: file) }
+    }
+}
+
+@MainActor
+private final class MemoryExternalRecovery: DocumentRecoveryWriting {
+    private(set) var records: [UUID: DocumentRecoverySnapshot] = [:]
+    private(set) var writes = 0
+    private(set) var removes = 0
+    var failRemoval = false
+
+    func write(_ snapshot: DocumentRecoverySnapshot) {
+        writes += 1
+        records[snapshot.id] = snapshot
+    }
+
+    func remove(_ id: UUID) throws {
+        removes += 1
+        if failRemoval { throw DocumentFileAccessError.io(EACCES) }
+        records.removeValue(forKey: id)
+    }
+}
+
+@MainActor
+private final class MemoryExternalBacking {
+    typealias Completion = @MainActor (Result<DocumentStore.WatchedVersion, Error>) -> Void
+
+    struct Calls: Equatable {
+        var locations = 0
+        var reloads = 0
+        var identities = 0
+        var dates = 0
+        var backingChanges = 0
+        var saves = 0
+        var pickers = 0
+    }
+
+    struct Timer {
+        let task: Task<Void, Never>
+        let fire: @MainActor () -> Void
+    }
+
+    let url = URL(fileURLWithPath: "/md2-memory/document.md")
+    private let identityTemplate: DocumentFileIdentity
+    private(set) var calls = Calls()
+    private(set) var observations: [Completion] = []
+    private(set) var timers: [Timer] = []
+    lazy var location: Result<URL, Error> = .success(url)
+    let original = MarkdownFileFormat.Encoding.utf8.bom + Data("Original\r\nBody\r\n".utf8)
+    lazy var data: Data = original
+    var date = Date(timeIntervalSince1970: 10)
+    var inode: ino_t = 1
+
+    init() throws {
+        // Optional Codable fields permit a synthetic identity without a live file.
+        identityTemplate = try JSONDecoder().decode(DocumentFileIdentity.self, from: Data("{}".utf8))
+    }
+
+    var version: DocumentStore.WatchedVersion {
+        var file = stat()
+        file.st_dev = 1
+        file.st_ino = inode
+        let fingerprint = DocumentFileFingerprint(modificationDate: date, contentHash: DocumentFileFingerprint.hash(of: data))
+        return DocumentStore.WatchedVersion(fingerprint: fingerprint, identity: DocumentCopyFileIdentity(file))
+    }
+
+    func change(_ text: String) {
+        data = Data(text.utf8)
+        date = date.addingTimeInterval(1)
+    }
+
+    var io: DocumentStore.ExternalChangeIO {
+        DocumentStore.ExternalChangeIO(
+            resolveLocation: { _ in
+                self.calls.locations += 1
+                return try self.location.get()
+            },
+            observe: { _, completion in self.observations.append(completion) },
+            readReload: { _ in
+                self.calls.reloads += 1
+                let version = self.version
+                return (.init(identity: version.identity, contentHash: version.fingerprint.contentHash), self.data)
+            },
+            makeIdentity: { _ in
+                self.calls.identities += 1
+                var identity = self.identityTemplate
+                identity.bookmark = Data(String(self.calls.identities).utf8)
+                return identity
+            },
+            modificationDate: { _ in
+                self.calls.dates += 1
+                return self.date
+            },
+            scheduleAutosave: { _, fire in
+                let task = Task<Void, Never> {}
+                self.timers.append(Timer(task: task, fire: fire))
+                return task
+            },
+            attemptAutosave: {
+                self.calls.saves += 1
+                Issue.record("Unexpected user-document save attempt")
+            }
+        )
+    }
+
+    func pickSaveLocation() -> URL? {
+        calls.pickers += 1
+        Issue.record("Unexpected save location picker")
+        return nil
+    }
+
+    func reportBackingChange() { calls.backingChanges += 1 }
+
+    func deliver(_ index: Int, _ result: Result<DocumentStore.WatchedVersion, Error>) throws {
+        try #require(observations.indices.contains(index))
+        observations[index](result)
+    }
+}
+
+@MainActor
+private final class ExternalChangeMemoryFixture {
+    struct Effects: Equatable {
+        let io: MemoryExternalBacking.Calls
+        let observations: Int
+        let watchBinds: Int
+        let watchStops: Int
+        let recoveryWrites: Int
+        let recoveryRemoves: Int
+        let timers: Int
+    }
+
+    struct State: Equatable {
+        let text: String
+        let format: MarkdownFileFormat
+        let fingerprint: DocumentFileFingerprint?
+        let documentID: UUID
+        let url: URL?
+        let dirty: Bool
+        let missing: Bool
+        let conflict: Bool
+        let conflictPrompt: UUID?
+        let requestID: UUID?
+        let comparedDisk: ExternalConflictComparison.DiskVersion?
+        let editorAnchor: ViewportAnchor?
+        let previewAnchor: ViewportAnchor?
+        let alert: UUID?
+        let canUndo: Bool
+        let recoveryID: UUID
+        let recoveryUpdate: Date?
+
+        @MainActor
+        init(_ store: DocumentStore, snapshot: DocumentRecoverySnapshot?) {
+            text = store.text
+            format = store.fileFormat
+            fingerprint = store.lastKnownFingerprint
+            documentID = store.documentIdentity
+            url = store.fileURL
+            dirty = store.isDirty
+            missing = store.backingFileMissing
+            conflict = store.hasExternalConflict
+            conflictPrompt = store.externalConflictRequest?.id
+            requestID = store.pendingExternalReload
+            comparedDisk = store.pendingConflictReload?.disk
+            editorAnchor = store.editorJumpAnchor
+            previewAnchor = store.previewJumpAnchor
+            alert = store.alert?.id
+            canUndo = store.undoManager.canUndo
+            recoveryID = store.recoveryID
+            recoveryUpdate = snapshot?.updatedAt
+        }
+    }
+
+    let files: MemoryExternalBacking
+    let recovery: MemoryExternalRecovery
+    let watcher: FakeFileWatcher
+    let store: DocumentStore
+
+    init() throws {
+        let files = try MemoryExternalBacking()
+        let recovery = MemoryExternalRecovery()
+        let watcher = FakeFileWatcher()
+        self.files = files
+        self.recovery = recovery
+        self.watcher = watcher
+        store = DocumentStore(saveLocationPicker: { _ in files.pickSaveLocation() },
+                              fileWatcherFactory: { watcher }, recoveryRepository: recovery,
+                              externalChangeIO: files.io)
+        store.installInMemoryBacking(at: files.url, data: files.original, fingerprint: files.version.fingerprint)
+        store.onRemoteImageBackingChanged = { files.reportBackingChange() }
+    }
+
+    var snapshot: DocumentRecoverySnapshot? { recovery.records[store.recoveryID] }
+    var state: State { State(store, snapshot: snapshot) }
+    var effects: Effects {
+        Effects(io: files.calls, observations: files.observations.count, watchBinds: watcher.watchedURLs.count,
+                watchStops: watcher.stopCount, recoveryWrites: recovery.writes, recoveryRemoves: recovery.removes,
+                timers: files.timers.count)
+    }
+
+    func seedUndo() {
+        store.undoManager.beginUndoGrouping()
+        store.undoManager.registerUndo(withTarget: files) { _ in }
+        store.undoManager.endUndoGrouping()
+    }
+
+    func startObservation() throws -> Int {
+        let index = files.observations.count
+        watcher.fire()
+        try #require(files.observations.count == index + 1)
+        return index
+    }
+
+    func observeChange(_ text: String) throws {
+        files.change(text)
+        let index = try startObservation()
+        try files.deliver(index, .success(files.version))
+    }
+
+    func requestReload(_ text: String = "Disk update\n") throws -> UUID {
+        try observeChange(text)
+        return try #require(store.pendingExternalReload)
+    }
+
+    func approveReload(_ text: String = "Approved disk update\n") throws -> UUID {
+        store.text = "User draft"
+        try observeChange(text)
+        try #require(store.hasExternalConflict)
+        let approved = try store.resolveInMemoryConflict(reloadingFromDisk: true)
+        try #require(approved)
+        return try #require(store.pendingExternalReload)
+    }
+}
+
+@MainActor
+struct ExternalReloadLifecycleTests {
+    private let anchor = ViewportAnchor(sourceLine: 2, scrollFraction: 0.5)
+
+    @Test(arguments: [false, true])
+    func successfulCloseIgnoresLateReloadAndOldWatcher(discardRecovery: Bool) throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        let request = try fixture.requestReload()
+        let oldWatcherEvent = try #require(fixture.watcher.onEvent)
+        store.editorJumpAnchor = anchor
+        store.previewJumpAnchor = ViewportAnchor(sourceLine: 1, scrollFraction: 0)
+        fixture.seedUndo()
+        try #require(store.undoManager.canUndo)
+        try #require(fixture.snapshot != nil)
+
+        try #require(store.closeDocument(discardRecovery: discardRecovery))
+        #expect(fixture.watcher.onEvent == nil)
+        #expect(store.pendingExternalReload == nil)
+        #expect(store.pendingConflictReload == nil)
+        #expect((fixture.snapshot == nil) == discardRecovery)
+        let closed = fixture.state
+        let effects = fixture.effects
+
+        store.completeExternalReload(requestID: request, anchor: nil)
+        store.completeExternalReload(requestID: request, anchor: ViewportAnchor(sourceLine: 3, scrollFraction: 1))
+        oldWatcherEvent()
+
+        #expect(fixture.state == closed)
+        #expect(fixture.effects == effects)
+    }
+
+    @Test(arguments: [false, true])
+    func successfulCloseDiscardsPendingConflictConsent(discardRecovery: Bool) throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        let request = try fixture.approveReload()
+        try #require(store.pendingConflictReload != nil)
+        try #require(fixture.snapshot?.text == "User draft")
+
+        try #require(store.closeDocument(discardRecovery: discardRecovery))
+        #expect(store.pendingConflictReload == nil)
+        #expect(store.pendingExternalReload == nil)
+        #expect(store.hasExternalConflict)
+        #expect(store.text == "User draft")
+        #expect((fixture.snapshot == nil) == discardRecovery)
+        let state = fixture.state
+        let effects = fixture.effects
+
+        store.completeExternalReload(requestID: request, anchor: anchor)
+        #expect(fixture.state == state)
+        #expect(fixture.effects == effects)
+    }
+
+    @Test(arguments: [false, true])
+    func unsuccessfulCloseKeepsConsentAndWatcher(removeFails: Bool) throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        defer { store.closeDocument(discardRecovery: false) }
+        let request = try fixture.approveReload()
+        let compared = try #require(store.pendingConflictReload)
+        let before = fixture.effects
+        if removeFails {
+            fixture.recovery.failRemoval = true
+            #expect(!store.closeDocument(discardRecovery: true))
+            #expect(store.alert != nil)
+            #expect(fixture.effects.recoveryRemoves == before.recoveryRemoves + 1)
+        }
+        // Canceling at the prompt leaves the Store untouched.
+        #expect(store.pendingExternalReload == request)
+        #expect(store.pendingConflictReload?.disk == compared.disk)
+        #expect(fixture.watcher.onEvent != nil)
+        #expect(fixture.effects.watchStops == before.watchStops)
+        #expect(fixture.effects.recoveryWrites == before.recoveryWrites)
+        #expect(fixture.snapshot?.text == "User draft")
+
+        store.completeExternalReload(requestID: request, anchor: anchor)
+        #expect(store.text == "Approved disk update\n")
+        #expect(store.previewJumpAnchor == anchor)
+        #expect(!store.isDirty)
+        let after = fixture.effects
+        #expect(after.io.reloads == before.io.reloads + 1)
+        #expect(after.watchBinds == before.watchBinds + 1)
+        #expect(after.recoveryWrites == before.recoveryWrites + 1)
+        store.completeExternalReload(requestID: request, anchor: nil)
+        #expect(fixture.effects == after)
+    }
+
+    @Test(arguments: [false, true])
+    func validReloadPreservesDocumentAndConsumesRequestOnce(useAnchor: Bool) throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        defer { store.closeDocument(discardRecovery: false) }
+        let originalID = store.documentIdentity
+        let recoveryID = store.recoveryID
+        #expect(store.fileFormat.hasBOM)
+        let request = try fixture.requestReload()
+        fixture.seedUndo()
+        try #require(store.undoManager.canUndo)
+        let before = fixture.effects
+        let captured = useAnchor ? anchor : nil
+
+        store.completeExternalReload(requestID: request, anchor: captured)
+
+        #expect(store.text == "Disk update\n")
+        #expect(store.fileFormat == MarkdownFileFormat())
+        #expect(store.lastKnownFingerprint == fixture.files.version.fingerprint)
+        #expect(store.documentIdentity == originalID)
+        #expect(store.recoveryID == recoveryID)
+        #expect(store.pendingExternalReload == nil)
+        #expect(store.pendingConflictReload == nil)
+        #expect(!store.isDirty && !store.hasExternalConflict && !store.backingFileMissing)
+        #expect(store.editorJumpAnchor == captured && store.previewJumpAnchor == captured)
+        #expect(!store.undoManager.canUndo)
+        let snapshot = try #require(fixture.snapshot)
+        #expect(snapshot.text == store.text && !snapshot.isDirty && snapshot.format == store.fileFormat)
+        #expect(snapshot.fingerprint == store.lastKnownFingerprint && snapshot.requiresConflictReview == nil)
+        let after = fixture.effects
+        #expect(after.io.locations == before.io.locations + 1)
+        #expect(after.io.reloads == before.io.reloads + 1)
+        #expect(after.io.saves == 0 && after.io.pickers == 0)
+        #expect(after.watchBinds == before.watchBinds + 1)
+        #expect(after.recoveryWrites == before.recoveryWrites + 1)
+        let state = fixture.state
+        store.completeExternalReload(requestID: request, anchor: useAnchor ? nil : anchor)
+        #expect(fixture.effects == after)
+        #expect(fixture.state == state)
+    }
+
+    @Test func newInputDuringAnchorCaptureKeepsDraftAndUndo() throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        defer { store.closeDocument(discardRecovery: false) }
+        let request = try fixture.requestReload()
+        store.text = "Typed while capturing"
+        fixture.seedUndo()
+        let before = fixture.effects
+        let fingerprint = store.lastKnownFingerprint
+
+        store.completeExternalReload(requestID: request, anchor: anchor)
+
+        #expect(store.text == "Typed while capturing")
+        #expect(store.isDirty && store.hasExternalConflict && store.externalConflictRequest != nil)
+        #expect(store.undoManager.canUndo)
+        #expect(store.lastKnownFingerprint == fingerprint)
+        #expect(store.editorJumpAnchor == nil && store.previewJumpAnchor == nil)
+        #expect(fixture.effects.watchBinds == before.watchBinds)
+        #expect(fixture.effects.recoveryWrites == before.recoveryWrites + 1)
+        #expect(fixture.snapshot?.text == store.text)
+    }
+
+    @Test(arguments: [false, true])
+    func expiredComparisonNeedsNewConsentAndCannotConsumeNewRequest(identityOnly: Bool) throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        defer { store.closeDocument(discardRecovery: false) }
+        let old = try fixture.approveReload()
+        fixture.seedUndo()
+        if identityOnly {
+            fixture.files.inode += 1
+        } else {
+            fixture.files.change("New disk version\n")
+        }
+        let before = fixture.effects
+
+        store.completeExternalReload(requestID: old, anchor: anchor)
+        #expect(store.text == "User draft")
+        #expect(store.undoManager.canUndo && store.hasExternalConflict && store.isDirty)
+        #expect(store.externalConflictRequest != nil)
+        #expect(store.pendingExternalReload == nil && store.pendingConflictReload == nil)
+        #expect(fixture.effects.watchBinds == before.watchBinds)
+        #expect(fixture.effects.io.reloads == before.io.reloads + 1)
+
+        let approved = try store.resolveInMemoryConflict(reloadingFromDisk: true)
+        try #require(approved)
+        let next = try #require(store.pendingExternalReload)
+        #expect(next != old)
+        let pending = fixture.state
+        let afterReview = fixture.effects
+        store.completeExternalReload(requestID: old, anchor: ViewportAnchor(sourceLine: 1, scrollFraction: 0))
+        #expect(fixture.effects == afterReview)
+        #expect(fixture.state == pending)
+        store.completeExternalReload(requestID: next, anchor: anchor)
+        #expect(store.text == (identityOnly ? "Approved disk update\n" : "New disk version\n"))
+        #expect(!store.isDirty && !store.hasExternalConflict)
+        #expect(store.editorJumpAnchor == anchor && store.previewJumpAnchor == anchor)
+        #expect(fixture.effects.watchBinds == afterReview.watchBinds + 1)
+    }
+
+    @Test func keepingEditorVersionRevokesEarlierReload() throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        defer { store.closeDocument(discardRecovery: false) }
+        let old = try fixture.requestReload()
+        store.text = "Keep this draft"
+        try fixture.observeChange("Disk changed again\n")
+        let kept = try store.resolveInMemoryConflict(reloadingFromDisk: false)
+        try #require(kept)
+        #expect(store.pendingExternalReload == nil && store.pendingConflictReload == nil)
+        #expect(store.text == "Keep this draft" && store.isDirty && !store.hasExternalConflict)
+        let state = fixture.state
+        let effects = fixture.effects
+
+        store.completeExternalReload(requestID: old, anchor: anchor)
+        #expect(fixture.state == state)
+        #expect(fixture.effects == effects)
+        #expect(fixture.snapshot?.text == "Keep this draft")
+        #expect(fixture.snapshot?.requiresConflictReview == true)
+    }
+}
+
+@MainActor
+struct ExternalObservationOrderingTests {
+    @Test(arguments: [false, true])
+    func watcherMissingSupersedesInFlightRead(withDraft: Bool) throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        defer { store.closeDocument(discardRecovery: false) }
+        if withDraft { store.text = "Unwritten draft" }
+        let initial = fixture.state
+        let originalIdentity = try #require(fixture.snapshot?.identity?.bookmark)
+        fixture.files.date = fixture.files.date.addingTimeInterval(1)
+        let oldResult = fixture.files.version
+        let observation = try fixture.startObservation()
+        let before = fixture.effects
+
+        fixture.files.location = .failure(DocumentFileAccessError.missing)
+        fixture.watcher.fire()
+
+        let missing = fixture.state
+        let effects = fixture.effects
+        #expect(store.backingFileMissing && store.isDirty && !store.hasExternalConflict)
+        #expect(missing.text == initial.text && missing.format == initial.format)
+        #expect(missing.fingerprint == initial.fingerprint && missing.documentID == initial.documentID)
+        #expect(missing.recoveryID == initial.recoveryID && missing.url == initial.url)
+        #expect(effects.io.locations == before.io.locations + 1)
+        #expect(effects.observations == before.observations)
+        #expect(effects.recoveryWrites == before.recoveryWrites + 1)
+        let snapshot = try #require(fixture.snapshot)
+        #expect(snapshot.text == initial.text && snapshot.isDirty && snapshot.format == initial.format)
+        #expect(snapshot.fingerprint == initial.fingerprint && snapshot.identity?.bookmark == originalIdentity)
+        #expect(snapshot.requiresConflictReview == nil && snapshot.id == initial.recoveryID)
+
+        try fixture.files.deliver(observation, .success(oldResult))
+        try fixture.files.deliver(observation, .success(oldResult))
+        #expect(fixture.state == missing)
+        #expect(fixture.effects == effects)
+    }
+
+    @Test func directMissingSupersedesStaleSuccessesAndErrors() throws {
+        enum OldResult: CaseIterable {
+            case sameHash, differentHash, contentChanged, missing, identityChanged
+
+            @MainActor
+            func value(_ files: MemoryExternalBacking) -> Result<DocumentStore.WatchedVersion, Error> {
+                switch self {
+                case .sameHash:
+                    files.date = files.date.addingTimeInterval(1)
+                    return .success(files.version)
+                case .differentHash:
+                    files.change("Old external bytes")
+                    return .success(files.version)
+                case .contentChanged: return .failure(DocumentFileAccessError.contentChanged)
+                case .missing: return .failure(DocumentFileAccessError.missing)
+                case .identityChanged: return .failure(DocumentFileAccessError.identityChanged)
+                }
+            }
+        }
+
+        for variant in OldResult.allCases {
+            let fixture = try ExternalChangeMemoryFixture()
+            let store = fixture.store
+            defer { store.closeDocument(discardRecovery: false) }
+            let initial = fixture.state
+            let index = try fixture.startObservation()
+            let result = variant.value(fixture.files)
+            let before = fixture.effects
+            fixture.files.location = .failure(DocumentFileAccessError.missing)
+            try #require(store.refreshFileLocation() != nil)
+            #expect(store.backingFileMissing && store.isDirty)
+            #expect(store.lastKnownFingerprint == initial.fingerprint)
+            #expect(fixture.effects.recoveryWrites == before.recoveryWrites + 1)
+            #expect(fixture.effects.observations == before.observations)
+            let missing = fixture.state
+            let effects = fixture.effects
+
+            try fixture.files.deliver(index, result)
+            try fixture.files.deliver(index, result)
+            #expect(fixture.state == missing)
+            #expect(fixture.effects == effects)
+            #expect(fixture.snapshot?.text == initial.text && fixture.snapshot?.isDirty == true)
+        }
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func onlyNewestObservationCommitsOnce(newerFirst: Bool, changedBytes: Bool) throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        defer { store.closeDocument(discardRecovery: false) }
+        let older = try fixture.startObservation()
+        let newer = try fixture.startObservation()
+        let initial = fixture.state
+        let before = fixture.effects
+        if changedBytes { fixture.files.change("Latest bytes\n") }
+        else { fixture.files.date = fixture.files.date.addingTimeInterval(1) }
+        let latest = fixture.files.version
+
+        if !newerFirst {
+            try fixture.files.deliver(older, .failure(DocumentFileAccessError.missing))
+            #expect(fixture.state == initial)
+            #expect(fixture.effects == before)
+        }
+        try fixture.files.deliver(newer, .success(latest))
+        #expect(!store.hasExternalConflict && !store.isDirty)
+        #expect(store.text == initial.text && store.fileFormat == initial.format)
+        #expect((store.pendingExternalReload != nil) == changedBytes)
+        #expect(store.lastKnownFingerprint == (changedBytes ? initial.fingerprint : latest.fingerprint))
+        #expect(fixture.effects.io.identities == before.io.identities + (changedBytes ? 0 : 1))
+        #expect(fixture.effects.recoveryWrites == before.recoveryWrites)
+        #expect(fixture.effects.watchBinds == before.watchBinds)
+        let newest = fixture.state
+        let effects = fixture.effects
+        if newerFirst { try fixture.files.deliver(older, .failure(DocumentFileAccessError.missing)) }
+        try fixture.files.deliver(newer, .success(latest))
+
+        #expect(fixture.state == newest)
+        #expect(fixture.effects == effects)
+    }
+
+    @Test func currentMissingReadOnlyRechecksLocationOnce() throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        defer { store.closeDocument(discardRecovery: false) }
+        let index = try fixture.startObservation()
+        let state = fixture.state
+        let before = fixture.effects
+        // The current file still verifies at its original URL and fingerprint.
+        try fixture.files.deliver(index, .failure(DocumentFileAccessError.missing))
+        #expect(fixture.state == state)
+        #expect(fixture.effects.io.locations == before.io.locations + 1)
+        let effects = fixture.effects
+        try fixture.files.deliver(index, .failure(DocumentFileAccessError.missing))
+        #expect(fixture.effects == effects)
+        #expect(fixture.state == state)
+    }
+
+    @Test func successfulLocationRecheckDoesNotReviveAnInvalidatedRead() throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        defer { store.closeDocument(discardRecovery: false) }
+        store.text = "Preserve this draft"
+        let index = try fixture.startObservation()
+        fixture.files.date = fixture.files.date.addingTimeInterval(1)
+        let stale = fixture.files.version
+        let original = fixture.state
+        fixture.files.location = .failure(DocumentFileAccessError.missing)
+        store.refreshFileLocation()
+        #expect(store.backingFileMissing && store.isDirty)
+        fixture.files.location = .success(fixture.files.url)
+        let verified = try #require(store.refreshFileLocation()).get()
+        #expect(verified == original.url)
+        #expect(!store.backingFileMissing && store.isDirty)
+        #expect(store.lastKnownFingerprint == original.fingerprint)
+        let fresh = fixture.state
+        let effects = fixture.effects
+
+        try fixture.files.deliver(index, .success(stale))
+        #expect(fixture.state == fresh)
+        #expect(fixture.effects == effects)
+        try fixture.observeChange("New file contents\n")
+        #expect(store.hasExternalConflict && store.isDirty && store.externalConflictRequest != nil)
+        #expect(store.text == original.text)
+        #expect(store.lastKnownFingerprint == original.fingerprint)
+        #expect(fixture.effects.recoveryWrites == effects.recoveryWrites + 1)
+    }
+
+    @Test(arguments: [false, true])
+    func missingDiscardsEarlierReloadAndApproval(withConsent: Bool) throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        defer { store.closeDocument(discardRecovery: false) }
+        let old = withConsent ? try fixture.approveReload() : try fixture.requestReload()
+        #expect((store.pendingConflictReload != nil) == withConsent)
+        fixture.files.location = .failure(DocumentFileAccessError.missing)
+        store.refreshFileLocation()
+        #expect(store.pendingExternalReload == nil && store.pendingConflictReload == nil)
+        #expect(store.backingFileMissing && store.isDirty)
+        #expect(store.hasExternalConflict == withConsent)
+        let state = fixture.state
+        let effects = fixture.effects
+        let anchor = ViewportAnchor(sourceLine: 2, scrollFraction: 0.5)
+
+        store.completeExternalReload(requestID: old, anchor: anchor)
+        #expect(fixture.state == state)
+        #expect(fixture.effects == effects)
+        #expect(fixture.snapshot?.text == state.text && fixture.snapshot?.isDirty == true)
+    }
+
+    @Test func missingCancelsCapturedAutosaveAndNewDraftRemainsRecoverable() throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        defer { store.closeDocument(discardRecovery: false) }
+        store.text = "First draft"
+        let timers = fixture.files.timers
+        try #require(timers.count == 2)
+        #expect(timers.allSatisfy { !$0.task.isCancelled })
+        fixture.files.location = .failure(DocumentFileAccessError.missing)
+        store.refreshFileLocation()
+        #expect(timers.allSatisfy { $0.task.isCancelled })
+        let afterMissing = fixture.effects
+
+        store.text = "Newest recovery draft"
+        for timer in timers { timer.fire() }
+        #expect(store.autosaveExecutionID == nil)
+        #expect(fixture.effects == afterMissing)
+        #expect(fixture.effects.io.saves == 0 && fixture.effects.io.pickers == 0)
+        #expect(fixture.snapshot?.text == "First draft")
+        try #require(store.persistRecoveryNow())
+        #expect(fixture.effects.recoveryWrites == afterMissing.recoveryWrites + 1)
+        let snapshot = try #require(fixture.snapshot)
+        #expect(snapshot.text == "Newest recovery draft" && snapshot.isDirty)
+        #expect(snapshot.format == store.fileFormat && snapshot.fingerprint == store.lastKnownFingerprint)
+        #expect(snapshot.requiresConflictReview == nil && snapshot.id == store.recoveryID)
+    }
+
+    @Test func temporaryLocationFailuresKeepExistingStateAndOldBindingIsIgnored() throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        defer { store.closeDocument(discardRecovery: false) }
+        let initial = fixture.state
+        let failures: [Error] = [DocumentFileAccessError.busy, DocumentFileAccessError.io(EACCES),
+                                 CancellationError(), DocumentFileAccessError.identityChanged]
+        let initialEffects = fixture.effects
+        for error in failures {
+            fixture.files.location = .failure(error)
+            guard case .failure? = store.refreshFileLocation() else {
+                Issue.record("Expected a temporary location failure")
+                return
+            }
+            #expect(fixture.state == initial)
+        }
+        #expect(fixture.effects.io.locations == initialEffects.io.locations + failures.count)
+        #expect(fixture.effects.recoveryWrites == initialEffects.recoveryWrites)
+        fixture.files.location = .success(fixture.files.url)
+        let staleBinding = try #require(fixture.watcher.onEvent)
+        let staleObservation = try fixture.startObservation()
+        let newURL = fixture.files.url.deletingLastPathComponent().appendingPathComponent("moved.md")
+        fixture.files.location = .success(newURL)
+        let refreshed = try store.refreshFileLocation()?.get()
+        try #require(refreshed == newURL)
+        #expect(fixture.watcher.watchedURLs == [fixture.files.url, newURL])
+        let moved = fixture.state
+        let effects = fixture.effects
+
+        staleBinding()
+        try fixture.files.deliver(staleObservation, .failure(DocumentFileAccessError.missing))
+        #expect(fixture.state == moved)
+        #expect(fixture.effects == effects)
+    }
+
+    @Test func editDuringCurrentReadTriggersConflictInsteadOfDiscardingObservation() throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        defer { store.closeDocument(discardRecovery: false) }
+        let index = try fixture.startObservation()
+        store.text = "Draft typed during read"
+        fixture.files.change("External edit\n")
+        let before = fixture.effects
+        try fixture.files.deliver(index, .success(fixture.files.version))
+        #expect(store.hasExternalConflict && store.externalConflictRequest != nil && store.isDirty)
+        #expect(store.text == "Draft typed during read" && store.pendingExternalReload == nil)
+        #expect(fixture.effects.watchBinds == before.watchBinds)
+        #expect(fixture.effects.recoveryWrites == before.recoveryWrites + 1)
+    }
+
+    @Test func approvedDiskIdentityMismatchStillRequiresReview() throws {
+        let fixture = try ExternalChangeMemoryFixture()
+        let store = fixture.store
+        defer { store.closeDocument(discardRecovery: false) }
+        store.text = "Keep draft"
+        try fixture.observeChange("Approved disk bytes\n")
+        let kept = try store.resolveInMemoryConflict(reloadingFromDisk: false)
+        try #require(kept)
+        let fingerprint = store.lastKnownFingerprint
+        #expect(!store.hasExternalConflict && store.isDirty)
+        fixture.files.inode += 1
+        let index = try fixture.startObservation()
+        let before = fixture.effects
+        try fixture.files.deliver(index, .success(fixture.files.version))
+        #expect(store.hasExternalConflict && store.externalConflictRequest != nil)
+        #expect(store.text == "Keep draft" && store.lastKnownFingerprint == fingerprint)
+        #expect(fixture.effects.watchBinds == before.watchBinds)
+        #expect(fixture.effects.recoveryWrites == before.recoveryWrites + 1)
+        #expect(fixture.snapshot?.requiresConflictReview == true)
     }
 }

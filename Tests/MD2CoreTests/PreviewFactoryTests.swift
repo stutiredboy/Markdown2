@@ -91,11 +91,16 @@ final class PreviewFactoryTests: XCTestCase {
         let table = #"{\rtf1\ansi{\fonttbl\f0\fnil\fcharset0 Helvetica;}{\*\expandedcolortbl;\cssrgb\c0\c0\c0;}\deftab720 "#
         let flat = AutolinkRTFFixture.service(link, head: table, style: #"\f0\fsmilli16000 "#)
         XCTAssertTrue(PreviewRTFReference.acceptsStructure(flat, text: link, href: link))
-        let raw = try XCTUnwrap(String(data: service, encoding: .ascii))
-        let blocked = [#"{\v1}"#, #"{\v-1}"#, #"{\v+1}"#, #"{\bin1x}"#, #"{\bin-1}"#,
+        let raw: String = try XCTUnwrap(String(data: service, encoding: .ascii))
+        let blocked: [String] = [#"{\v1}"#, #"{\v-1}"#, #"{\v+1}"#, #"{\bin1x}"#, #"{\bin-1}"#,
                        #"{\object1}"#, #"{\NeXTGraphic2}"#, #"{\*\unknown1}"#, #"{\annotation0}"#,
                        #"{\field{\*\fldinst{HYPERLINK "https://wrong.test/"}}{\fldrslt x}}"#]
-        let invalid = blocked.map { Data((raw.dropLast() + $0 + "}").utf8) } + [
+        let prefix = String(raw.dropLast())
+        let blockedData: [Data] = blocked.map { fragment in
+            let sample: String = prefix + fragment + "}"
+            return Data(sample.utf8)
+        }
+        let otherInvalid: [Data] = [
             Data(service.dropLast()), Data(service.dropFirst()), service + Data("!".utf8), native,
             AutolinkRTFFixture.service(link, href: "https://wrong.test/"),
             AutolinkRTFFixture.service(String(link.dropLast()), href: link),
@@ -104,6 +109,7 @@ final class PreviewFactoryTests: XCTestCase {
             Data(raw.replacingOccurrences(of: "HYPERLINK", with: "INCLUDETEXT").utf8),
             Data(raw.replacingOccurrences(of: #"\b "# + link, with: #"\b x"# + link).utf8)
         ]
+        let invalid: [Data] = blockedData + otherInvalid
         for value in invalid {
             XCTAssertFalse(PreviewRTFReference.acceptsStructure(value, text: link, href: link))
             XCTAssertNil(PreviewRTFReference.nativeAutolink(from: value, link: link))

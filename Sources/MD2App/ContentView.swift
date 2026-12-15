@@ -427,8 +427,8 @@ struct ContentView: View {
             }
         }
         .onChange(of: document.pendingExternalReload) { _, token in
-            guard token != nil else { return }
-            captureAnchorForExternalReload()
+            guard let token else { return }
+            captureAnchorForExternalReload(requestID: token)
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSUndoManagerDidUndoChange, object: document.undoManager)) { _ in
             keepPreviewPositionAcrossHistoryChange()
@@ -724,16 +724,16 @@ struct ContentView: View {
     /// reload in place: capture the live viewport anchor of the surface the
     /// user is looking at (same machinery as a mode switch) and hand it back,
     /// so the refreshed content lands where the user was reading.
-    private func captureAnchorForExternalReload() {
+    private func captureAnchorForExternalReload(requestID: UUID) {
         switch mode {
         case .write, .split:
             var anchor = editorAnchorForPreview()
             // The disk revision will use a different UTF-16 coordinate space.
             anchor.editorPosition = nil
-            document.completeExternalReload(anchor: anchor)
+            document.completeExternalReload(requestID: requestID, anchor: anchor)
         case .read:
             previewViewport.currentAnchor { fresh in
-                document.completeExternalReload(anchor: previewAnchorForEditor(fresh: fresh))
+                document.completeExternalReload(requestID: requestID, anchor: previewAnchorForEditor(fresh: fresh))
             }
         }
     }

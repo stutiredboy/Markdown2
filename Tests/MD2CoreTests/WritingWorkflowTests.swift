@@ -67,6 +67,80 @@ struct WritingWorkflowTests {
         }
     }
 
+    @Test func mathBlockWithoutLineEndingKeepsSelectedBytesAndInsertionPoints() throws {
+        let result = try checkMathEdit("前🙂x后", at: NSRange(location: 3, length: 1),
+                                       expected: "前🙂\n$$x$$\n后", selection: NSRange(location: 6, length: 1))
+        let mapped = MarkdownRenderer().render(result, includeDisplayFormulaEdits: true).displayFormulaEdits[2]
+        #expect(mapped?.range == NSRange(location: 6, length: 1))
+        for (offset, expected, caret) in [(0, "$$$$\nab", 2), (1, "a\n$$$$\nb", 4), (2, "ab\n$$$$", 5)] {
+            try checkMathEdit("ab", at: NSRange(location: offset, length: 0),
+                              expected: expected, selection: NSRange(location: caret, length: 0))
+        }
+        let empty = NSRange(location: 0, length: 0)
+        let inside = NSRange(location: 2, length: 0)
+        try checkMathEdit("", at: empty, expected: "$$$$", selection: inside)
+        try checkMathEdit("$$$$", at: inside, expected: "", selection: empty)
+        try checkMathEdit(" ", at: NSRange(location: 1, length: 0),
+                          expected: " \n$$$$", selection: NSRange(location: 4, length: 0))
+        try checkMathEdit(" x ", at: NSRange(location: 0, length: 3),
+                          expected: "$$ x $$", selection: NSRange(location: 2, length: 3))
+        try checkMathEdit("$$x$$", at: NSRange(location: 2, length: 1),
+                          expected: "x", selection: NSRange(location: 0, length: 1))
+    }
+
+    @Test func mathBlockKeepsSelectedLineEndingsAndUsesLocalSeparators() throws {
+        try checkMathEdit("a\nb", at: NSRange(location: 1, length: 1),
+                          expected: "a\n$$\n\n$$\nb", selection: NSRange(location: 5, length: 1))
+        for ending in ["\n", "\r", "\r\n"] {
+            let width = ending.utf16.count
+            let multiline = "α\(ending)β"
+            let terminated = "a\(ending)"
+            try checkMathEdit(multiline, at: NSRange(location: 0, length: width + 2),
+                              expected: "$$\(ending)\(multiline)\(ending)$$",
+                              selection: NSRange(location: width + 2, length: width + 2))
+            try checkMathEdit(terminated, at: NSRange(location: 0, length: width + 1),
+                              expected: "$$\(ending)\(terminated)$$\(ending)",
+                              selection: NSRange(location: width + 2, length: width + 1))
+            try checkMathEdit(terminated, at: NSRange(location: width + 1, length: 0),
+                              expected: "\(terminated)$$$$", selection: NSRange(location: width + 3, length: 0))
+        }
+        try checkMathEdit("head\r\nab", at: NSRange(location: 7, length: 0),
+                          expected: "head\r\na\r\n$$$$\r\nb", selection: NSRange(location: 11, length: 0))
+        try checkMathEdit("head\nab\r\nlast", at: NSRange(location: 6, length: 0),
+                          expected: "head\na\r\n$$$$\r\nb\r\nlast", selection: NSRange(location: 10, length: 0))
+        let original = "前\r\n😀x"
+        let before = NSRange(location: 3, length: 3)
+        let after = NSRange(location: 5, length: 3)
+        try checkMathEdit(original, at: before, expected: "前\r\n$$😀x$$", selection: after)
+        try checkMathEdit("前\r\n$$😀x$$", at: after, expected: original, selection: before)
+    }
+
+    @Test func mathBlockRejectsWhitespaceAndPartialCharacters() {
+        for (source, location, length) in [(" ", 0, 1), ("a\r\nb", 2, 0), ("😀", 1, 0), ("e\u{301}", 1, 1)] {
+            let selection = NSRange(location: location, length: length)
+            #expect(MarkdownEditing.edit(source, selection: selection, action: .mathBlock) == nil)
+        }
+    }
+
+    @discardableResult
+    private func checkMathEdit(_ source: String, at selection: NSRange, expected: String,
+                               selection expectedSelection: NSRange) throws -> String {
+        let edit = try #require(MarkdownEditing.edit(source, selection: selection, action: .mathBlock))
+        let original = source as NSString
+        let result = original.replacingCharacters(in: edit.range, with: edit.replacement)
+        #expect(result.utf8.elementsEqual(expected.utf8))
+        #expect(edit.selection == expectedSelection)
+        let selected = try #require(Range(edit.selection, in: result))
+        #expect(selected.lowerBound == result.endIndex || result.indices.contains(selected.lowerBound))
+        #expect(selected.upperBound == result.endIndex || result.indices.contains(selected.upperBound))
+        #expect(result[selected].utf8.elementsEqual(original.substring(with: selection).utf8))
+        let resultSource = result as NSString
+        let inserted = NSRange(location: edit.range.location, length: edit.replacement.utf16.count)
+        let undone = resultSource.replacingCharacters(in: inserted, with: original.substring(with: edit.range))
+        #expect(undone.utf8.elementsEqual(source.utf8))
+        return result
+    }
+
     @Test func indexedStylingEqualsCompleteScanIncludingOverlapsAndLineEndings() {
         let source = String(repeating: "# 标题🙂\r\n> **bold\r\nsecond**\n  - [x] task\r\n```\r\n\r\n    `x`\r\n```\n[**链接**](url) and *斜体*\n", count: 17)
         let plan = MarkdownStylePlan(source)

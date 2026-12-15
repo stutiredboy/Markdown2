@@ -651,24 +651,27 @@ public enum MarkdownEditing {
         let selected = source.substring(with: selection)
         guard !selected.contains("$$") else { return nil }
         let lines = MarkdownSourceLine.scan(text)
-        guard let structure = MarkdownRenderer.sourceStructure(lines) else { return nil }
+        guard let structure = MarkdownRenderer.sourceStructure(lines), structure.rows.count == lines.count else { return nil }
         let start = selection.location, end = NSMaxRange(selection)
         let first = MarkdownSourceLine.index(of: start, in: lines)
         let last = MarkdownSourceLine.index(of: max(start, end - 1), in: lines)
+        guard lines.indices.contains(first), lines.indices.contains(last), first <= last else { return nil }
         let localEnding = lines[first].ending
         let previousEnding = first > 0 ? lines[first - 1].ending : ""
-        let newline = !localEnding.isEmpty ? localEnding : (previousEnding.isEmpty ? "\\n" : previousEnding)
+        let newline = !localEnding.isEmpty ? localEnding : (previousEnding.isEmpty ? "\n" : previousEnding)
         let reverse = first == last && start >= 2 && end + 2 <= source.length
             && source.substring(with: NSRange(location: start - 2, length: 2)) == "$$"
             && source.substring(with: NSRange(location: end, length: 2)) == "$$"
             && start - 2 == lines[first].offset
             && end + 2 == lines[first].offset + lines[first].body.utf16.count
         let edit: Edit
+        let formulaBounds: (start: Int, end: Int)?
         if reverse {
             guard structure.rows[first].kind == .formula, structure.rows[first].parent == nil,
                   structure.rows[first].blockStart == first else { return nil }
             edit = replacing(NSRange(location: start - 2, length: selection.length + 4), with: selected,
                              selection: NSRange(location: start - 2, length: selection.length))
+            formulaBounds = nil
         } else {
             guard (first...last).allSatisfy({
                 let row = structure.rows[$0]
@@ -688,10 +691,12 @@ public enum MarkdownEditing {
             let trailing = selected.last?.isNewline == true ? newline : after
             edit = replacing(selection, with: open + selected + close + trailing,
                              selection: NSRange(location: start + open.utf16.count, length: selection.length))
+            formulaBounds = (start + before.utf16.count,
+                             edit.range.location + edit.replacement.utf16.count - trailing.utf16.count)
         }
         let candidate = source.replacingCharacters(in: edit.range, with: edit.replacement)
         let output = MarkdownSourceLine.scan(candidate)
-        guard let verified = MarkdownRenderer.sourceStructure(output) else { return nil }
+        guard let verified = MarkdownRenderer.sourceStructure(output), verified.rows.count == output.count else { return nil }
         let changeInRows = output.count - lines.count
         for oldRow in lines.indices where oldRow < first || oldRow > last {
             let newRow = oldRow < first ? oldRow : oldRow + changeInRows
@@ -699,21 +704,23 @@ public enum MarkdownEditing {
                   structure.rows[oldRow].kind == verified.rows[newRow].kind,
                   output[newRow].body.utf8.elementsEqual(lines[oldRow].body.utf8) else { return nil }
         }
-        if reverse {
-            guard verified.rows[first].kind == .paragraph || verified.rows[first].kind == .blank,
-                  verified.rows[first].parent == nil else { return nil }
-        } else {
-            let formulaStart = first + (start == lines[first].offset ? 0 : 1)
-            let formulaEnd = MarkdownSourceLine.index(of: NSMaxRange(edit.range) + edit.replacement.utf16.count
-                - edit.range.length - 1, in: output)
-            guard verified.rows[formulaStart].blockStart == formulaStart,
-                  verified.rows[formulaStart].kind == .formula, verified.rows[formulaStart].parent == nil else { return nil }
-            for row in first...max(formulaEnd, last + changeInRows) {
+        let candidateSource = candidate as NSString
+        if let bounds = formulaBounds {
+            guard bounds.start >= 0, bounds.start < bounds.end, bounds.end <= candidateSource.length else { return nil }
+            let formulaStart = MarkdownSourceLine.index(of: bounds.start, in: output)
+            let formulaEnd = MarkdownSourceLine.index(of: bounds.end - 1, in: output)
+            let affectedEnd = last + changeInRows
+            guard first <= formulaStart, formulaStart <= formulaEnd, formulaEnd <= affectedEnd,
+                  output.indices.contains(first), output.indices.contains(affectedEnd),
+                  output[formulaStart].offset == bounds.start,
+                  output[formulaEnd].offset + output[formulaEnd].body.utf16.count == bounds.end else { return nil }
+            for row in first...affectedEnd {
                 let current = verified.rows[row]
-                if current.kind == .formula {
-                    guard current.blockStart == formulaStart, current.parent == nil else { return nil }
-                } else if current.kind != .paragraph && current.kind != .blank || current.parent != nil {
-                    return nil
+                guard current.parent == nil else { return nil }
+                if row >= formulaStart && row <= formulaEnd {
+                    guard current.kind == .formula, current.blockStart == formulaStart else { return nil }
+                } else {
+                    guard current.kind == .paragraph || current.kind == .blank else { return nil }
                 }
             }
             if !selected.isEmpty, !selected.contains(where: \.isNewline) {
@@ -722,7 +729,13 @@ public enum MarkdownEditing {
                 guard let mapped = map.edits[formulaStart + 1],
                       NSIntersectionRange(mapped.range, edit.selection) == mapped.range else { return nil }
             }
+        } else {
+            guard output.indices.contains(first), verified.rows[first].parent == nil,
+                  verified.rows[first].kind == .paragraph || verified.rows[first].kind == .blank else { return nil }
         }
+        guard edit.selection.location >= 0, NSMaxRange(edit.selection) <= candidateSource.length,
+              hasCompleteCharacters(candidateSource, edit.selection),
+              candidateSource.substring(with: edit.selection).utf8.elementsEqual(selected.utf8) else { return nil }
         return edit
     }
 
