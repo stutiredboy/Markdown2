@@ -95,6 +95,16 @@ struct MarkdownTableEditingTests {
         #expect(MarkdownTableEditing.result(tall, selection: NSRange(location: 2, length: 0), action: .nextCell) == .failure(.budget))
     }
 
+    @Test func thematicBreaksKeepWhitespaceAndGraphemeBoundaries() {
+        for line in ["---", " *\t*\u{2003}* ", "_\r\n_\u{0085}_"] {
+            #expect(MarkdownLine.isHorizontalRule(line))
+        }
+        for line in ["", " -- ", "- * -", "* * * text", "-\u{0301}--",
+                     "ordinary prose" + String(repeating: "-", count: 1_024)] {
+            #expect(!MarkdownLine.isHorizontalRule(line))
+        }
+    }
+
     @Test func rejectsInvalidUTF16AndPreservesNativeTabFallback() {
         let source = "| 🙂 | B |\n| - | - |"
         #expect(MarkdownTableEditing.edit(source, selection: NSRange(location: 3, length: 0), action: .nextCell) == nil)

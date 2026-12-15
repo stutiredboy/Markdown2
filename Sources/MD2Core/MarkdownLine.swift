@@ -73,13 +73,19 @@ enum MarkdownLine {
     }
 
     static func isHorizontalRule(_ line: String) -> Bool {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        let compact = trimmed.filter { !$0.isWhitespace }
-        guard compact.count >= 3 else { return false }
-
-        let characters = Set(compact)
-        return characters == Set<Character>(["-"]) ||
-            characters == Set<Character>(["*"]) ||
-            characters == Set<Character>(["_"])
+        var marker: Character?
+        var count = 0
+        // Preserve the trimmed Character boundaries and stop at the first
+        // disqualifying character, without copying the rest of a prose line.
+        for character in line.trimmingCharacters(in: .whitespaces) where !character.isWhitespace {
+            if let marker {
+                guard character == marker else { return false }
+            } else {
+                guard character == "-" || character == "*" || character == "_" else { return false }
+                marker = character
+            }
+            count += 1
+        }
+        return count >= 3
     }
 }

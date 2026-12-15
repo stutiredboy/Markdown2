@@ -8,8 +8,8 @@ import Testing
 @MainActor
 struct DeepEditorScrollTests {
     @Test func restoredWrappedPositionKeepsSelectionWithoutLayingOutTheTail() async throws {
-        let fixture = try EditorFixture()
-        let original = fixture.host(width: 640)
+        let fixture = try await EditorFixture.prepare()
+        let original = try fixture.host(width: 640)
         fixture.layout.ensureLayout(for: fixture.container)
         let paragraph = MarkdownEditorView.Coordinator.characterRange(
             ofLine: 1_203, in: fixture.storage.string as NSString
@@ -23,7 +23,7 @@ struct DeepEditorScrollTests {
         let position = try #require(anchor.editorPosition)
         #expect(position.characterIndex > 50_000)
         let targetWidth: CGFloat = 470
-        let target = fixture.host(width: targetWidth)
+        let target = try fixture.host(width: targetWidth)
         fixture.invalidateLayout()
 
         // Test the actual anchor restore and settle path. Its top-line
@@ -45,9 +45,9 @@ struct DeepEditorScrollTests {
         #expect(!fixture.editor.visibleRect.isEmpty)
     }
 
-    @Test func outlineAndFractionalLineJumpsKeepAnInteriorViewportExact() throws {
-        let fixture = try EditorFixture()
-        let host = fixture.host(width: 520)
+    @Test func outlineAndFractionalLineJumpsKeepAnInteriorViewportExact() async throws {
+        let fixture = try await EditorFixture.prepare()
+        let host = try fixture.host(width: 520)
         let line = 1_199
         fixture.invalidateLayout()
         #expect(fixture.apply(.init(sourceLine: line), at: host, initializesCaret: true))
@@ -73,9 +73,9 @@ struct DeepEditorScrollTests {
     }
 
     @Test func aProvisionalClipViewCannotConsumeTheRestoredAnchor() async throws {
-        let fixture = try EditorFixture(sectionCount: 40)
+        let fixture = try await EditorFixture.prepare(sectionCount: 40)
         let provisionalClip = ProvisionalEditorClipView()
-        let host = fixture.host(width: 520, clipView: provisionalClip)
+        let host = try fixture.host(width: 520, clipView: provisionalClip)
         let line = MarkdownEditorView.Coordinator.characterRange(
             ofLine: 123, in: fixture.storage.string as NSString
         )
@@ -113,9 +113,9 @@ struct DeepEditorScrollTests {
         #expect(abs(provisionalClip.bounds.minY - (fixture.rowTop(at: line.location) + 4)) < 1)
     }
 
-    @Test func bottomClampAndFractionFallbackUseTheExactHeightAfterResizeOrShrink() throws {
-        let fixture = try EditorFixture()
-        let host = fixture.host(width: 450)
+    @Test func bottomClampAndFractionFallbackUseTheExactHeightAfterResizeOrShrink() async throws {
+        let fixture = try await EditorFixture.prepare()
+        let host = try fixture.host(width: 450)
         let selection = NSRange(location: 4, length: 0)
         fixture.editor.setSelectedRange(selection)
 
@@ -167,10 +167,20 @@ private final class EditorFixture {
     let container: NSTextContainer
     let storage: NSTextStorage
     let view: MarkdownEditorView
+    private let style: MarkdownStylePlan
 
-    init(sectionCount: Int = 1_100) throws {
-        let paragraph = "A bilingual draft with **edits**, 中文自动换行 and meaningful details. "
-        let source = String(repeating: "# Notes\n\n" + String(repeating: paragraph, count: 4) + "\n\n", count: sectionCount)
+    static func prepare(sectionCount: Int = 1_100) async throws -> EditorFixture {
+        let style = await Task.detached {
+            let paragraph = "A bilingual draft with **edits**, 中文自动换行 and meaningful details. "
+            let source = String(repeating: "# Notes\n\n" + String(repeating: paragraph, count: 4) + "\n\n", count: sectionCount)
+            return MarkdownStylePlan(source)
+        }.value
+        return try EditorFixture(style: style)
+    }
+
+    private init(style: MarkdownStylePlan) throws {
+        self.style = style
+        let source = style.text
         editor = session.loadTextView(text: source)
         layout = try #require(editor.layoutManager)
         container = try #require(editor.textContainer)
@@ -182,14 +192,15 @@ private final class EditorFixture {
                                   lineSelection: .constant(nil), session: session)
     }
 
-    func host(width: CGFloat, clipView: NSClipView? = nil) -> Host {
+    func host(width: CGFloat, clipView: NSClipView? = nil) throws -> Host {
+        try #require((storage.string as NSString).isEqual(to: style.text))
         let scrollView = MarkdownEditorScrollView(frame: NSRect(x: 0, y: 0, width: width, height: 290))
         if let clipView { scrollView.contentView = clipView }
         let coordinator = view.makeCoordinator()
         session.host(in: scrollView, coordinator: coordinator)
         // Apply distinct glyph metrics for headers and inline emphasis, as a
         // live editor does, before explicitly invalidating the layout cache.
-        MarkdownTextStyler.apply(to: editor)
+        MarkdownTextStyler.apply(style, range: NSRange(location: 0, length: storage.length), to: editor)
         return (scrollView, coordinator)
     }
 
