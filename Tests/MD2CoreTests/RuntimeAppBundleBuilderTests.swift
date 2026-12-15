@@ -56,16 +56,55 @@ struct RuntimeAppBundleBuilderTests {
         #expect(fileManager.fileExists(atPath: copiedMarkerURL.path))
     }
 
-    /// The macOS 15 floor is half of the Settings-window fix (the launch
-    /// presentation opt-out is a macOS 15 API), and this generated plist is what
-    /// the dev build actually runs under — `Scripts/package_app.sh` owns the
-    /// release copy, which this test cannot see.
-    @Test func buildDeclaresMacOS15MinimumSystemVersion() throws {
+    /// The generated plist applies when SwiftPM's executable is run directly.
+    @Test func buildDeclaresMacOS26MinimumSystemVersion() throws {
         let (appURL, root) = try makeAppBundle()
         defer { try? FileManager.default.removeItem(at: root) }
 
         let plist = try readInfoPlist(at: appURL)
-        #expect(plist["LSMinimumSystemVersion"] as? String == "15.0")
+        #expect(plist["LSMinimumSystemVersion"] as? String == "26.0")
+    }
+
+    @Test func generatedBundleHasMacOS26MachOAndPlist() throws {
+        let fileManager = FileManager.default
+        let testBundle = Bundle(for: RuntimeAppBundleTestLocation.self).bundleURL
+        try #require(testBundle.pathExtension == "xctest")
+        let executableURL = testBundle.deletingLastPathComponent()
+            .appendingPathComponent("Markdown2")
+        try #require(fileManager.isExecutableFile(atPath: executableURL.path))
+
+        let temporary = ProcessInfo.processInfo.environment["TMPDIR"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? fileManager.temporaryDirectory
+        let root = temporary
+            .appendingPathComponent("RuntimeAppBundleFloor-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: false,
+                                        attributes: [.posixPermissions: 0o700])
+        defer { try? fileManager.removeItem(at: root) }
+        let app = root.appendingPathComponent("Markdown2.app", isDirectory: true)
+        try RuntimeAppBundleBuilder().build(bundleURL: app, executableURL: executableURL)
+        let plist = try readInfoPlist(at: app)
+        #expect(plist["CFBundleIdentifier"] as? String == "dev.codex.md2.debug")
+
+        let repository = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let verifier = repository.appendingPathComponent("Scripts/verify_macos_bundle.py")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", verifier.path, "--app", app.path]
+        try process.run()
+        process.waitUntilExit()
+        try #require(process.terminationReason == .exit && process.terminationStatus == 0)
+
+        // The runtime wrapper has no bundle seal. Verify the standalone
+        // signature and prove the wrapper retains the same executable bytes.
+        let bundledExecutable = app.appendingPathComponent("Contents/MacOS/Markdown2")
+        #expect(fileManager.contentsEqual(atPath: executableURL.path, andPath: bundledExecutable.path))
+        let signature = Process()
+        signature.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        signature.arguments = ["--verify", "--strict", executableURL.path]
+        try signature.run()
+        signature.waitUntilExit()
+        #expect(signature.terminationReason == .exit && signature.terminationStatus == 0)
     }
 
     @Test func buildKeepsDefaultBundleIdentifier() throws {
@@ -133,3 +172,5 @@ struct RuntimeAppBundleBuilderTests {
         return try #require(plist as? [String: Any])
     }
 }
+
+private final class RuntimeAppBundleTestLocation: NSObject {}

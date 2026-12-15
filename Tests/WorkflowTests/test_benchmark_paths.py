@@ -8,6 +8,12 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def require_macos_target(arguments):
+    targets = [index for index, argument in enumerate(arguments) if argument == "-target"]
+    if len(targets) != 1 or arguments[targets[0] + 1:targets[0] + 2] != ["arm64-apple-macosx26.0"]:
+        raise AssertionError("expected exactly one arm64-apple-macosx26.0 target")
+
+
 class BenchmarkPaths(unittest.TestCase):
     def test_both_scripts_resolve_only_swiftpm_output_and_use_alternate_sources(self):
         for script in ["benchmark_inline.sh", "benchmark_blocks.sh"]:
@@ -58,10 +64,18 @@ chmod +x "$2"
                                      [str(checkout), "build -c debug --show-bin-path"])
                     if location in {"old", "new", "both"}:
                         self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertIn(str(sources / "Core.swift"), paths["BENCH_ARGS"].read_text().splitlines())
+                        arguments = paths["BENCH_ARGS"].read_text().splitlines()
+                        require_macos_target(arguments)
+                        self.assertIn(str(sources / "Core.swift"), arguments)
                         self.assertEqual(paths["BENCH_RUN"].read_text().strip(), str(queried / "MD2_MD2Core.bundle"))
                         self.assertIn('environment["MD2_BENCH_BUNDLE"]', (output / "BundleAccessor.swift").read_text())
                     else:
                         self.assertNotEqual(result.returncode, 0)
                         self.assertIn("swift build -c debug", result.stderr)
                         self.assertFalse(paths["BENCH_ARGS"].exists())
+
+    def test_missing_old_and_repeated_benchmark_targets_are_rejected(self):
+        target = ["-target", "arm64-apple-macosx26.0"]
+        for invalid in ([], ["-target"], ["-target", "arm64-apple-macosx15.0"], target * 2):
+            with self.subTest(arguments=invalid), self.assertRaises(AssertionError):
+                require_macos_target(["-O", *invalid])

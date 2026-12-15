@@ -2,16 +2,21 @@
 
 ## Set up a checkout
 
-Use macOS 15 or later and a selected Xcode toolchain with Swift 6 or later and
-the macOS 15 SDK or later. Put Python 3.9 or later and Node.js on `PATH` for
-verification. The workflow tests use the Python standard library, and the
-math engine probe runs the bundled KaTeX directly with Node.js.
+Use an Apple silicon Mac running macOS 26.0 or later and select Xcode 26 or
+later with a macOS 26.0 or newer SDK and Swift 6. The SwiftPM manifest uses
+Swift tools 6.0 and declares `.macOS("26.0")`. Put Python 3.9 or later and
+Node.js on `PATH` for verification. The workflow tests use the Python standard
+library, and the math engine probe runs the bundled KaTeX directly with Node.js.
 
 Record the toolchain versions alongside test results.
 
 ```sh
 sw_vers
+uname -m
+xcode-select -p
 xcodebuild -version
+xcrun --sdk macosx --show-sdk-version
+xcrun --find swiftc
 swift --version
 python3 --version
 node --version
@@ -33,10 +38,11 @@ the release app. The commands here build in the checkout. App installation
 and default-handler selection are explicit options in the
 [source build instructions](README.md#run-from-source).
 
-Run the [local verification script](Scripts/functional_test.sh) before opening
-a pull request. It runs the default Swift tests, the isolated scaling and main
-actor responsiveness checks, the Python workflow tests, and development bundle
-packaging and verification.
+Run the [local verification script](Scripts/functional_test.sh) in an isolated
+checkout before opening a pull request. It runs the default Swift tests,
+isolated scaling, main actor, file watcher and paste accounting checks, the
+Python workflow tests, and development packaging. Package verification checks
+the 26.0 minimum in both the plist and the arm64 Mach-O, plus the signature.
 
 ```sh
 bash Scripts/functional_test.sh

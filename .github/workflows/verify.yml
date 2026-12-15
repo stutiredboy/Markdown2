@@ -1,4 +1,4 @@
-name: Shared macOS 15 verification
+name: Shared macOS 26 verification
 
 on:
   workflow_call:
@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   build-test-package:
-    runs-on: macos-15
+    runs-on: macos-26
     outputs:
       artifact-id: ${{ steps.upload-package.outputs.artifact-id }}
       dmg-sha256: ${{ steps.package-digest.outputs.sha256 }}
@@ -32,7 +32,11 @@ jobs:
       - name: Record macOS and Swift toolchain versions
         run: |
           sw_vers
+          uname -m
+          xcode-select -p
           xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          xcrun --find swiftc
           swift --version
 
       - name: Test release artifact validation
@@ -75,14 +79,12 @@ jobs:
           MARKDOWN2_VERSION: ${{ inputs.package-version || 'v0.0.0' }}
         run: bash Scripts/package_app.sh --release
 
-      - name: Verify macOS 15 floor and packaged app
+      - name: Verify macOS 26.0 floor and packaged app
         env:
           PACKAGE_VERSION: ${{ inputs.package-version || 'v0.0.0' }}
         run: |
           set -euo pipefail
-          minos="$(otool -l dist/Markdown2.app/Contents/MacOS/Markdown2 | awk '/cmd LC_BUILD_VERSION/ { found=1 } found && $1 == "minos" { print $2; exit }')"
-          test "$minos" = "15.0"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' dist/Markdown2.app/Contents/Info.plist)" = "15.0"
+          python3 Scripts/verify_macos_bundle.py --app dist/Markdown2.app
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/Markdown2.app/Contents/Info.plist)" = "${PACKAGE_VERSION#v}"
           plutil -lint dist/Markdown2.app/Contents/Info.plist
           test -f dist/Markdown2.app/Contents/Resources/AppIcon.icns
@@ -111,7 +113,10 @@ jobs:
           mount_dir="$(mktemp -d)"
           trap 'hdiutil detach "$mount_dir" >/dev/null 2>&1 || true; rmdir "$mount_dir" 2>/dev/null || true' EXIT
           hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount_dir" dist/Markdown2.dmg
+          python3 Scripts/verify_macos_bundle.py --app "$mount_dir/Markdown2.app"
           codesign --verify --deep --strict "$mount_dir/Markdown2.app"
+          cmp dist/Markdown2.app/Contents/Info.plist "$mount_dir/Markdown2.app/Contents/Info.plist"
+          cmp dist/Markdown2.app/Contents/MacOS/Markdown2 "$mount_dir/Markdown2.app/Contents/MacOS/Markdown2"
 
       # The release job consumes these exact bytes; it never rebuilds the app.
       - name: Record package identity and digest
@@ -145,7 +150,7 @@ jobs:
     # stop drawing, undo that crashes after a mode switch. GitHub's macOS
     # runners log in a user session with a window server, so AppKit windows
     # and WebKit render here as they do on a developer's Mac.
-    runs-on: macos-15
+    runs-on: macos-26
     # The job includes the native build and Pandoc setup before the full suite.
     timeout-minutes: 45
     steps:
@@ -156,7 +161,11 @@ jobs:
       - name: Record macOS and Swift toolchain versions
         run: |
           sw_vers
+          uname -m
+          xcode-select -p
           xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          xcrun --find swiftc
           swift --version
 
       # This job runs XCTest only. Every GUI-gated case is an XCTest case, and

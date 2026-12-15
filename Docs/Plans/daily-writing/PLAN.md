@@ -99,7 +99,7 @@ are not recursively collected and must not be claimed as self-contained.
   narrow-language layouts and independent windows.
 - Safe development packaging passes without installing the app, altering the
   current release app or changing Markdown file associations.
-- Verify the macOS 15 build/CI gates against the final source commit and artifact
+- Verify the macOS 26 build/CI gates against the final source commit and artifact
   identity. PR creation is allowed; merge, tag and release require a later user
   instruction. Developer ID signing/notarization remain deferred by agreement.
 

@@ -146,11 +146,11 @@ Required gates:
    disconnected machine.
 3. Integrated default Swift tests, isolated rendering performance/heartbeat,
    Python workflow/package tests, complete native GUI and expected-skip audit.
-4. SDK15 compile, safe development packaging and final installed-app/default
+4. macOS 26 SDK compile, safe development packaging and final installed-app/default
    association comparisons. English/Chinese labels and accessible command names
    are verified. Native automated interaction is labeled as such; physical
    keyboard/mouse, VoiceOver or Pinyin claims require those actual observations.
-5. Final-source macOS15 CI, all four jobs and the same artifact through both
+5. Final-source macOS 26 CI, all four jobs and the same artifact through both
    consumers, independently verified. Preserve failed-run evidence.
 
 Original installed app, default Markdown handlers and original repository

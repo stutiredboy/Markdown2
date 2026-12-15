@@ -29,7 +29,7 @@
 
 | Risk | Check |
 | --- | --- |
-| Menu action missing, mistargeted or gated on an installation | Launch the app and invoke both native menu items via Accessibility before and after installing Pandoc on macOS 15 CI. Check installation guidance and the native destination flow. |
+| Menu action missing, mistargeted or gated on an installation | Launch the app and invoke both native menu items via Accessibility before and after installing Pandoc on macOS 26 CI. Check installation guidance and the native destination flow. |
 | Broken or incomplete archive | Inspect actual DOCX/EPUB artifacts and verify local image handling, including a read-only source directory. |
 | Unconfined execution | Exercise existing positive-control HTTP tests, denied parent/child requests, and missing or rejecting confinement. Exercise actual Pandoc conversion with a counted remote image URL. |
 | Stale export or data loss | Drive delayed conversion and a reentrant destination picker against document changes. Verify cancellation, cleanup, correct source snapshots and byte-for-byte preservation of an existing destination. |

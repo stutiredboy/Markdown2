@@ -27,6 +27,8 @@
 
 ### Changed
 
+- Markdown2 now requires an Apple silicon Mac running macOS 26.0 or later.
+
 - Apply source styling by looking up only the spans that intersect each updated range. Editor preferences such as Focus Mode no longer trigger a Markdown render across all open documents.
 
 - Use Write or Read in a 720 pt window. The sidebar makes room for the document, and long inline code wraps to fit the preview.

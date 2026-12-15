@@ -444,6 +444,10 @@ final class PreviewScrollTrackProbe {
             }
             inventoryObservation += " metadataMatchIndices=\(slots.metadata) sourceMatchIndices=\(slots.source)"
                 + " sourceEndings=\(endings) foundationWireMatchesCanonical=\((try? JSONEncoder().encode(registered)) == nativeBytes)"
+            let overlayWidth = PreviewScrollTrackGroup.nativeOverlayWidth
+            let clause = PreviewScrollTrackGroup.overlayWidthClause(overlayWidth)
+            let firstHasOverlayWidth = registered.first.map { $0[3].components(separatedBy: clause).count == 2 } ?? false
+            inventoryObservation += " nativeOverlayWidth=\(overlayWidth) firstScriptHasOverlayWidth=\(firstHasOverlayWidth)"
         }
         return Inventory(dom: dom, native: native, reviewed: reviewed)
     }
@@ -599,6 +603,11 @@ final class PreviewScrollTrackProbe {
         let scrollEndTargets = (proof?["scrollEndTargets"] as? [Int]).flatMap {
             $0.count == 4 ? $0.map(String.init).joined(separator: ",") : nil
         }
+        let endTrace = page?["scrollEndTrace"] as? [String: Any]
+        func traceCounts(_ key: String, count: Int) -> String {
+            guard let values = endTrace?[key] as? [Int], values.count == count else { return "notAvailable" }
+            return values.map(String.init).joined(separator: ",")
+        }
         let target = (page?["lastDown"] as? [Any]).flatMap { $0.count > 2 ? $0[2] as? String : nil }
         let targetTag = target.map { ["BUTTON", "MAIN", "BODY", "HTML"].contains($0) ? $0 : "other" } ?? "none"
         sampleDetails = "displayTick=\(tick) displayAdvance=\(display.count - tick) visible=\(visible) "
@@ -607,6 +616,13 @@ final class PreviewScrollTrackProbe {
             + "eventCounts=\(eventCounts ?? "notAvailable") "
             + "scrollEndAPIDocWindowElement=\(scrollEndAPI ?? "notAvailable") "
             + "scrollEndTargetDocWindowOtherUntrusted=\(scrollEndTargets ?? "notAvailable") "
+            + "endLayersDocRootWindow=\(traceCounts("layers", count: 3)) "
+            + "endDistinctSharedRepeatedUntrustedWrongPage=\(traceCounts("identity", count: 5)) "
+            + "endPhaseBeforeArmPressScrollAfterScroll=\(traceCounts("phases", count: 4)) "
+            + "endTargetsDocRootWindowOther=\(traceCounts("targets", count: 4)) "
+            + "endTraceArmed=\((endTrace?["armed"] as? Bool).map(String.init) ?? "notAvailable") "
+            + "endTraceSamePage=\((endTrace?["samePage"] as? Bool).map(String.init) ?? "notAvailable") "
+            + "endTraceHasRoot=\((endTrace?["hasRoot"] as? Bool).map(String.init) ?? "notAvailable") "
             + "invalidEvents=\((proof?["invalid"] as? Int).map(String.init) ?? "notAvailable")"
         guard window.isVisible, window.windowNumber == windowNumber, web.window === window, !web.isLoading,
               window.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber == screenNumber,
@@ -663,6 +679,39 @@ final class PreviewScrollTrackProbe {
                     + "hover={\(hoverObservation)} click={\(clickObservation)} sample={\(sampleDetails)}")
     }
 
+    // Passive telemetry is separate from the original window listener and
+    // cannot complete a trial. The Event object is the cross-layer identity.
+    static let scrollEndTraceScript = """
+        function makeScrollEndTrace(owner, root, view) {
+          const layers = [0, 0, 0], phases = [0, 0, 0, 0], targets = [0, 0, 0, 0];
+          const seen = new WeakMap();
+          let unique = 0, shared = 0, repeated = 0, untrusted = 0, wrongPage = 0;
+          const samePage = (current, currentRoot) => owner === current && root === currentRoot;
+          return {
+            observe(event, layer, armed, pressed, scrolled, current, currentRoot) {
+              ++layers[layer];
+              const bit = 1 << layer;
+              const previous = seen.get(event) || 0;
+              if (previous & bit) { ++repeated; return; }
+              seen.set(event, previous | bit);
+              if (previous) {
+                if ((previous & (previous - 1)) === 0) ++shared;
+                return;
+              }
+              ++unique;
+              if (!event.isTrusted) ++untrusted;
+              if (!samePage(current, currentRoot)) ++wrongPage;
+              ++phases[!armed ? 0 : !pressed ? 1 : !scrolled ? 2 : 3];
+              ++targets[event.target === owner ? 0 : event.target === root ? 1 : event.target === view ? 2 : 3];
+            },
+            snapshot(armed, current, currentRoot) {
+              return {layers, phases, targets, identity: [unique, shared, repeated, untrusted, wrongPage],
+                armed, samePage: samePage(current, currentRoot), hasRoot: root !== null};
+            }
+          };
+        }
+        """
+
     private var observerScript: String {
         """
         (() => {
@@ -696,6 +745,12 @@ final class PreviewScrollTrackProbe {
           const kinds = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'scroll', 'scrollend'];
           const counts = kinds.map(() => 0), coordinates = [];
           const scrollEndAPI = [document, window, document.documentElement].map(target => 'onscrollend' in target);
+          \(Self.scrollEndTraceScript)
+          const scrollEndRoot = document.scrollingElement;
+          const scrollEndTrace = makeScrollEndTrace(document, scrollEndRoot, window);
+          [document, scrollEndRoot, window].forEach((layer, i) => layer?.addEventListener('scrollend', event => {
+            scrollEndTrace.observe(event, i, trial !== null, counts[0] === 1, counts[5] > 0, document, document.scrollingElement);
+          }, {capture: true, passive: true}));
           const scrollEndTargets = [0, 0, 0, 0];
           let invalid = 0;
           kinds.forEach((kind, index) => addEventListener(kind, event => {
@@ -726,7 +781,8 @@ final class PreviewScrollTrackProbe {
           const snapshot = () => ({
             token: '\(pageToken)', url: location.href, ready: document.readyState, geometry: geometry(),
             frames, stable, frameGeometry, lastFrameTime, scrolls, lastScrollY, downs, lastDown, events: [...events],
-            visibility: document.visibilityState, scrollEndAPI, proof: proof()
+            visibility: document.visibilityState, scrollEndAPI, proof: proof(),
+            scrollEndTrace: scrollEndTrace.snapshot(trial !== null, document, document.scrollingElement)
           });
           window.__md2TrackProbe = {
             snapshot, arm: role => { trial = role; return snapshot(); },

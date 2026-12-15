@@ -164,7 +164,7 @@ final class NarrowPreviewGUITests: XCTestCase {
                                            ("Value: " + String(UnicodeScalar(96)) + hash + String(UnicodeScalar(96)), "main p code", hash)] {
             let host = InteractionTestWindow()
             defer { host.close() }
-            let web = try mountPreview(source, target: target, in: host)
+            let web = try mountPreview(source, target: target, in: host, activateAfterWindowEvents: true)
             try selectForContextTest(target, in: web, host: host)
             let result = try previewCopyContext(json(expected), from: web, in: host.window,
                                                 operation: { 1 }, checkCurrent: deadline(), reportFailure: true)
@@ -180,7 +180,8 @@ final class NarrowPreviewGUITests: XCTestCase {
             let host = InteractionTestWindow()
             defer { host.close() }
             let target = "main p"
-            let web = try mountPreview(repeated ? "\(hash) \(hash)" : hash, target: target, in: host)
+            let web = try mountPreview(repeated ? "\(hash) \(hash)" : hash, target: target, in: host,
+                                       activateAfterWindowEvents: true)
             try selectForContextTest(target, atTextOffset: repeated ? 0 : nil, in: web, host: host)
             let expectedJS = try json(hash)
             guard try previewCopyContext(expectedJS, from: web, in: host.window,
@@ -322,7 +323,7 @@ final class NarrowPreviewGUITests: XCTestCase {
     }
 
     @MainActor private func mountPreview(_ source: String, target: String, in host: InteractionTestWindow,
-                                         gate: PreviewHostGate? = nil) throws -> WKWebView {
+                                         gate: PreviewHostGate? = nil, activateAfterWindowEvents: Bool = false) throws -> WKWebView {
         let document = MarkdownRenderer().render(source, assetMode: .appScheme)
         let preview = MarkdownPreviewView(
             html: document.html, bodyHTML: document.body, baseURL: nil,
@@ -339,11 +340,13 @@ final class NarrowPreviewGUITests: XCTestCase {
                 authorize: { _ in try gate.authorizeWindow() },
                 activate: { _ in NSApp.activate(ignoringOtherApps: true) })
         } else {
-            let shouldActivate = !host.window.isKeyWindow
-            if shouldActivate { NSApp.activate(ignoringOtherApps: true) }
+            let activate = { NSApp.activate(ignoringOtherApps: true) }
+            let shouldActivate = !activateAfterWindowEvents && !host.window.isKeyWindow
+            if shouldActivate { activate() }
             let sample = PreviewCopySample.allCases.first { $0.selector == target }
             try host.waitForPage(predicate, in: web, context: "420 CSS px preview and 16 px body in the key test window",
-                                 requireKeyWindow: true, observation: sample.map { .narrow($0, activationRequested: shouldActivate) })
+                                 requireKeyWindow: true, activateOrdinaryWindow: activateAfterWindowEvents ? activate : nil,
+                                 observation: sample.map { .narrow($0, activationRequested: shouldActivate) })
         }
         try Self.setPreviewResponder(authorize: gate.map { $0.authorizeWindow },
                                      request: { host.window.makeFirstResponder(web) },

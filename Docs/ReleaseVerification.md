@@ -6,11 +6,11 @@ PR 与标签发布共用 `.github/workflows/verify.yml`，它仅提供 `workflow
 
 `.github/workflows/pr-verify.yml` 是只读 PR wrapper，调用共享验证的三个 job：
 
-1. `build-test-package`：非 GUI 测试、独立运行的性能比例测试、主线程响应和文件监听回调测试、release 构建、macOS 15 最低版本、bundle 资源、版本和签名、DMG 完整性及其内 app 签名。打包验证逐字节核对应用资源中的[第三方许可](ThirdParty.md)与仓库副本。
-2. `gui-tests` 启用 macOS 键盘导航，先从原生导出菜单验证缺少 Pandoc 时的提示，再为测试安装 Pandoc，运行 `MD2_RUN_GUI_TESTS=1` 的全部 XCTest。完整的 GUI 检查要求 Pandoc 转换用例实际执行，并审核其余跳过项。
-3. `artifact-handoff`：依赖前两者成功，按 job 输出的 artifact ID 下载本次运行的 DMG，校验其提交、版本及 SHA-256。
+1. `build-test-package` 在 `macos-26` 上执行非 GUI 测试、独立运行的性能比例、主线程响应、文件监听和粘贴测试，并构建 release 包。校验包内 plist 和 arm64 Mach-O 的 26.0 下限、版本、资源和签名，逐字节核对[第三方许可](ThirdParty.md)。
+2. `gui-tests` 在 `macos-26` 上启用键盘导航，先从原生导出菜单验证缺少 Pandoc 时的提示，再为测试安装 Pandoc，运行 `MD2_RUN_GUI_TESTS=1` 的全部 XCTest。完整的 GUI 检查要求 Pandoc 转换用例实际执行，并审核其余跳过项。
+3. `artifact-handoff` 依赖前两者成功，在 `ubuntu-latest` 上按 job 输出的 artifact ID 下载本次运行的 DMG，校验其提交、版本及 SHA-256。
 
-PR wrapper 的 `verify-outputs` job 随后消费共享工作流返回的公开 artifact ID 和摘要，执行与正式发布相同的下载及 Python 校验。这覆盖了 `workflow_call`、inputs、job outputs、workflow outputs 和 artifact 传递，首个 PR 无需先合入 main 或创建发布标签。只有下载/摘要步骤重复，Swift/GUI 和打包均只运行一次。
+PR wrapper 的 `verify-outputs` job 随后在 `ubuntu-latest` 上消费共享工作流返回的公开 artifact ID 和摘要，执行与正式发布相同的下载及 Python 校验。这覆盖了 `workflow_call`、inputs、job outputs、workflow outputs 和 artifact 传递，首个 PR 无需先合入 main 或创建发布标签。只有下载/摘要步骤重复，Swift/GUI 和打包均只运行一次。
 
 所有 PR job 均只有 `contents: read`，不使用 `pull_request_target`，不持有发布权限。
 
@@ -20,9 +20,9 @@ PR wrapper 的 `verify-outputs` job 随后消费共享工作流返回的公开 a
 
 ## 同一份产物
 
-构建 job 创建并检查 `Markdown2.dmg`，记录源码提交、嵌入版本和 DMG SHA-256，上传为此运行的不可变 artifact。摘要通过 job/workflow output 单独传递。
+构建 job 创建并检查 `Markdown2.dmg`。只读挂载后，重新校验内含应用的 plist、Mach-O 及严格签名，并逐字节比较映像内与打包后已签名的 plist 和可执行文件。验证通过后记录源码提交、嵌入版本和 DMG SHA-256，上传为此运行的不可变 artifact。摘要通过 job/workflow output 单独传递。
 
-标签发布同样调用三个共享验证 job。整个调用成功后，带 `contents: write` 的发布 job 才会运行；下载时按共享工作流返回的 artifact ID，调用同一 `Scripts/verify_release_artifact.py` 核验源提交、标签和摘要。摘要错误会硬失败，不依赖下载 action 的摘要告警是否使 job 失败。发布前还核对远端标签未移动。之后仅改文件名，上传同一份字节，不重建或重新签名。
+标签发布同样调用三个共享验证 job。整个调用成功后，带 `contents: write` 的发布 job 才在 `macos-26` 上运行。它按共享工作流返回的 artifact ID 下载，调用同一 `Scripts/verify_release_artifact.py` 核验源提交、标签和摘要。摘要错误会硬失败，不依赖下载 action 的摘要告警是否使 job 失败。发布前还核对远端标签未移动。之后仅改文件名，上传同一份字节，不重建或重新签名。
 
 `Release` 的手动入口运行全部共享只读验证，默认版本 `v0.0.0`；写权限发布 job 整体跳过。它是后续补充入口，不作为首次 PR 验收的前置条件。GitHub 对手动触发可用性的限制不会阻塞 PR wrapper。
 

@@ -131,6 +131,14 @@ struct PreviewScrollTrackGroup {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
+    static var nativeOverlayWidth: CGFloat {
+        NSScroller.scrollerWidth(for: .regular, scrollerStyle: .overlay)
+    }
+
+    static func overlayWidthClause(_ width: CGFloat) -> String {
+        "x >= width - \(width) &&"
+    }
+
     static func nativeRegistration(_ entries: [WKUserScript]) -> [[String]] {
         entries.enumerated().map { index, entry in
             // The existing review admits the two exact diagram label variants.

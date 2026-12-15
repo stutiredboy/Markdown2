@@ -179,9 +179,8 @@ struct MD2Application: App {
         // pre-floor builds got there). Without this the Settings window opens by
         // itself on every launch, including Finder opens, which launch the app.
         //
-        // Kept even though the macOS 15 floor also makes the binary "linked on
-        // 15": it states the intent independently of the linkage, and it is what
-        // keeps the window from coming back if the floor is ever lowered.
+        // Keep the Settings scene suppressed at launch independently of the
+        // linkage and the app's current macOS 26.0 deployment target.
         // Guarded by SettingsWindowPresentationGUITests.
         .defaultLaunchBehavior(.suppressed)
         .commands {

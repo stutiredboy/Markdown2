@@ -54,6 +54,7 @@ fi
 
 # Development bundle identity keeps settings and recovery separate from releases.
 bash Scripts/package_app.sh
+python3 Scripts/verify_macos_bundle.py --app dist/Markdown2.app
 plutil -lint dist/Markdown2.app/Contents/Info.plist
 codesign --verify --deep --strict dist/Markdown2.app
 test -x dist/Markdown2.app/Contents/MacOS/Markdown2

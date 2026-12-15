@@ -165,6 +165,7 @@ final class InteractionTestWindow {
     func waitForPage(_ predicate: String, in web: WKWebView, context: String,
                      requireLoaded: Bool = true, requireKeyWindow: Bool = false,
                      supervisedCheck: (() throws -> Void)? = nil,
+                     activateOrdinaryWindow: (() -> Void)? = nil,
                      observation: PageWaitObservation? = nil,
                      file: StaticString = #filePath, line: UInt = #line) throws {
         var satisfied = false
@@ -173,9 +174,18 @@ final class InteractionTestWindow {
         let observationScript = observation?.script(predicate: predicate)
         var attempts = 0
         var lastObservation = ""
+        let initiallyKey = window.isKeyWindow
+        var activationRequested = false
         spin(until: {
             do { try supervisedCheck?() } catch { stopped = error; return true }
-            if requireKeyWindow { deliverTrackWindowEvents() }
+            if requireKeyWindow {
+                if attempts == 0, let activateOrdinaryWindow {
+                    activationRequested = Self.prepareOrdinaryKeyWindow(deliverEvents: deliverTrackWindowEvents,
+                        windowState: { (web.window === window, window.isKeyWindow) }, activate: activateOrdinaryWindow)
+                } else {
+                    deliverTrackWindowEvents()
+                }
+            }
             attempts += 1
             do {
                 let result = try js(observationScript ?? predicate, web)
@@ -190,8 +200,8 @@ final class InteractionTestWindow {
                 if let observation {
                     lastObservation = "\(observation.summary(values ?? [:])) matches=\(matches) loaded=\(loaded) "
                         + "loading=\(loading) sameWindow=\(sameWindow) keyWindow=\(keyWindow)"
-                    if case .narrow(_, let activationRequested) = observation, !satisfied {
-                        lastObservation += " activationRequested=\(activationRequested) appActive=\(NSApp.isActive)"
+                    if case .narrow(_, let wasRequested) = observation, !satisfied {
+                        lastObservation += " initiallyKey=\(initiallyKey) activationRequested=\(wasRequested || activationRequested) appActive=\(NSApp.isActive)"
                             + " ownWindowVisible=\(window.isVisible) canBecomeKey=\(window.canBecomeKey)"
                             + " otherAppWindowKey=\(NSApp.keyWindow.map { $0 !== window } ?? false)"
                     }
@@ -221,6 +231,18 @@ final class InteractionTestWindow {
         _ = try XCTUnwrap(satisfied ? true : nil,
             "\(context): isLoading=\(web.isLoading), loaded=\(String(describing: coordinator?.isLoaded)), query=\(String(describing: coordinator?.lastFindQuery)), page=\(String(describing: page)), error=\(String(describing: lastError))",
             file: file, line: line)
+    }
+
+    static func prepareOrdinaryKeyWindow(deliverEvents: () -> Void,
+                                         windowState: () -> (sameWindow: Bool, key: Bool),
+                                         activate: () -> Void) -> Bool {
+        // The first event drain can revoke the key status seen after mounting.
+        // Sample after it, using the fixture's original one activation opportunity.
+        deliverEvents()
+        let state = windowState()
+        guard state.sameWindow, !state.key else { return false }
+        activate()
+        return true
     }
 
 

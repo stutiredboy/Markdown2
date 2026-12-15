@@ -71,6 +71,41 @@ final class PreviewGUIDiagnosticTests: XCTestCase {
             }
             XCTAssertFalse(matches(changed), change)
         }
+        // Changing only the injected native overlay width must look like a
+        // slot-zero source change. This counterfactual never enters the gate.
+        let overlayWidth = PreviewScrollTrackGroup.nativeOverlayWidth
+        let clause = PreviewScrollTrackGroup.overlayWidthClause(overlayWidth)
+        let alternate = PreviewScrollTrackGroup.overlayWidthClause(overlayWidth == 15 ? 16 : 15)
+        let source = chinese[0][3]
+        let parts = source.components(separatedBy: clause)
+        guard parts.count == 2 else {
+            XCTFail("The reviewed preview has no unique native overlay-width use")
+            return
+        }
+        var changedWidth = chinese
+        changedWidth[0][3] = parts.joined(separator: alternate)
+        XCTAssertFalse(matches(changedWidth))
+        let widthSlots = PreviewScrollTrackGroup.reviewedNativeSlotMatches(changedWidth)
+        XCTAssertEqual(widthSlots.metadata, Array(0..<10))
+        XCTAssertEqual(widthSlots.source, Array(1..<10))
+        changedWidth[0][3] = parts.joined(separator: clause)
+        XCTAssertTrue(matches(changedWidth))
+    }
+
+    @MainActor func testOrdinaryKeyWindowActivationUsesStateAfterTheFirstEventDrain() {
+        for (ownsWindow, afterKey, expectedRequests) in [(true, false, 1), (true, true, 0), (false, false, 0)] {
+            var key = true
+            var order: [String] = []
+            let requested = InteractionTestWindow.prepareOrdinaryKeyWindow(deliverEvents: {
+                order.append("events")
+                key = afterKey
+            }, windowState: {
+                order.append("sample")
+                return (ownsWindow, key)
+            }, activate: { order.append("activate") })
+            XCTAssertEqual(requested, expectedRequests == 1)
+            XCTAssertEqual(order, ["events", "sample"] + (expectedRequests == 1 ? ["activate"] : []))
+        }
     }
 
     @MainActor func testReviewedNativeInventoryHasExactWireBytesIndependentOfJSONFormatting() throws {
@@ -103,6 +138,32 @@ final class PreviewGUIDiagnosticTests: XCTestCase {
         XCTAssertEqual(evidence(scrollEvents: 0).firstMissing, .scrollEvent)
         XCTAssertEqual(evidence(scrollEnds: 0).firstMissing, .scrollEnd)
         XCTAssertEqual(evidence(scrollEnds: 2).firstMissing, .scrollEnd)
+    }
+
+    @MainActor func testScrollEndTraceSeparatesCrossLayerIdentityAndTrialOrder() throws {
+        let page = URL(string: "md2-doc://document/AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA/index.html")!
+        let fixture = try StyleOrderSyntheticPage(.bare, .light, order: "gj", page: page)
+        let trace = try XCTUnwrap(fixture.call(PreviewScrollTrackProbe.scrollEndTraceScript + "\n" + """
+            const owner = {}, root = {}, view = {}, foreign = {};
+            const trace = makeScrollEndTrace(owner, root, view);
+            const crossing = {target: owner, isTrusted: true};
+            trace.observe(crossing, 2, true, true, true, owner, root);
+            trace.observe(crossing, 0, true, true, true, owner, root);
+            trace.observe(crossing, 1, true, true, true, owner, root);
+            trace.observe(crossing, 0, true, true, true, owner, root);
+            trace.observe({target: owner, isTrusted: true}, 0, true, true, true, owner, root);
+            trace.observe({target: root, isTrusted: true}, 1, false, false, false, owner, root);
+            trace.observe({target: view, isTrusted: true}, 2, true, false, false, owner, root);
+            trace.observe({target: {}, isTrusted: false}, 0, true, true, false, foreign, root);
+            return trace.snapshot(true, owner, root);
+            """, [:]) as? [String: Any])
+        XCTAssertEqual(trace["layers"] as? [Int], [4, 2, 2])
+        XCTAssertEqual(trace["identity"] as? [Int], [5, 1, 1, 1, 1])
+        XCTAssertEqual(trace["phases"] as? [Int], [1, 1, 1, 2])
+        XCTAssertEqual(trace["targets"] as? [Int], [2, 1, 1, 1])
+        XCTAssertEqual(trace["armed"] as? Bool, true)
+        XCTAssertEqual(trace["samePage"] as? Bool, true)
+        XCTAssertEqual(trace["hasRoot"] as? Bool, true)
     }
 
     func testPageWaitSummaryOnlyEmitsAllowlistedStatesAndBooleanFields() {

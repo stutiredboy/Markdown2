@@ -56,7 +56,7 @@
 
 ## 安装
 
-正式版磁盘映像需要搭载 Apple 芯片并运行 macOS 15 或更高版本的 Mac。
+正式版磁盘映像需要搭载 Apple 芯片并运行 macOS 26.0 或更高版本的 Mac。新包不再支持 macOS 15。
 
 从 [Releases](https://github.com/stutiredboy/Markdown2/releases) 下载最新的 `Markdown2-*.dmg`。打开磁盘映像，将 `Markdown2.app` 拖入 `/Applications`。
 

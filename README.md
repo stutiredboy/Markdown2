@@ -56,7 +56,8 @@ The Format and Paragraph menus offer `Cmd+B` for bold, `Cmd+I` for italic, `Cmd+
 
 ## Install
 
-The release disk image requires an Apple silicon Mac running macOS 15 or later.
+The release disk image requires an Apple silicon Mac running macOS 26.0 or later.
+New packages do not support macOS 15.
 
 Download the latest `Markdown2-*.dmg` from [Releases](https://github.com/stutiredboy/Markdown2/releases). Open the disk image and drag `Markdown2.app` to `/Applications`.
 
