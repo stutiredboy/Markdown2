@@ -51,12 +51,24 @@ final class MermaidActualSizeGUITests: XCTestCase, RenderedPageTesting {
         XCTAssertLessThan(initial[1], 420)
         XCTAssertGreaterThan(initial[2], 900)
         try click(openButton, in: web)
+        // DOM focus survives an inactive native window. Verify both layers
+        // before directing the actual key event through this fixture window.
+        func ownsNativeFocus() -> Bool {
+            guard web.window === h.window, let responder = h.window.firstResponder as? NSView else { return false }
+            return responder === web || responder.isDescendant(of: web)
+        }
+        if !ownsNativeFocus() { XCTAssertTrue(h.window.makeFirstResponder(web)) }
         try h.waitForPage("\(canvas)?.contains(window.originalDiagram) === true && document.activeElement === \(canvas)",
-                          in: web, context: "the original SVG opened in the keyboard scroll area")
+                          in: web, context: "the original SVG opened in the keyboard scroll area", requireKeyWindow: true,
+                          activateOrdinaryWindow: {
+            NSApp.activate(ignoringOtherApps: true)
+            h.window.makeKeyAndOrderFront(nil)
+        }, observation: .mermaidKeyboardPan)
 
         let width = try XCTUnwrap(try h.js("window.originalDiagram.getBoundingClientRect().width", web) as? Double)
         XCTAssertEqual(width, initial[2], accuracy: 1)
-        web.keyDown(with: try key("\u{f703}", code: 124, in: web))
+        _ = try XCTUnwrap(h.window.isKeyWindow && ownsNativeFocus() ? web : nil, "Keyboard input lost its native target")
+        h.window.sendEvent(try key("\u{f703}", code: 124, in: web))
         try h.waitForPage("\(canvas)?.scrollLeft > 0", in: web, context: "right arrow pans the diagram",
                           observation: .mermaidKeyboardPan)
         let visible = try XCTUnwrap(try h.js("""

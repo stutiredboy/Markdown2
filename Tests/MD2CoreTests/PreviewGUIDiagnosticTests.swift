@@ -326,6 +326,18 @@ final class PreviewGUIDiagnosticTests: XCTestCase {
         XCTAssertEqual(evidence(scrollEvents: 0).firstMissing, .scrollEvent)
         XCTAssertEqual(evidence(scrollEnds: 0).firstMissing, .scrollEnd)
         XCTAssertEqual(evidence(scrollEnds: 2).firstMissing, .scrollEnd)
+
+        XCTAssertTrue(evidence(beyond: false).rejectsRolledBackRelease(reviewed: false, crossedOnRelease: true))
+        XCTAssertFalse(evidence(beyond: false).rejectsRolledBackRelease(reviewed: true, crossedOnRelease: true))
+        XCTAssertFalse(evidence(beyond: false).rejectsRolledBackRelease(reviewed: false, crossedOnRelease: false))
+        XCTAssertFalse(evidence().rejectsRolledBackRelease(reviewed: false, crossedOnRelease: true))
+        let incomplete = [
+            evidence(samples: 31, beyond: false), evidence(stable: 2, beyond: false),
+            evidence(beyond: false, scrollDelta: 0), evidence(beyond: false, samePosition: false),
+            evidence(beyond: false, scrollEvents: 0), evidence(beyond: false, scrollEnds: 0),
+            evidence(beyond: false, scrollEnds: 2)
+        ]
+        XCTAssertTrue(incomplete.allSatisfy { !$0.rejectsRolledBackRelease(reviewed: false, crossedOnRelease: true) })
     }
 
     @MainActor func testHiddenTrackPreservesTheOriginalViewportAndLayout() throws {

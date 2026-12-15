@@ -405,8 +405,29 @@ final class DocumentStatusBarGUITests: XCTestCase {
         var selection = CFRange(location: 9, length: 3)
         let value = try XCTUnwrap(AXValueCreate(.cfRange, &selection))
         XCTAssertEqual(AXUIElementSetAttributeValue(editor, kAXSelectedTextRangeAttribute as CFString, value), .success)
-        _ = try app.waitFor("the native source selection before the preview click") {
-            app.attribute(kAXSelectedTextAttribute, of: editor) as? String == "Two" ? editor : nil
+        var rangeMatches = false
+        var textMatches = false
+        var everRangeMatched = false
+        var sourceFocused = false
+        do {
+            _ = try app.waitFor("the native source selection before the preview click") {
+                var observed = CFRange()
+                if let selected = app.attribute(kAXSelectedTextRangeAttribute, of: editor),
+                   CFGetTypeID(selected) == AXValueGetTypeID(),
+                   AXValueGetValue(selected as! AXValue, .cfRange, &observed) {
+                    rangeMatches = observed.location == selection.location && observed.length == selection.length
+                } else {
+                    rangeMatches = false
+                }
+                everRangeMatched = everRangeMatched || rangeMatches
+                textMatches = app.attribute(kAXSelectedTextAttribute, of: editor) as? String == "Two"
+                sourceFocused = app.focusedElement.map { CFEqual($0, editor) } ?? false
+                return rangeMatches && textMatches && sourceFocused ? editor : nil
+            }
+        } catch {
+            print("MD2_PREVIEW_STATUS_SELECTION rangeMatches=\(rangeMatches) everRangeMatched=\(everRangeMatched) "
+                  + "textMatches=\(textMatches) sourceFocused=\(sourceFocused)")
+            throw error
         }
         _ = try app.element("document-selection-count", in: window)
         try click(in: web, stage: "preview paragraph") { try app.frame(of: paragraph) }

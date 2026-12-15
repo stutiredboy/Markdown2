@@ -112,6 +112,10 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
                                       + "erasedScriptRelease=\(fault["erasedScriptRelease"] == true) "
                                       + "witnessAtRelease=\(fault["witnessAtRelease"] == true) "
                                       + "optionAtRelease=\(fault["optionAtRelease"] == true) visibleAtRelease=\(fault["visibleAtRelease"] == true)")
+                        if role == .ordinary {
+                            XCTAssertTrue(fault["releaseJumpObserved"] == true && fault["releaseJumpMoved"] == true
+                                          && fault["releaseJumpReached"] == true, observation)
+                        }
                         if attack.name == "independentTimer" {
                             try assertFixture("fault.wake !== null && fault.wake < fault.down", in: web)
                         }

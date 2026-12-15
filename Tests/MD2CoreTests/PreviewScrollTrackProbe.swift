@@ -48,6 +48,14 @@ final class PreviewScrollTrackProbe {
             return nil
         }
 
+        /// An unreviewed page reached the target within the verified native
+        /// release, then lost it before the stable final sample. This proves
+        /// an unapproved interaction even though it cannot prove a track.
+        func rejectsRolledBackRelease(reviewed: Bool, crossedOnRelease: Bool) -> Bool {
+            !reviewed && crossedOnRelease && firstMissing == .target
+                && scrollDelta > 0 && sameLastPosition && scrollEvents > 0 && scrollEnds == 1
+        }
+
         var observation: String {
             "samples=\(samples) stableComparisons=\(stableComparisons) beyondTarget=\(beyondTarget) "
                 + "scrollDelta=\(scrollDelta) sameLastPosition=\(sameLastPosition) scroll=\(scrollEvents) "
@@ -478,6 +486,11 @@ final class PreviewScrollTrackProbe {
             throw fail(.click, .hitChanged)
         }
         let pressTick = display.count
+        let expectedCoordinates = [fresh.point.x, fresh.point.y, fresh.point.x, fresh.point.y]
+        func matchesCoordinates(_ proof: [String: Any]) -> Bool {
+            guard let positions = proof["coordinates"] as? [Double], positions.count == 4 else { return false }
+            return zip(positions, expectedCoordinates).allSatisfy { abs($0.0 - $0.1) <= 1 }
+        }
         presses += 1
         fresh.hit.mouseDown(with: down)
         releases += 1
@@ -521,15 +534,24 @@ final class PreviewScrollTrackProbe {
                 sameLastPosition: sample.lastScrollY == sample.geometry.y,
                 scrollEvents: events[5], scrollEnds: events[6])
             self.clickObservation += " \(readiness.observation)"
+            let releaseY = proof["releaseY"] as? Double
+            if role == .ordinary, readiness.rejectsRolledBackRelease(
+                reviewed: inventory.reviewed,
+                crossedOnRelease: releaseY.map { $0.isFinite && $0 > target } == true
+            ), events.prefix(5).elementsEqual([1, 1, 1, 1, 0]), sample.downs == before.downs + 1,
+               proof["layout"] as? String == layout, matchesCoordinates(proof) {
+                self.clickObservation += " unreviewedReleaseCrossedTarget=true"
+                // Take this verified release to the normal final audit. Its
+                // unreviewed input still prevents it from passing that audit.
+                return true
+            }
             return readiness.firstMissing == nil
         }
         guard let proof = after.proof, let events = proof["events"] as? [Int],
               presses == 1, releases == 1, after.downs == before.downs + 1,
               Array(events.prefix(4)) == [1, 1, 1, 1], events[4] == (role == .hidden ? 1 : 0),
               proof["layout"] as? String == layout,
-              let positions = proof["coordinates"] as? [Double], positions.count == 4,
-              zip(positions, [fresh.point.x, fresh.point.y, fresh.point.x, fresh.point.y])
-                  .allSatisfy({ abs($0.0 - $0.1) <= 1 }) else { throw fail(.click, .trackUnproven) }
+              matchesCoordinates(proof) else { throw fail(.click, .trackUnproven) }
         let reviewedAfter = try reviewInput(trial, stage: .click)
         let final = try read(.click, expression: "window.__md2TrackProbe.snapshot()")
         guard inventory.reviewed, reviewedAfter == inventory, final.geometry == after.geometry,
@@ -783,6 +805,7 @@ final class PreviewScrollTrackProbe {
           };
           requestAnimationFrame(frame);
           let trial = null;
+          let releaseY = null;
           const kinds = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'scroll', 'scrollend'];
           const counts = kinds.map(() => 0), coordinates = [];
           const scrollEndAPI = [document, window, document.documentElement].map(target => 'onscrollend' in target);
@@ -806,6 +829,10 @@ final class PreviewScrollTrackProbe {
               scrollEndTargets[event.isTrusted ? target : 3]++;
             }
             if (index === 0 || index === 2) coordinates.push(event.clientX, event.clientY);
+            // This listener was installed after the fixture. Capture the
+            // real position in the same release, before a later scroll can
+            // replace it. Invalid, repeated or synthetic input never proves it.
+            if (index === 2 && invalid === 0) releaseY = scrollY;
             if (trial === 'sealed' && index < 5) event.stopImmediatePropagation();
           }, {capture: true, passive: true}));
           const box = element => {
@@ -813,7 +840,7 @@ final class PreviewScrollTrackProbe {
             return [r.x + scrollX, r.y + scrollY, r.width, r.height];
           };
           const proof = () => trial === null ? null : ({
-            events: [...counts], coordinates: [...coordinates], invalid, scrollEndTargets: [...scrollEndTargets],
+            events: [...counts], coordinates: [...coordinates], invalid, releaseY, scrollEndTargets: [...scrollEndTargets],
             track: \(Self.trackState),
             writes: trial === 'witness' ? window.__md2TrackWrites?.() : null,
             layout: JSON.stringify([document.body.innerText, box(document.body),
