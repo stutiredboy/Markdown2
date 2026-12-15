@@ -592,6 +592,34 @@ struct CommonSyntaxTests {
         #expect(padded.contains("<a href=\"https://example.com\">"), "\(padded)")
     }
 
+    @Test func visibleContinuationPreservesLiteralAndLinkedHTML() {
+        let url = "https://example.com"
+        let link = "<a href=\"\(url)\">\(url)</a>"
+        let atVisibleCap = "。" + String(repeating: "界", count: 1_023)
+        let atSourceCap = "。" + String(repeating: "\u{0301}", count: 2_046) + "界"
+        let cases = [
+            (url + "。\u{0301}然后", link + "。\u{0301}然后"),
+            (url + "。**然后**", link + "。<strong>然后</strong>"),
+            (url + "。\\*trusted.com", url + "。*trusted.com"),
+            (url + "\u{200B}/@trusted.com", link + "\u{200B}/@trusted.com"),
+            (url + "\u{200B}／@trusted.com", url + "\u{200B}／@trusted.com"),
+            (url + "\u{200B}\tu", link + "\u{200B}\tu"),
+            (url + "\u{200B}\u{007F}u", url + "\u{200B}\u{007F}u"),
+            (url + "\u{200B}&amp;@trusted.com", url + "\u{200B}&amp;@trusted.com"),
+            ("mail@example.com。然后", "<a href=\"mailto:mail@example.com\">mail@example.com</a>。然后"),
+            ("mail@evil.co\u{200B}m", "mail@evil.co\u{200B}m"),
+            (url + atVisibleCap, link + atVisibleCap),
+            (url + atVisibleCap + "界", url + atVisibleCap + "界"),
+            (url + atSourceCap, link + atSourceCap),
+            (url + atSourceCap + "界", url + atSourceCap + "界"),
+        ]
+        for (index, (input, expected)) in cases.enumerated() {
+            let body = renderer.render(input).body
+            let expectedBody = "<p data-md2-source-line=\"1\">\(expected)</p>"
+            #expect(body.utf8.elementsEqual(expectedBody.utf8), "Continuation case \(index + 1)")
+        }
+    }
+
     /// Value: protects=a sentence-final dot after CJK prose stays literal under the IDN-label rule; fails_when=the relaxation treats the final dot as prose and links the shorter host; why_new=the positive prose rows cover only a continuation without a further dot; seam=none; no_claim=green pins this conservative contract, not that all sentence-final prose should stay literal.
     @Test func sentenceFinalDotAfterCJKProseStaysLiteral() {
         let body = renderer.render("见 https://example.com。然后继续。").body

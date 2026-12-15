@@ -2570,16 +2570,25 @@ public struct MarkdownRenderer: Sendable {
     /// markup, not visible authority text; fullwidth delimiters fold before
     /// the check.
     private static func appendVisibleContinuation(
-        _ text: String,
+        _ scalars: some Sequence<Unicode.Scalar>,
         to result: inout [Unicode.Scalar],
         hostPrefixOnly: Bool = false
     ) -> Bool {
-        for scalar in text.unicodeScalars {
-            if scalar.properties.isWhitespace || scalar == "/" || scalar == "?" || scalar == "#" { return false }
-            if isInvisibleContinuationScalar(scalar) { continue }
-            let normalized = normalizeContinuation(scalar)
-            if "*_~=^".unicodeScalars.contains(normalized) { continue }
-            result.append(normalized)
+        for scalar in scalars {
+            if scalar == "/" || scalar == "?" || scalar == "#" { return false }
+            let normalized: Unicode.Scalar
+            if scalar.value > 0x20, scalar.value < 0x7F {
+                // Printable, non-space ASCII is already visible and normalized.
+                normalized = scalar
+            } else {
+                if scalar.properties.isWhitespace { return false }
+                if isInvisibleContinuationScalar(scalar) { continue }
+                normalized = normalizeContinuation(scalar)
+            }
+            switch normalized {
+            case "*", "_", "~", "=", "^": continue
+            default: result.append(normalized)
+            }
             if hostPrefixOnly, normalized != ".", !isHostLabelCharacter(Character(normalized)) { return false }
         }
         return true
@@ -2740,7 +2749,7 @@ public struct MarkdownRenderer: Sendable {
                     return VisibleContinuation(scalars: result, exhausted: true)
                 }
                 let visibleText = HTMLSafety.decodeAllEntities(stripped)
-                guard Self.appendVisibleContinuation(visibleText, to: &result, hostPrefixOnly: hostPrefixOnly) else {
+                guard Self.appendVisibleContinuation(visibleText.unicodeScalars, to: &result, hostPrefixOnly: hostPrefixOnly) else {
                     return VisibleContinuation(scalars: result, exhausted: false)
                 }
                 if result.count > Self.continuationVisibleBudget {
@@ -2753,7 +2762,7 @@ public struct MarkdownRenderer: Sendable {
                 continue
             }
             index = text.index(after: index)
-            guard Self.appendVisibleContinuation(String(character), to: &result, hostPrefixOnly: hostPrefixOnly) else {
+            guard Self.appendVisibleContinuation(character.unicodeScalars, to: &result, hostPrefixOnly: hostPrefixOnly) else {
                 return VisibleContinuation(scalars: result, exhausted: false)
             }
             if result.count > Self.continuationVisibleBudget {
@@ -2919,7 +2928,7 @@ public struct MarkdownRenderer: Sendable {
                        Self.namedEntitySpelling.firstMatch(in: trailing, range: NSRange(trailing.startIndex..., in: trailing)) != nil {
                         return candidate
                     }
-                    if Self.appendVisibleContinuation(HTMLSafety.decodeAllEntities(trailing), to: &visible) {
+                    if Self.appendVisibleContinuation(HTMLSafety.decodeAllEntities(trailing).unicodeScalars, to: &visible) {
                         visible.append(contentsOf: tail.scalars)
                     }
                     let visibleText = String(String.UnicodeScalarView(visible))
