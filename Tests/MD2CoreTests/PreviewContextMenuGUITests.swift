@@ -33,7 +33,7 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         try withPage("[**Control-click menu**](\(destination.absoluteString))", on: .preview,
                      onOpenWithSystem: { opened.append($0) }) { webView in
             let page = webView.url
-            try recordInput(in: webView)
+            try recordInput(in: webView, observeControlClick: true)
             try useNativeMenu(on: "document.querySelector('main a strong')", in: webView,
                               action: .openLink, copyIdentifiers: ["WKMenuItemIdentifierCopyLink"], controlClick: true)
             XCTAssertTrue(spin(5) { opened == [destination] }, "Control-click did not bind the native Open action")
@@ -417,7 +417,7 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         }
     }
 
-    @MainActor private func recordInput(in webView: WKWebView) throws {
+    @MainActor private func recordInput(in webView: WKWebView, observeControlClick: Bool = false) throws {
         _ = try evaluate("""
             window.__contextMenuEvents = [];
             window.__contextMenuClicks = [];
@@ -434,6 +434,22 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             }, true);
             true;
             """, in: webView)
+        if observeControlClick {
+            _ = try evaluate("""
+                window.__controlClickTrace = [];
+                for (const type of ['mousedown', 'contextmenu', 'mouseup']) {
+                    document.addEventListener(type, event => {
+                        const target = event.target;
+                        if (window.__controlClickTrace.length < 12) {
+                            window.__controlClickTrace.push([type, event.isTrusted, event.ctrlKey,
+                                event.button === 0, event.button === 2, event.defaultPrevented,
+                                !!target.closest?.('a'), target === document.elementFromPoint(event.clientX, event.clientY)]);
+                        }
+                    }, true);
+                }
+                true;
+                """, in: webView)
+        }
     }
 
     @MainActor private func assertContextEvent(in webView: WKWebView, link: String, image: String,
@@ -466,6 +482,17 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         try sendContextClick(on: element, in: webView, controlClick: controlClick)
         XCTAssertTrue(spin(8) { session.finished }, "the native menu did not finish: \(session.diagnostics)",
                       file: file, line: line)
+        if controlClick && !session.performed {
+            let events = (try? evaluate("window.__controlClickTrace", in: webView)) as? [[Any]] ?? []
+            let names = ["trusted", "control", "primary", "secondary", "prevented", "onLink", "onHit"]
+            let sequence = events.compactMap { row -> String? in
+                guard row.count == names.count + 1, let name = row.first as? String,
+                      ["mousedown", "contextmenu", "mouseup"].contains(name),
+                      let bits = Array(row.dropFirst()) as? [Bool] else { return nil }
+                return name + "(" + zip(names, bits).map { "\($0)=\($1)" }.joined(separator: ",") + ")"
+            }
+            print("MD2_CONTROL_MENU began=\(session.began) finished=\(session.finished) events=\(sequence)")
+        }
         XCTAssertTrue(session.began, "WebKit never displayed its native menu", file: file, line: line)
         XCTAssertTrue(session.performed, "the requested native action never became usable: \(session.diagnostics)",
                       file: file, line: line)
@@ -522,6 +549,7 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
     private(set) var rejectedOpenItems = false
     private(set) var preservedCopyIdentifiers: Set<String> = []
     private(set) var diagnostics = "no native menu notification"
+    private var usableMatchesSeen = 0
 
     init(action: Action, copyIdentifiers: Set<String>, webView: WKWebView) {
         self.action = action
@@ -570,8 +598,9 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             requested = items.filter { identifiers.contains($0.identifier?.rawValue ?? "") }
         }
         let first = requested.first
+        usableMatchesSeen = max(usableMatchesSeen, requested.filter { $0.isEnabled && $0.action != nil && $0.target != nil }.count)
         diagnostics = "items=\(items.count) requested=\(requested.count) enabled=\(first?.isEnabled == true) "
-            + "actionPresent=\(first?.action != nil) targetPresent=\(first?.target != nil)"
+            + "actionPresent=\(first?.action != nil) targetPresent=\(first?.target != nil) usableMatchesSeen=\(usableMatchesSeen)"
         // Copy remains a separate assertion even when Open never binds. Inspect
         // the actual native items on every tick, including the timeout tick.
         preservedCopyIdentifiers = Set(items.compactMap { copyItem in

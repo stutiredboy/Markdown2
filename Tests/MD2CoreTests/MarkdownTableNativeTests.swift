@@ -8,26 +8,15 @@ import Testing
 struct MarkdownTableNativeTests {
     @Test(arguments: ["rows", "cells", "table", "source", "lines"])
     func recognizedTableGrowthBudgetConsumesTab(_ limit: String) async throws {
-        let shortTable = "| A |\n| - |\n| z |"
-        let source: String
-        switch limit {
-        case "rows":
-            source = "| A |\n| - |\n" + String(repeating: "| x |\n", count: MarkdownTableEditing.maximumRows - 3) + "| z |"
-        case "cells":
-            let row = "|" + String(repeating: " x |", count: 40) + "\n"
-            let delimiter = "|" + String(repeating: " - |", count: 40) + "\n"
-            source = row + delimiter + String(repeating: row, count: MarkdownTableEditing.maximumCells / 40 - 3)
-                + "|" + String(repeating: " x |", count: 39) + " z |"
-        case "table":
-            source = "| A |\n| - |\n| " + String(repeating: "x", count: MarkdownTableEditing.maximumTableUTF16 - shortTable.utf16.count) + "z |"
-        case "source":
-            source = String(repeating: "p", count: MarkdownTableEditing.maximumSourceUTF16 - shortTable.utf16.count - 2) + "\n\n" + shortTable
-        default:
-            source = String(repeating: "\n", count: MarkdownTableEditing.maximumSourceLines - 3) + shortTable
-        }
-        let target = (source as NSString).range(of: "z", options: .backwards)
-        #expect(MarkdownTableEditing.result(source, selection: target, action: .nextCell) == .failure(.budget))
-        let pureTab = try #require(MarkdownEditing.edit(source, selection: target, action: .indent))
+        let (source, target, tableResult, fallback) = await Task.detached {
+            let source = Self.growthBudgetSource(limit)
+            let target = (source as NSString).range(of: "z", options: .backwards)
+            return (source, target,
+                    MarkdownTableEditing.result(source, selection: target, action: .nextCell),
+                    MarkdownEditing.edit(source, selection: target, action: .indent))
+        }.value
+        #expect(tableResult == .failure(.budget))
+        let pureTab = try #require(fallback)
         #expect(pureTab.range.length == 0 && pureTab.replacement.isEmpty && pureTab.selection == target)
         await allowQueuedMainCallbacks()
         let session = MarkdownEditorSession()
@@ -71,6 +60,25 @@ struct MarkdownTableNativeTests {
         #expect(!session.undoManager.canUndo)
     }
 
+    private nonisolated static func growthBudgetSource(_ limit: String) -> String {
+        let shortTable = "| A |\n| - |\n| z |"
+        switch limit {
+        case "rows":
+            return "| A |\n| - |\n" + String(repeating: "| x |\n", count: MarkdownTableEditing.maximumRows - 3) + "| z |"
+        case "cells":
+            let row = "|" + String(repeating: " x |", count: 40) + "\n"
+            let delimiter = "|" + String(repeating: " - |", count: 40) + "\n"
+            return row + delimiter + String(repeating: row, count: MarkdownTableEditing.maximumCells / 40 - 3)
+                + "|" + String(repeating: " x |", count: 39) + " z |"
+        case "table":
+            return "| A |\n| - |\n| " + String(repeating: "x", count: MarkdownTableEditing.maximumTableUTF16 - shortTable.utf16.count) + "z |"
+        case "source":
+            return String(repeating: "p", count: MarkdownTableEditing.maximumSourceUTF16 - shortTable.utf16.count - 2) + "\n\n" + shortTable
+        default:
+            return String(repeating: "\n", count: MarkdownTableEditing.maximumSourceLines - 3) + shortTable
+        }
+    }
+
     /// These are separate user commands; allow the real main queue to service
     /// pending callbacks between them without yielding inside a tested command.
     private func allowQueuedMainCallbacks() async {
@@ -80,14 +88,19 @@ struct MarkdownTableNativeTests {
     }
 
     @Test(arguments: [false, true])
-    func unrecognizedLargeSourceRetainsOrdinaryListTab(_ backwards: Bool) throws {
-        let source = String(repeating: "p", count: MarkdownTableEditing.maximumSourceUTF16) + "\n\n- parent\n  - item"
-        let target = (source as NSString).range(of: "item")
-        let action: MarkdownEditing.Action = backwards ? .outdent : .indent
-        let tableAction: MarkdownTableEditing.Action = backwards ? .previousCell : .nextCell
-        #expect(MarkdownTableEditing.result(source, selection: target, action: tableAction) == .failure(.budget))
-        #expect(MarkdownTableEditing.navigationResult(source, selection: target, backwards: backwards) == nil)
-        let expected = try #require(MarkdownEditing.edit(source, selection: target, action: action))
+    func unrecognizedLargeSourceRetainsOrdinaryListTab(_ backwards: Bool) async throws {
+        let (source, target, tableResult, navigation, fallback) = await Task.detached {
+            let source = String(repeating: "p", count: MarkdownTableEditing.maximumSourceUTF16) + "\n\n- parent\n  - item"
+            let target = (source as NSString).range(of: "item")
+            let action: MarkdownEditing.Action = backwards ? .outdent : .indent
+            let tableAction: MarkdownTableEditing.Action = backwards ? .previousCell : .nextCell
+            return (source, target, MarkdownTableEditing.result(source, selection: target, action: tableAction),
+                    MarkdownTableEditing.navigationResult(source, selection: target, backwards: backwards),
+                    MarkdownEditing.edit(source, selection: target, action: action))
+        }.value
+        #expect(tableResult == .failure(.budget))
+        #expect(navigation == nil)
+        let expected = try #require(fallback)
         let session = MarkdownEditorSession()
         session.undoManager.groupsByEvent = false
         var published = false

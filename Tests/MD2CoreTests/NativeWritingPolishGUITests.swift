@@ -190,7 +190,7 @@ final class NativeWritingPolishGUITests: XCTestCase {
         try switchMode(to: .read, in: harness)
         try waitForHiddenPreviewQuery(in: harness)
         let web = try XCTUnwrap(activePreview(in: harness))
-        let previewScroll = try harness.js("""
+        let scrollDetails = try harness.js("""
             (() => {
                 const target = Array.from(document.querySelectorAll('main > p')).find(
                     paragraph => paragraph.textContent === 'Ordinary draft paragraph 72.');
@@ -199,9 +199,13 @@ final class NativeWritingPolishGUITests: XCTestCase {
                 const band = Math.min(64, innerHeight * 0.25);
                 const requested = target.getBoundingClientRect().top + scrollY - band + 4;
                 scrollTo(0, requested);
-                return [before, requested, scrollY];
+                const anchor = window.__md2CaptureAnchor?.();
+                return {positions: [before, requested, scrollY], anchorAvailable: !!anchor,
+                    movedFromAnchor: anchor?.movedFromAnchor === true,
+                    capturedTarget: anchor?.line === Number(target.getAttribute('data-md2-source-line'))};
             })()
-            """, web) as? [Double]
+            """, web) as? [String: Any]
+        let previewScroll = scrollDetails?["positions"] as? [Double]
         let scrollWitness = previewScroll?.count == 3 ? previewScroll : nil
         XCTAssertTrue(scrollWitness.map { $0[2] > $0[0] + 300 } == true)
         // Request the switch straight away, before a debounced scroll report
@@ -221,7 +225,10 @@ final class NativeWritingPolishGUITests: XCTestCase {
                 : nativeSource.substring(to: destination.location).components(separatedBy: "\n").count
             print("MD2_READ_NAVIGATION observations=\(route.count) matchedTarget=\(targetLine != nil && route.contains { $0.line == targetLine }) "
                   + "anchorLines=\(route.map { $0.line ?? -1 }) nativePositions=\(route.map { $0.editorPosition }) "
-                  + "previewScrollBeforeRequestedObserved=\(scrollWitness ?? [])")
+                  + "previewScrollBeforeRequestedObserved=\(scrollWitness ?? []) "
+                  + "anchorAvailable=\(scrollDetails?["anchorAvailable"] as? Bool == true) "
+                  + "movedFromAnchor=\(scrollDetails?["movedFromAnchor"] as? Bool == true) "
+                  + "capturedTarget=\(scrollDetails?["capturedTarget"] as? Bool == true)")
             throw error
         }
         readObservation.cancel()

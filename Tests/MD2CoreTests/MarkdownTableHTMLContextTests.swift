@@ -58,6 +58,20 @@ struct MarkdownTableHTMLContextTests {
         try expectNavigation(prefix, allowed: true)
     }
 
+    @Test(arguments: [
+        ("中文 with combining e\u{0301}\r\n\r\n", true),
+        ("---\nmetadata: note\n---\n\n", true),
+        ("---\nmetadata: note\n\n", false),
+        ("$$\nx + 1\n\n", false),
+        ("\\[\nx + 1\n\n", false),
+        ("$$\nx + 1\n$$\n\n", true),
+        ("<DETAILS>\n\n", false),
+        ("<!-- unfinished\n\n", false)
+    ])
+    func plainPrefixDoesNotBypassOpenBlockScopes(_ fixture: (String, Bool)) throws {
+        try expectNavigation(fixture.0, allowed: fixture.1)
+    }
+
     private func expectNavigation(_ prefix: String, allowed: Bool) throws {
         let source = prefix + table
         let position = prefix.utf16.count + (table as NSString).range(of: "x").location

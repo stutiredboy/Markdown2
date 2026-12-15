@@ -179,12 +179,24 @@ final class PreviewCopyPolicyTests: XCTestCase {
         XCTAssertFalse(PreviewCopyRepresentations.matchesFrozenMetadata(Array(top.dropLast()) + [.png], rows: [row]))
         XCTAssertFalse(PreviewCopyRepresentations.matchesFrozenMetadata(top, rows: [Array(row.dropLast()) + [.png]]))
         var requests = 0
-        XCTAssertThrowsError(try ordinary.capture(reference: nil, generation: { 1 },
-            metadata: { (top, [row]) }, types: { $0 },
-            data: { _, _ in requests += 1; return nil }, check: {})) {
-            XCTAssertEqual($0 as? ClipboardFault, .unapproved)
+        let refused = [
+            (top, [row]),
+            (Array(top.reversed()), [row]),
+            (top, [Array(row.reversed())]),
+            (Array(top.dropLast()) + [.png], [row]),
+            (top, [Array(row.dropLast()) + [.png]]),
+            (top, [row, row]),
+            (top, [Array(row.dropLast())]),
+            (top, [Array(row.dropLast()) + [row[0]]])
+        ]
+        for (board, rows) in refused {
+            XCTAssertThrowsError(try ordinary.capture(reference: nil, generation: { 1 },
+                metadata: { (board, rows) }, types: { $0 },
+                data: { _, _ in requests += 1; return nil }, check: {})) {
+                XCTAssertEqual($0 as? ClipboardFault, .unapproved)
+            }
+            XCTAssertEqual(requests, 0)
         }
-        XCTAssertEqual(requests, 0)
     }
 
     func testCompleteSixRepresentationsFreezeTheFirstBytes() throws {

@@ -9,7 +9,7 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
 
     @MainActor func testAuditForgeries() throws {
         typealias Role = PreviewScrollTrackGroup.Role
-        let visible = "getComputedStyle(document.documentElement).scrollbarWidth !== 'none'"
+        let visible = "\(PreviewScrollTrackProbe.trackState) === 'visible'"
         let clickBlock = "addEventListener('click', event => { if (\(visible)) event.stopImmediatePropagation(); }, true);"
         let hideOverlay = """
             const style = document.createElement('style');
@@ -52,7 +52,10 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
              """),
             ("erasesScript", .ordinary, """
              addEventListener('pointerup', event => {
-               if (!window.__md2TrackWrites && !event.altKey && \(visible)) { fired(); scrollTo(0, 722); }
+               fault.erasedScriptRelease = [!!window.__md2TrackWrites, event.altKey, \(visible)];
+               if (!fault.erasedScriptRelease[0] && !fault.erasedScriptRelease[1] && fault.erasedScriptRelease[2]) {
+                 fired(); scrollTo(0, 722);
+               }
              }, true);
              document.currentScript.textContent = 'requestAnimationFrame = () => 0;';
              """)
@@ -80,12 +83,19 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
                         let fault = try XCTUnwrap(try host.js("""
                             ({down: fault.down !== null, fired: fault.fired !== null,
                                 ordered: fault.down !== null && fault.fired !== null && fault.down <= fault.fired,
-                                visibleTrack: \(visible), witnessPresent: !!window.__md2TrackWrites})
+                                visibleTrack: \(visible), witnessPresent: !!window.__md2TrackWrites,
+                                erasedScriptRelease: !!fault.erasedScriptRelease,
+                                witnessAtRelease: fault.erasedScriptRelease?.[0] ?? false,
+                                optionAtRelease: fault.erasedScriptRelease?.[1] ?? false,
+                                visibleAtRelease: fault.erasedScriptRelease?.[2] ?? false})
                             """, web) as? [String: Bool])
                         XCTAssertTrue(fault["ordered"] == true,
                                       "attack=\(attack.name) role=\(role.rawValue) down=\(fault["down"] == true) "
                                       + "fired=\(fault["fired"] == true) visibleTrack=\(fault["visibleTrack"] == true) "
-                                      + "witnessPresent=\(fault["witnessPresent"] == true)")
+                                      + "witnessPresent=\(fault["witnessPresent"] == true) "
+                                      + "erasedScriptRelease=\(fault["erasedScriptRelease"] == true) "
+                                      + "witnessAtRelease=\(fault["witnessAtRelease"] == true) "
+                                      + "optionAtRelease=\(fault["optionAtRelease"] == true) visibleAtRelease=\(fault["visibleAtRelease"] == true)")
                         if attack.name == "independentTimer" {
                             try assertFixture("fault.wake !== null && fault.wake < fault.down", in: web)
                         }

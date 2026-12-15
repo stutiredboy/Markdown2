@@ -456,11 +456,12 @@ final class PreviewScrollTrackProbe {
     private func verifyControlled(_ trial: PreviewScrollTrackGroup.Trial, inventory: Inventory,
                                   hover: HoverEvidence, past target: Double) throws -> PreviewScrollTrackGroup.Sample {
         let role = trial.role
+        let track = role == .hidden ? "reservedHidden" : "visible"
         clickObservation = "phase=arm clock=\(hover.clock.rawValue)"
         let before = try read(.click, expression: "window.__md2TrackProbe.arm('\(role.rawValue)')")
         guard before.geometry == hover.sample.geometry, let baseline = before.proof,
               let layout = baseline["layout"] as? String,
-              let hidden = baseline["hidden"] as? Bool, hidden == (role == .hidden) else {
+              baseline["track"] as? String == track else {
             throw fail(.click, .trackUnproven)
         }
         guard let fresh = try candidate(for: before.geometry), fresh.matchesRoute(hover.target),
@@ -494,7 +495,7 @@ final class PreviewScrollTrackProbe {
             self.interaction = self.evidence(hover, before: before, after: sample)
             guard let proof = sample.proof, let events = proof["events"] as? [Int], events.count == 7,
                   let integrity = proof["invalid"] as? Int, integrity == 0,
-                  let hidden = proof["hidden"] as? Bool, hidden == (role == .hidden) else {
+                  proof["track"] as? String == track else {
                 throw self.fail(.click, .trackUnproven)
             }
             if role == .witness {
@@ -535,6 +536,7 @@ final class PreviewScrollTrackProbe {
               final.scrolls == after.scrolls, final.downs == after.downs,
               final.proof?["events"] as? [Int] == events,
               final.proof?["layout"] as? String == layout,
+              final.proof?["track"] as? String == track,
               final.proof?["writes"] as? [String: Int] == proof["writes"] as? [String: Int]
         else { throw fail(.click, .trackUnproven) }
         guard let screenNumber, let token = UUID(uuidString: pageToken), let interaction else {
@@ -725,9 +727,23 @@ final class PreviewScrollTrackProbe {
           const viewport = \(viewportRead);
           const before = viewport();
           const style = document.createElement('style');
-          style.textContent = ':root { scrollbar-width: none !important }';
+          style.textContent = ':root { overflow-y: hidden !important; scrollbar-gutter: stable !important }';
           document.head.appendChild(style);
           return [before, viewport()];
+        })()
+        """
+
+    // The hidden role needs a reserved gutter. A removed scrollbar or an
+    // ordinary visible track cannot serve as the no-scroll control.
+    static let trackState = """
+        (() => {
+          const root = document.documentElement;
+          if (document.scrollingElement !== root) return 'unproved';
+          const style = getComputedStyle(root);
+          if (style.scrollbarWidth === 'none' || style.overflowY === 'clip') return 'unproved';
+          if (style.overflowY === 'hidden')
+            return style.scrollbarGutter === 'stable' ? 'reservedHidden' : 'unproved';
+          return 'visible';
         })()
         """
 
@@ -791,7 +807,7 @@ final class PreviewScrollTrackProbe {
           };
           const proof = () => trial === null ? null : ({
             events: [...counts], coordinates: [...coordinates], invalid, scrollEndTargets: [...scrollEndTargets],
-            hidden: getComputedStyle(document.documentElement).scrollbarWidth === 'none',
+            track: \(Self.trackState),
             writes: trial === 'witness' ? window.__md2TrackWrites?.() : null,
             layout: JSON.stringify([document.body.innerText, box(document.body),
               box(document.querySelector('main') || document.body), devicePixelRatio, visualViewport.scale])

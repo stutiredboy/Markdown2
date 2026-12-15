@@ -127,6 +127,12 @@ public enum MarkdownTableEditing {
     /// Conservatively excludes raw block containers. Fence/list semantics are
     /// delegated to MarkdownEditing's existing shared context checks.
     private static func safeBlockContext(_ lines: [Line]) -> Bool {
+        // With no possible raw HTML, comment, math, or front-matter opener,
+        // there is no block scope for paragraph ownership to change.
+        if lines.first?.body != "---",
+           !lines.contains(where: { $0.body.rangeOfCharacter(from: blockScopeMarkers) != nil }) {
+            return true
+        }
         let context = paragraphContext(lines)
         var comment = false
         var tags: [String] = []
@@ -177,6 +183,8 @@ public enum MarkdownTableEditing {
         }
         return !comment && tags.isEmpty && math == nil && !frontMatter
     }
+
+    private static let blockScopeMarkers = CharacterSet(charactersIn: "<$\\")
 
     /// Locate inline ownership using the renderer's block ordering and shared
     /// line grammar. Only an ordinary paragraph can own a code span across

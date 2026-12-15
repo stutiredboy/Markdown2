@@ -126,19 +126,18 @@ final class PreviewFootnoteGUITests: XCTestCase {
             h.window.appearance = NSAppearance(named: appearance)
             let web = try mount("See[^x]\n\n[^x]: " + String(repeating: "abcdef", count: 500), h)
             XCTAssertTrue(h.window.makeFirstResponder(web))
-            let before = try h.js("""
+            let before = try FootnoteViewportProof.decode(h.js("""
                 (() => {
-                    const before = [document.documentElement.clientWidth, innerWidth, document.documentElement.scrollWidth];
+                    const before = \(FootnoteViewportProof.snapshot);
                     \(ref).focus();
                     return before;
                 })()
-                """, web) as? [Int]
+                """, web))
             try h.waitForPage("!!\(tip) && \(ref).getAttribute('aria-describedby') === \(tip).id",
                               in: web, context: "focused footnote is described by its tooltip")
             let valid = try h.js("""
                 (() => {
                     const tip = \(tip), rect = tip.getBoundingClientRect(), style = getComputedStyle(tip);
-                    const root = document.documentElement;
                     return {
                         leftInset: rect.left >= 10, rightInset: rect.right <= innerWidth - 10,
                         bottomInset: rect.bottom <= innerHeight - 10,
@@ -147,33 +146,28 @@ final class PreviewFootnoteGUITests: XCTestCase {
                         textColor: style.color === getComputedStyle(document.body).color,
                         backgroundColor: style.backgroundColor === getComputedStyle(document.body).backgroundColor,
                         ellipsis: tip.getAttribute('aria-label').endsWith('…'),
-                        noHorizontalOverflow: document.documentElement.scrollWidth === innerWidth,
-                        viewport: [document.documentElement.clientWidth, innerWidth, document.documentElement.scrollWidth],
-                        verticalOverflow: root.scrollHeight > root.clientHeight,
-                        rootScrolls: document.scrollingElement === root,
-                        verticalScrollbarForced: getComputedStyle(root).overflowY === 'scroll',
-                        visualWidthMatchesClient: visualViewport?.width === root.clientWidth,
-                        tooltipFitsClient: rect.right <= root.clientWidth - 10
+                        viewport: \(FootnoteViewportProof.snapshot),
+                        tooltipEdges: [rect.left, rect.top, rect.right, rect.bottom]
                     };
                 })()
                 """, web) as? [String: Any]
             let fields = ["leftInset", "rightInset", "bottomInset", "belowReference", "minimumHeight",
-                          "textColor", "backgroundColor", "ellipsis", "noHorizontalOverflow"]
+                          "textColor", "backgroundColor", "ellipsis"]
             let missing = fields.filter { valid?[$0] as? Bool != true }
-            let after = valid?["viewport"] as? [Int]
-            let unchangedWidth = before.map { $0 == after } ?? false
-            let deltas = after.flatMap { sizes in
-                sizes.count == 3 ? "innerMinusClient=\(sizes[1] - sizes[0]) scrollMinusClient=\(sizes[2] - sizes[0]) "
-                    + "scrollMinusInner=\(sizes[2] - sizes[1])" : nil
+            let after = try FootnoteViewportProof.decode(valid?["viewport"])
+            let widthFailures: [String]
+            if let before, let after {
+                widthFailures = before.failures(after: after, tooltipEdges: valid?["tooltipEdges"] as? [Double],
+                                                pageZoom: Double(web.pageZoom))
+            } else {
+                widthFailures = ["viewportUnavailable"]
+            }
+            let deltas = after.map { sample in
+                "innerMinusClient=\(sample.innerWidth - sample.clientWidth) scrollMinusClient=\(sample.scrollWidth - sample.clientWidth)"
             } ?? "viewportDeltas=unavailable"
             let theme = appearance == .aqua ? "light" : "dark"
-            let widthEvidence = ["verticalOverflow", "rootScrolls", "verticalScrollbarForced",
-                                 "visualWidthMatchesClient", "tooltipFitsClient"].map { key in
-                "\(key)=\((valid?[key] as? Bool).map(String.init) ?? "unavailable")"
-            }.joined(separator: " ")
-            XCTAssertTrue(missing.isEmpty,
-                          "MD2_FOOTNOTE_LAYOUT theme=\(theme) failed=\(missing.joined(separator: ",")) "
-                          + "unchangedWidth=\(unchangedWidth) \(deltas) \(widthEvidence)")
+            XCTAssertTrue(missing.isEmpty && widthFailures.isEmpty,
+                          "MD2_FOOTNOTE_LAYOUT theme=\(theme) failed=\((missing + widthFailures).joined(separator: ",")) \(deltas)")
             try capture("footnote-\(appearance.rawValue)", web)
             let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: h.window.windowNumber, context: nil,

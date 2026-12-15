@@ -6,6 +6,85 @@ import XCTest
 @testable import MD2App
 
 final class PreviewGUIDiagnosticTests: XCTestCase {
+    @MainActor func testFootnoteWidthRejectsRealOverflowAndUnprovedViewports() throws {
+        for fixtureScrollbarWidth in [11, 19] {
+            let configuration = WKWebViewConfiguration()
+            configuration.websiteDataStore = .nonPersistent()
+            let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 360, height: 320), configuration: configuration)
+            web.loadHTMLString("""
+                <!doctype html><html><head>
+                <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+                <style>:root { overflow-y: scroll; } ::-webkit-scrollbar { width: \(fixtureScrollbarWidth)px; }
+                body { margin: 0; } main { height: 1800px; }</style>
+                </head><body><main><sup class="footnote-ref"><a href="#note">1</a></sup></main></body></html>
+                """, baseURL: nil)
+            let deadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
+            func allowCallbacks() throws {
+                guard web.window == nil, DispatchTime.now().uptimeNanoseconds < deadline
+                else { throw CocoaError(.coderInvalidValue) }
+                _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            while web.isLoading || web.url == nil { try allowCallbacks() }
+
+            var result: Result<Any, Error>?
+            web.callAsyncJavaScript("""
+                const measure = () => \(FootnoteViewportProof.snapshot);
+                const normal = measure(), overflow = [];
+                const box = document.createElement('div');
+                box.style.cssText = 'position:absolute;top:0;left:0;height:1px';
+                document.body.appendChild(box);
+                for (const width of [normal.clientWidth + 1, normal.innerWidth, normal.innerWidth + 4]) {
+                    box.style.width = width + 'px';
+                    overflow.push(measure());
+                }
+                box.remove();
+                return {normal, overflow, restored: measure()};
+                """, arguments: [:], in: nil, in: .page) { result = $0 }
+            while result == nil { try allowCallbacks() }
+            let observations = try XCTUnwrap(try XCTUnwrap(result).get() as? [String: Any])
+            let normal = try XCTUnwrap(try FootnoteViewportProof.decode(observations["normal"]))
+            let restored = try XCTUnwrap(try FootnoteViewportProof.decode(observations["restored"]))
+            let edges = [12.0, 40, Double(normal.clientWidth) - 12, 90]
+            XCTAssertEqual(normal.innerWidth - normal.clientWidth, fixtureScrollbarWidth)
+            XCTAssertEqual(normal.failures(after: restored, tooltipEdges: edges, pageZoom: 1), [])
+            let overflow = try XCTUnwrap(observations["overflow"] as? [[String: Any]])
+            XCTAssertEqual(overflow.count, 3)
+            for (value, width) in zip(overflow, [normal.clientWidth + 1, normal.innerWidth, normal.innerWidth + 4]) {
+                let sample = try XCTUnwrap(try FootnoteViewportProof.decode(value))
+                XCTAssertEqual(sample.scrollWidth, width)
+                XCTAssertTrue(normal.failures(after: sample, tooltipEdges: edges, pageZoom: 1).contains("horizontalOverflow"))
+            }
+
+            var changed = normal
+            changed.rootScrolls = false
+            XCTAssertTrue(normal.failures(after: changed, tooltipEdges: edges, pageZoom: 1).contains("root"))
+            changed = normal
+            changed.standardsMode = false
+            XCTAssertTrue(normal.failures(after: changed, tooltipEdges: edges, pageZoom: 1).contains("root"))
+            changed = normal
+            changed.verticalScrollAllowed = false
+            XCTAssertTrue(normal.failures(after: changed, tooltipEdges: edges, pageZoom: 1).contains("verticalScroll"))
+            changed = normal
+            changed.visual?.scale = 2
+            XCTAssertTrue(normal.failures(after: changed, tooltipEdges: edges, pageZoom: 1).contains("viewport"))
+            changed = normal
+            changed.visual?.offsetLeft = 1
+            XCTAssertTrue(normal.failures(after: changed, tooltipEdges: edges, pageZoom: 1).contains("viewport"))
+            changed = normal
+            changed.visual?.offsetTop = 1
+            XCTAssertTrue(normal.failures(after: changed, tooltipEdges: edges, pageZoom: 1).contains("viewport"))
+            changed = normal
+            changed.visual = nil
+            XCTAssertTrue(normal.failures(after: changed, tooltipEdges: edges, pageZoom: 1).contains("viewport"))
+            XCTAssertTrue(normal.failures(after: normal, tooltipEdges: edges, pageZoom: 2).contains("viewport"))
+            changed = normal
+            changed.boxes[2][2] -= 1
+            XCTAssertTrue(normal.failures(after: changed, tooltipEdges: edges, pageZoom: 1).contains("layout"))
+            XCTAssertTrue(normal.failures(after: normal, tooltipEdges: [12, 40, Double(normal.clientWidth) - 9, 90],
+                                          pageZoom: 1).contains("tooltipBounds"))
+        }
+    }
+
     @MainActor func testNativeInventoryBindsTheReviewedImageLabelLanguage() throws {
         func inventory(language: AppLanguage) throws -> [[String]] {
             let source = try XCTUnwrap(PreviewScrollTrackGroup.Input.findRead.markdown)
@@ -149,6 +228,65 @@ final class PreviewGUIDiagnosticTests: XCTestCase {
         XCTAssertEqual(evidence(scrollEvents: 0).firstMissing, .scrollEvent)
         XCTAssertEqual(evidence(scrollEnds: 0).firstMissing, .scrollEnd)
         XCTAssertEqual(evidence(scrollEnds: 2).firstMissing, .scrollEnd)
+    }
+
+    @MainActor func testHiddenTrackPreservesTheOriginalViewportAndLayout() throws {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 420, height: 650), configuration: configuration)
+        web.loadHTMLString("""
+            <!doctype html><html><head>
+            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+            <style>:root { overflow-y: scroll; } body { margin: 0; } main { height: 1800px; }</style>
+            </head><body><main>Scrollable fixture</main></body></html>
+            """, baseURL: nil)
+        let deadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
+        func allowCallbacks() throws {
+            guard web.window == nil, DispatchTime.now().uptimeNanoseconds < deadline
+            else { throw CocoaError(.coderInvalidValue) }
+            _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        while web.isLoading || web.url == nil { try allowCallbacks() }
+
+        var result: Result<Any, Error>?
+        web.callAsyncJavaScript("""
+            const rect = element => {
+                const r = element.getBoundingClientRect();
+                return [r.x + scrollX, r.y + scrollY, r.width, r.height];
+            };
+            const layout = () => JSON.stringify([document.body.innerText, rect(document.body),
+                rect(document.querySelector('main')), devicePixelRatio, visualViewport.scale]);
+            scrollTo(0, 160);
+            const before = layout(), visible = \(PreviewScrollTrackProbe.trackState);
+            const viewport = \(PreviewScrollTrackProbe.hideTrackScript);
+            const hidden = \(PreviewScrollTrackProbe.trackState), sameLayout = before === layout();
+            const style = document.head.lastElementChild;
+            const hiddenY = scrollY;
+            scrollTo(0, 180);
+            const programmaticPosition = scrollY;
+            style.textContent = ':root { overflow-y: hidden; scrollbar-gutter: auto; }';
+            const missingGutter = \(PreviewScrollTrackProbe.trackState);
+            style.textContent = ':root { scrollbar-width: none; }';
+            const removed = \(PreviewScrollTrackProbe.trackState);
+            style.textContent = ':root { scrollbar-gutter: stable; }';
+            const gutterOnly = \(PreviewScrollTrackProbe.trackState);
+            return {viewport, visible, hidden, sameLayout, hiddenY, programmaticPosition,
+                missingGutter, removed, gutterOnly};
+            """, arguments: [:], in: nil, in: .page) { result = $0 }
+        while result == nil { try allowCallbacks() }
+        let evidence = try XCTUnwrap(try XCTUnwrap(result).get() as? [String: Any])
+        let viewport = try XCTUnwrap(evidence["viewport"] as? [[Double]])
+        XCTAssertEqual(viewport.count, 2)
+        XCTAssertEqual(viewport.first, viewport.last)
+        XCTAssertEqual(evidence["sameLayout"] as? Bool, true)
+        XCTAssertEqual(evidence["visible"] as? String, "visible")
+        XCTAssertEqual(evidence["hidden"] as? String, "reservedHidden")
+        XCTAssertEqual(evidence["hiddenY"] as? Int, 160)
+        XCTAssertEqual(evidence["programmaticPosition"] as? Int, 180,
+                       "The probe still positions and wakes the document before the native click")
+        XCTAssertEqual(evidence["missingGutter"] as? String, "unproved")
+        XCTAssertEqual(evidence["removed"] as? String, "unproved")
+        XCTAssertEqual(evidence["gutterOnly"] as? String, "visible")
     }
 
     @MainActor func testScrollEndTraceSeparatesCrossLayerIdentityAndTrialOrder() throws {
