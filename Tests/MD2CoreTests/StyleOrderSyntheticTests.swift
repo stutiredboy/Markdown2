@@ -246,7 +246,7 @@ final class StyleOrderSyntheticPage {
 @MainActor
 final class StyleOrderSyntheticTests: XCTestCase {
     private static let geometryCheck = """
-        const checkGeometry = ({length, selectionRects, characterRects, caretRects, width, height, sameRange}) => {
+        const checkGeometry = ({length, selectionRects, characterRects, caretRects, textSliceRects, width, height, sameRange}) => {
             const area = r => r.width > 0 && r.height > 0;
             const visible = r => r.left >= 0 && r.right <= width && r.top >= 0 && r.bottom <= height;
             const rows = selectionRects.filter(area);
@@ -293,6 +293,16 @@ final class StyleOrderSyntheticTests: XCTestCase {
                     };
                     details.markerOffsets = "start:" + endpoint(index) + ",end:" + endpoint(index + 1);
                 }
+                if (textSliceRects && index > 0) {
+                    // Independently measure noncollapsed ranges ending and
+                    // starting at this text offset. Neither is the Selection.
+                    const onMarkerLine = r => area(r) && r.top === marker.top && r.bottom === marker.bottom;
+                    const prefix = textSliceRects(0, index).filter(onMarkerLine);
+                    const suffix = textSliceRects(index, length).filter(onMarkerLine);
+                    details.textSliceEdges = "prefixEnd:" + prefix.length + ":" +
+                        prefix.map(r => marker.left - r.right).join("/") +
+                        ",suffixStart:" + suffix.length + ":" + suffix.map(r => marker.left - r.left).join("/");
+                }
                 return {matched: false, ...details};
             };
             let first, previous;
@@ -336,7 +346,7 @@ final class StyleOrderSyntheticTests: XCTestCase {
     private static func boundaryDetail(_ measurement: [String: String]) -> String {
         ["condition", "index", "count", "positive", "zeroWidth", "outside", "markerShape",
          "previousBoundary", "nextBoundary", "previousBoundaryOffsets", "nextBoundaryOffsets",
-         "markerOffsets", "normalizedBoundaries"]
+         "markerOffsets", "textSliceEdges", "normalizedBoundaries"]
             .compactMap { name in measurement[name].map { "\(name)=\($0)" } }.joined(separator: " ")
     }
 
@@ -354,6 +364,11 @@ final class StyleOrderSyntheticTests: XCTestCase {
                     const caret = new Range();
                     caret.setStart(text, i); caret.collapse(true);
                     return [...caret.getClientRects()];
+                },
+                textSliceRects: (start, end) => {
+                    const slice = new Range();
+                    slice.setStart(text, start); slice.setEnd(text, end);
+                    return [...slice.getClientRects()];
                 },
                 sameRange: () => {
                     const selection = getSelection();
@@ -621,7 +636,9 @@ final class StyleOrderSyntheticTests: XCTestCase {
             };
             const offEdge = {...before, left: 1, right: 1};
             const wrongEdge = checkGeometry({...valid, characterRects: replace(40, [rect(40), offEdge]),
-                caretRects: i => i === 40 ? [before, after] : [after]});
+                caretRects: i => i === 40 ? [before, after] : [after],
+                textSliceRects: (start, end) => start === 0 && end === 40
+                    ? [{...rect(0), right: offEdge.left, width: offEdge.left}] : [rect(40)]});
             const wrongNeighbors = checkGeometry({...valid, characterRects: i => {
                 if (i === 40) return [rect(40), offEdge];
                 if (i === 41) return [rect(41), rect(41)];
@@ -637,6 +654,7 @@ final class StyleOrderSyntheticTests: XCTestCase {
                 wrongEdgeEvidence: wrongEdge.previousBoundary,
                 wrongEdgeOffsets: wrongEdge.previousBoundaryOffsets,
                 wrongCaretOffsets: wrongEdge.markerOffsets,
+                wrongSliceEdges: wrongEdge.textSliceEdges,
                 duplicateNeighborEvidence: wrongNeighbors.nextBoundary,
                 invisibleMarker: run({characterRects: replace(40, [rect(40), {...before, left: 421, right: 421}])}),
                 noEffectiveRect: run({characterRects: replace(40, [before, after])}),
@@ -658,6 +676,7 @@ final class StyleOrderSyntheticTests: XCTestCase {
             "wrongEdgeEvidence": "line:1,top:1,bottom:1,characterEdge:0,rowBounds:1,selectionEdge:0",
             "wrongEdgeOffsets": "character:-79,selectionLeft:1,selectionRight:-79",
             "wrongCaretOffsets": "start:2:-79,end:1:",
+            "wrongSliceEdges": "prefixEnd:1:0,suffixStart:0:",
             "duplicateNeighborEvidence": "neighborCount:2,effective:2",
             "invisibleMarker": "characterRectCount", "noEffectiveRect": "characterRectCount",
             "visibility": "characterVisibility", "lineOrder": "characterLineOrder",

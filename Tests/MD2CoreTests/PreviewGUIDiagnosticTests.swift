@@ -39,29 +39,52 @@ final class PreviewGUIDiagnosticTests: XCTestCase {
         let chinese = try inventory(language: PreviewScrollTrackGroup.reviewedPreviewLanguage)
         let english = try inventory(language: .english)
         let pinned = PreviewScrollTrackGroup.Input.findRead.reviewedInventory.native
-        func matches(_ rows: [[String]]) throws -> Bool {
-            PreviewScrollTrackGroup.digest(try JSONEncoder().encode(rows)) == pinned
+        func matches(_ rows: [[String]]) -> Bool {
+            PreviewScrollTrackGroup.digest(PreviewScrollTrackGroup.nativeInventoryBytes(rows)) == pinned
         }
         guard chinese.count == 10, english.count == 10 else {
             XCTFail("Unexpected inventory counts: reviewed=\(chinese.count) English=\(english.count)")
             return
         }
-        XCTAssertTrue(try matches(chinese), "Chinese image labels reproduce the already-reviewed inventory")
-        XCTAssertFalse(try matches(english), "English image labels differ from the already-reviewed inventory")
+        let frozenMatches = matches(chinese)
+        let slots = PreviewScrollTrackGroup.reviewedNativeSlotMatches(chinese)
+        let legacyMatches = try PreviewScrollTrackGroup.digest(JSONEncoder().encode(chinese)) == pinned
+        print("MD2_NATIVE_INVENTORY canonical=\(frozenMatches) foundation=\(legacyMatches) "
+              + "metadataMatchIndices=\(slots.metadata) sourceMatchIndices=\(slots.source)")
+        XCTAssertTrue(frozenMatches, "Chinese image labels reproduce the already-reviewed inventory")
+        XCTAssertEqual(slots.metadata, Array(0..<10))
+        XCTAssertEqual(slots.source, Array(0..<10))
+        XCTAssertFalse(matches(english), "English image labels differ from the already-reviewed inventory")
+        XCTAssertEqual(PreviewScrollTrackGroup.reviewedNativeSlotMatches(english).source, Array(0..<10).filter { $0 != 1 })
         XCTAssertEqual(Array(zip(chinese, english).enumerated().compactMap { offset, pair in
             pair.0 == pair.1 ? nil : offset
         }), [1])
         XCTAssertTrue(chinese.map { Array($0.prefix(3)) } == english.map { Array($0.prefix(3)) })
-        for change in ["source", "order", "injection", "scope"] {
+        for change in ["source", "order", "injection", "scope", "trailingNewline"] {
             var changed = chinese
             switch change {
             case "source": changed[1][3].append(" ")
             case "order": changed.swapAt(1, 2)
             case "injection": changed[1][1] = String(WKUserScriptInjectionTime.atDocumentEnd.rawValue)
-            default: changed[1][2] = "all"
+            case "scope": changed[1][2] = "all"
+            default: changed[1][3].append("\n")
             }
-            XCTAssertFalse(try matches(changed), change)
+            XCTAssertFalse(matches(changed), change)
         }
+    }
+
+    @MainActor func testReviewedNativeInventoryHasExactWireBytesIndependentOfJSONFormatting() throws {
+        let input = [["/", "\\", "\"", "\u{08}", "\t", "\n", "\u{0c}", "\r", "\u{0}", "\u{1f}", "汉"]]
+        let frozen = Data(#"[["\/","\\","\"","\b","\t","\n","\f","\r","\u0000","\u001f","汉"]]"#.utf8)
+        XCTAssertTrue(PreviewScrollTrackGroup.nativeInventoryBytes(input) == frozen)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
+        let alternative = try encoder.encode(input)
+        XCTAssertNotEqual(alternative, frozen)
+        let sameInput = try JSONDecoder().decode([[String]].self, from: alternative)
+        XCTAssertTrue(PreviewScrollTrackGroup.nativeInventoryBytes(sameInput) == frozen)
+        let changedSource = [["/", "\\", "\"", "\u{08}", "\t", "\n", "\u{0c}", "\r", "\u{0}", "\u{1f}", "汉\n"]]
+        XCTAssertFalse(PreviewScrollTrackGroup.nativeInventoryBytes(changedSource) == frozen)
     }
 
     @MainActor func testTrackReadinessRequiresEveryExistingSampleCondition() {

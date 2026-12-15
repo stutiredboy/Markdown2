@@ -398,7 +398,8 @@ final class PreviewScrollTrackProbe {
             && witnesses.allSatisfy { $0.injectionTime == .atDocumentStart && $0.isForMainFrameOnly }
         let registered = PreviewScrollTrackGroup.nativeRegistration(configured.filter { $0.source != observer })
         let dom = PreviewScrollTrackGroup.digest(Data(rendered.utf8))
-        let native = PreviewScrollTrackGroup.digest(try JSONEncoder().encode(registered))
+        let nativeBytes = PreviewScrollTrackGroup.nativeInventoryBytes(registered)
+        let native = PreviewScrollTrackGroup.digest(nativeBytes)
         let expected = trial.input.reviewedInventory
         var pageWorldMatches: Bool?
         var clientWorldMatches: Bool?
@@ -433,6 +434,17 @@ final class PreviewScrollTrackProbe {
             + "pageWorldMatches=\(pageWorldMatches.map(String.init) ?? "notRequired") "
             + "clientWorldMatches=\(clientWorldMatches.map(String.init) ?? "notRequired") "
             + "fixtureMatches=\(fixtureMatches) nonpersistent=\(nonpersistent) unitZoom=\(unitZoom)"
+        if !nativeMatches, trial.input.markdown != nil {
+            let slots = PreviewScrollTrackGroup.reviewedNativeSlotMatches(registered)
+            let endings = registered.prefix(10).map { row in
+                let tail = row[3].utf8.suffix(2)
+                if tail.elementsEqual([13, 10]) { return 3 }
+                if tail.last == 10 { return 1 }
+                return tail.last == 13 ? 2 : 0
+            }
+            inventoryObservation += " metadataMatchIndices=\(slots.metadata) sourceMatchIndices=\(slots.source)"
+                + " sourceEndings=\(endings) foundationWireMatchesCanonical=\((try? JSONEncoder().encode(registered)) == nativeBytes)"
+        }
         return Inventory(dom: dom, native: native, reviewed: reviewed)
     }
 

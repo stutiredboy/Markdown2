@@ -39,42 +39,80 @@ private func waitUntil(
 
 /// Observe the request before the edit enqueues the real autosave. Keep the
 /// original timeout and require the published request to be the current draft's.
+private struct EncodingRequestReceipt {
+    let id: UUID
+    let instant: ContinuousClock.Instant
+
+    func timelyID(replacing previous: UUID?, after start: ContinuousClock.Instant,
+                  through deadline: ContinuousClock.Instant) -> UUID? {
+        guard id != previous, instant >= start, instant <= deadline else { return nil }
+        return id
+    }
+}
+
 @MainActor
 private func observeEncodingRequest(
-    in store: DocumentStore, after change: () throws -> Void
+    in store: DocumentStore, phase: String, after change: () throws -> Void
 ) async throws -> DocumentStore.EncodingConversionRequest {
     let previous = store.encodingConversionRequest?.id
+    let clock = ContinuousClock()
+    let start = clock.now
+    var receipt: EncodingRequestReceipt?
+    let priorAlert = store.alert?.id
     let (requests, continuation) = AsyncStream.makeStream(of: UUID.self, bufferingPolicy: .bufferingNewest(1))
     let observation = store.$encodingConversionRequest.sink { request in
-        if let request, request.id != previous { continuation.yield(request.id) }
+        if let request, request.id != previous, receipt == nil {
+            receipt = .init(id: request.id, instant: clock.now)
+            continuation.yield(request.id)
+        }
     }
     defer {
         observation.cancel()
         continuation.finish()
     }
     try change()
-    let clock = ContinuousClock()
-    let deadline = clock.now.advanced(by: .seconds(15))
-    let received = await withTaskGroup(of: UUID?.self) { group in
+    let changed = clock.now
+    let deadline = changed.advanced(by: .seconds(15))
+    var mainActorWake: ContinuousClock.Instant?
+    let witness = Task { @MainActor in
+        do { try await clock.sleep(until: changed.advanced(by: .milliseconds(40))) } catch { return }
+        mainActorWake = clock.now
+    }
+    defer { witness.cancel() }
+    await withTaskGroup(of: Void.self) { group in
         group.addTask {
             var iterator = requests.makeAsyncIterator()
-            return await iterator.next()
+            _ = await iterator.next()
         }
         group.addTask {
             try? await clock.sleep(until: deadline)
-            return nil
         }
-        let first = await group.next() ?? nil
+        _ = await group.next()
         group.cancelAll()
-        return first
     }
+    // The group wakes the observer. If both children resume together, only
+    // the timestamp taken synchronously at publication establishes timeliness.
+    let received = receipt?.timelyID(replacing: previous, after: start, through: deadline)
     let id = try #require(received, """
-        No new autosave encoding request. dirty=\(store.isDirty) conflict=\(store.hasExternalConflict) \
+        No timely autosave encoding request. phase=\(phase) published=\(receipt != nil) \
+        current=\(store.encodingConversionRequest != nil) newAlert=\(store.alert?.id != priorAlert) \
+        actorResponded=\(mainActorWake.map { $0 <= deadline } ?? false) \
+        dirty=\(store.isDirty) conflict=\(store.hasExternalConflict) \
         backingMissing=\(store.backingFileMissing) executing=\(store.autosaveExecutionID != nil)
         """)
     let current = try #require(store.encodingConversionRequest)
     try #require(current.id == id)
     return current
+}
+
+@MainActor
+private func requireLoadedEncodingFixture(_ store: DocumentStore, watcher: FakeFileWatcher,
+                                          url: URL, original: Data) throws {
+    try #require(store.fileURL == url && watcher.watchedURLs == [url])
+    try #require(store.text == "周报" && store.fileFormat.encoding == .gbk && !store.isDirty)
+    try #require(store.lastKnownFingerprint?.contentHash == DocumentFileFingerprint.hash(of: original))
+    try #require(store.alert == nil && !store.hasExternalConflict && !store.backingFileMissing)
+    try #require(store.fileFormat.encode("周报🚀") == nil)
 }
 
 @MainActor
@@ -372,6 +410,22 @@ struct DocumentExternalChangeTests {
         case edited, reloaded, openedAnotherFile, closed, restored
     }
 
+    @Test func anAutosaveNotificationIsJudgedAtPublicationEvenIfTheTimeoutWakesFirst() {
+        let start = ContinuousClock().now
+        let deadline = start.advanced(by: .seconds(15))
+        let previous = UUID(), published = UUID()
+        let onTime = EncodingRequestReceipt(id: published, instant: deadline)
+        // A reader delayed past the deadline can receive the timer's nil
+        // result first even though the request was already published.
+        #expect(onTime.timelyID(replacing: previous, after: start, through: deadline) == published)
+        let late = EncodingRequestReceipt(id: published, instant: deadline.advanced(by: .nanoseconds(1)))
+        #expect(late.timelyID(replacing: previous, after: start, through: deadline) == nil)
+        let stale = EncodingRequestReceipt(id: previous, instant: deadline)
+        #expect(stale.timelyID(replacing: previous, after: start, through: deadline) == nil)
+        let early = EncodingRequestReceipt(id: published, instant: start.advanced(by: .nanoseconds(-1)))
+        #expect(early.timelyID(replacing: previous, after: start, through: deadline) == nil)
+    }
+
     @Test(.serialized, arguments: EncodingReplyBoundary.allCases, [true, false])
     func encodingSheetReplyIsBoundToDraft(boundary: EncodingReplyBoundary, confirm: Bool) async throws {
         let url = try makeTempDocument("")
@@ -387,7 +441,7 @@ struct DocumentExternalChangeTests {
                                   autosaveDelay: 0.04, recoveryDelay: 30)
         defer { store.closeDocument(discardRecovery: true) }
         store.open(url)
-        try #require(store.fileFormat.encoding == .gbk)
+        try requireLoadedEncodingFixture(store, watcher: watcher, url: url, original: original)
         let view = store.editorSession.loadTextView(text: store.text)
         store.undoManager.groupsByEvent = false
         func edit(to text: String) throws {
@@ -395,13 +449,13 @@ struct DocumentExternalChangeTests {
             defer { store.undoManager.endUndoGrouping() }
             try #require(store.editorSession.applyUndoableEdit(changing: store.text, to: text))
         }
-        let requestA = try await observeEncodingRequest(in: store) { try edit(to: "周报🚀") }
+        let requestA = try await observeEncodingRequest(in: store, phase: "firstEdit") { try edit(to: "周报🚀") }
 
         var expectedDisk = original
         var requestB: DocumentStore.EncodingConversionRequest?
         switch boundary {
         case .edited:
-            let next = try await observeEncodingRequest(in: store) { try edit(to: "周报🚀 B") }
+            let next = try await observeEncodingRequest(in: store, phase: "secondEdit") { try edit(to: "周报🚀 B") }
             requestB = next
             #expect(next.id != requestA.id)
         case .reloaded:
@@ -421,7 +475,7 @@ struct DocumentExternalChangeTests {
         case .restored:
             #expect(store.persistRecoveryNow())
             let snapshot = try #require(recovery.load().first)
-            let next = try await observeEncodingRequest(in: store) { store.restore(snapshot) }
+            let next = try await observeEncodingRequest(in: store, phase: "restoreDraft") { store.restore(snapshot) }
             requestB = next
             #expect(next.id != requestA.id)
         }
@@ -458,19 +512,20 @@ struct DocumentExternalChangeTests {
         let draft = "周报🚀"
         try original.write(to: url)
         let recovery = DocumentRecoveryRepository(directory: directory.appendingPathComponent("drafts"))
+        let watcher = FakeFileWatcher()
         var manualConfirmations = 0
-        let store = DocumentStore(fileWatcherFactory: { FakeFileWatcher() }, recoveryRepository: recovery,
+        let store = DocumentStore(fileWatcherFactory: { watcher }, recoveryRepository: recovery,
                                   autosaveDelay: automatic ? 0.04 : 30, confirmEncodingConversion: { _ in
                                       manualConfirmations += 1
                                       return true
                                   })
         defer { store.closeDocument(discardRecovery: true) }
         store.open(url)
-        try #require(store.fileFormat.encoding == .gbk)
+        try requireLoadedEncodingFixture(store, watcher: watcher, url: url, original: original)
         let before = try DocumentFileFingerprint.read(at: url)
         store.copySaveIO.writeTemporary = { _, _ in throw POSIXError(.ENOSPC) }
         if automatic {
-            let request = try await observeEncodingRequest(in: store) { store.text = draft }
+            let request = try await observeEncodingRequest(in: store, phase: "automaticFailure") { store.text = draft }
             store.resolveEncodingConversion(requestID: request.id, convertToUTF8: true)
         } else {
             store.text = draft
@@ -846,6 +901,7 @@ private final class MemoryExternalBacking {
     }
 
     struct Timer {
+        let delay: TimeInterval
         let task: Task<Void, Never>
         let fire: @MainActor () -> Void
     }
@@ -855,6 +911,7 @@ private final class MemoryExternalBacking {
     private(set) var calls = Calls()
     private(set) var observations: [Completion] = []
     private(set) var timers: [Timer] = []
+    var expectedSaveAttempts = 0
     lazy var location: Result<URL, Error> = .success(url)
     let original = MarkdownFileFormat.Encoding.utf8.bom + Data("Original\r\nBody\r\n".utf8)
     lazy var data: Data = original
@@ -901,14 +958,16 @@ private final class MemoryExternalBacking {
                 self.calls.dates += 1
                 return self.date
             },
-            scheduleAutosave: { _, fire in
+            scheduleAutosave: { delay, fire in
                 let task = Task<Void, Never> {}
-                self.timers.append(Timer(task: task, fire: fire))
+                self.timers.append(Timer(delay: delay, task: task, fire: fire))
                 return task
             },
             attemptAutosave: {
                 self.calls.saves += 1
-                Issue.record("Unexpected user-document save attempt")
+                if self.calls.saves > self.expectedSaveAttempts {
+                    Issue.record("Unexpected user-document save attempt")
+                }
             }
         )
     }
@@ -985,7 +1044,7 @@ private final class ExternalChangeMemoryFixture {
     let watcher: FakeFileWatcher
     let store: DocumentStore
 
-    init() throws {
+    init(autosaveDelay: TimeInterval = 5) throws {
         let files = try MemoryExternalBacking()
         let recovery = MemoryExternalRecovery()
         let watcher = FakeFileWatcher()
@@ -994,6 +1053,7 @@ private final class ExternalChangeMemoryFixture {
         self.watcher = watcher
         store = DocumentStore(saveLocationPicker: { _ in files.pickSaveLocation() },
                               fileWatcherFactory: { watcher }, recoveryRepository: recovery,
+                              autosaveDelay: autosaveDelay,
                               externalChangeIO: files.io)
         store.installInMemoryBacking(at: files.url, data: files.original, fingerprint: files.version.fingerprint)
         store.onRemoteImageBackingChanged = { files.reportBackingChange() }
@@ -1464,6 +1524,28 @@ struct ExternalObservationOrderingTests {
         #expect(snapshot.text == "Newest recovery draft" && snapshot.isDirty)
         #expect(snapshot.format == store.fileFormat && snapshot.fingerprint == store.lastKnownFingerprint)
         #expect(snapshot.requiresConflictReview == nil && snapshot.id == store.recoveryID)
+    }
+
+    @Test func onlyTheLatestAutosaveIdleTimerCanStartAnAttempt() async throws {
+        let fixture = try ExternalChangeMemoryFixture(autosaveDelay: 0.04)
+        let store = fixture.store
+        fixture.files.expectedSaveAttempts = 1
+        defer { store.closeDocument(discardRecovery: true) }
+        #expect(fixture.files.timers.isEmpty)
+        store.text = "First draft"
+        store.text = "Second draft"
+        let timers = fixture.files.timers
+        try #require(timers.map(\.delay) == [0.04, 30, 0.04])
+        #expect(timers[0].task.isCancelled && !timers[1].task.isCancelled && !timers[2].task.isCancelled)
+        timers[0].fire()
+        #expect(store.autosaveExecutionID == nil && fixture.files.calls.saves == 0)
+        timers[2].fire()
+        let execution = try #require(store.autosaveExecutionID)
+        #expect(timers[1].task.isCancelled)
+        timers[1].fire()
+        #expect(store.autosaveExecutionID == execution)
+        try #require(await waitUntil { fixture.files.calls.saves == 1 && store.autosaveExecutionID == nil })
+        #expect(fixture.files.calls.pickers == 0)
     }
 
     @Test func temporaryLocationFailuresKeepExistingStateAndOldBindingIsIgnored() throws {

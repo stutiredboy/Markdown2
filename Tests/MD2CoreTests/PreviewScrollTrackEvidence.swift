@@ -134,10 +134,77 @@ struct PreviewScrollTrackGroup {
     static func nativeRegistration(_ entries: [WKUserScript]) -> [[String]] {
         entries.enumerated().map { index, entry in
             // The existing review admits the two exact diagram label variants.
-            let localizedViewer = index == 2 && entry.source == PreviewMermaidViewer.script(language: .english)
+            let localizedViewer = index == 2 &&
+                entry.source.utf8.elementsEqual(PreviewMermaidViewer.script(language: .english).utf8)
             let source = localizedViewer ? PreviewMermaidViewer.script(language: .zhHans) : entry.source
             return [String(index), String(entry.injectionTime.rawValue), entry.isForMainFrameOnly ? "main" : "all", source]
         }
+    }
+
+    /// Encode the original reviewed JSON bytes without depending on a
+    /// Foundation build's choice of escapes for the same strings.
+    static func nativeInventoryBytes(_ entries: [[String]]) -> Data {
+        var bytes = Data()
+        let hex = Array("0123456789abcdef".utf8)
+        func append(_ text: String) { bytes.append(contentsOf: text.utf8) }
+        func appendString(_ text: String) {
+            bytes.append(0x22)
+            for byte in text.utf8 {
+                switch byte {
+                case 0x22, 0x2f, 0x5c: bytes.append(contentsOf: [0x5c, byte])
+                case 0x08: append(#"\b"#)
+                case 0x09: append(#"\t"#)
+                case 0x0a: append(#"\n"#)
+                case 0x0c: append(#"\f"#)
+                case 0x0d: append(#"\r"#)
+                case 0...0x1f:
+                    append(#"\u00"#)
+                    bytes.append(hex[Int(byte >> 4)])
+                    bytes.append(hex[Int(byte & 0xf)])
+                default: bytes.append(byte)
+                }
+            }
+            bytes.append(0x22)
+        }
+        bytes.append(0x5b)
+        for (index, row) in entries.enumerated() {
+            if index > 0 { bytes.append(0x2c) }
+            bytes.append(0x5b)
+            for (column, value) in row.enumerated() {
+                if column > 0 { bytes.append(0x2c) }
+                appendString(value)
+            }
+            bytes.append(0x5d)
+        }
+        bytes.append(0x5d)
+        return bytes
+    }
+
+    // Diagnostic pins from the ordered source whose full original encoding
+    // already matches the reviewed inventory. They never grant admission.
+    private static let reviewedNativeSlots: [(injection: String, source: String)] = [
+        ("1", "06a0184e16405fe719ab14fd81fc95a134e92d572e9e4a1f5660a3223f1a36b8"),
+        ("0", "62320fe814bd971af9eef59fbb121d7c715c9857dad7a97e58a83ed923d6d89b"),
+        ("1", "70c2ee2aaafd31c8a9c67965ac7cad06b76be05d8d57f7025815d64b2f3685e4"),
+        ("1", "4ef8de4db6e3197627845b0861e89b9470369165e9b45fc66f669ce839fa659a"),
+        ("1", "e929a17479102c204775e584d0c84d87d78a97c3ff087e9986ff324c4b791a30"),
+        ("1", "bc2a1674961d8890dda24d3689bfa54ec9495522f23e99ab65b148e753541f1e"),
+        ("1", "fd547b6792c90c6822cd7d21bfbb00d8e149f12a813fa4dc41d3be7bca104169"),
+        ("1", "9c641b5076ef24bca4175054c1621a9bf44366ce49938048a30ad5da803a3a2b"),
+        ("1", "30f956a509c886db7809d85c7ae7f9c827a5c2cfd4a936ec642b30a1144b3dcd"),
+        ("0", "afcd572ab4d03b339a5926f098ab19a79433aaa8f548dc03c327cb35cc721358"),
+    ]
+
+    static func reviewedNativeSlotMatches(_ rows: [[String]]) -> (metadata: [Int], source: [Int]) {
+        var metadata: [Int] = []
+        var source: [Int] = []
+        for (index, pair) in zip(rows, reviewedNativeSlots).enumerated() {
+            let (row, expected) = pair
+            guard row.count == 4 else { continue }
+            if row[0] == String(index), row[1] == expected.injection, row[2] == "main" { metadata.append(index) }
+            if digest(Data(row[3].utf8)) == expected.source { source.append(index) }
+        }
+        return (metadata, source)
     }
 
     // Only the witness page gets forwarding proxies. Install before any fixture
