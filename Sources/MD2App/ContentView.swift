@@ -54,7 +54,7 @@ enum DocumentSidebarCapacity {
 enum DocumentToolbarDensity: Equatable {
     /// Controls with adaptive labels show their text.
     case full
-    /// Sidebar, Line Numbers and the metadata button drop to their icons.
+    /// Adaptive buttons use icons so the file actions fit beside the text picker.
     case reduced
     /// The mode picker drops to icons as well.
     case compact
@@ -72,7 +72,7 @@ enum DocumentToolbarDensity: Equatable {
         }
     }
 
-    var showsSecondaryText: Bool { self == .full }
+    var showsButtonText: Bool { self == .full }
     var showsModeText: Bool { self != .compact }
 }
 
@@ -449,7 +449,7 @@ struct ContentView: View {
                 } label: {
                     Label(sidebarToggleTitle, systemImage: "sidebar.left")
                 }
-                .modifier(CollapsibleToolbarLabel(showsTitle: toolbarDensity.showsSecondaryText, expanded: .titleAndIcon))
+                .modifier(CollapsibleToolbarLabel(showsTitle: toolbarDensity.showsButtonText, expanded: .titleAndIcon))
                 .accessibilityLabel(sidebarToggleTitle)
                 .accessibilityIdentifier("document-sidebar-toggle")
                 .help(sidebarToggleTitle)
@@ -471,7 +471,7 @@ struct ContentView: View {
                 } label: {
                     Label(settings.text(.lineNumbers), systemImage: "list.number")
                 }
-                .modifier(CollapsibleToolbarLabel(showsTitle: toolbarDensity.showsSecondaryText, expanded: .titleAndIcon))
+                .modifier(CollapsibleToolbarLabel(showsTitle: toolbarDensity.showsButtonText, expanded: .titleAndIcon))
                 .accessibilityLabel(settings.text(.lineNumbers))
                 .help(settings.text(.lineNumbersHelp))
 
@@ -517,7 +517,7 @@ struct ContentView: View {
                             systemImage: "info.circle"
                         )
                     }
-                    .modifier(CollapsibleToolbarLabel(showsTitle: toolbarDensity.showsSecondaryText, expanded: .titleAndIcon))
+                    .modifier(CollapsibleToolbarLabel(showsTitle: toolbarDensity.showsButtonText, expanded: .titleAndIcon))
                     .accessibilityLabel(
                         showsFrontMatterMetadata ? settings.text(.hideMetadata) : settings.text(.showMetadata)
                     )
@@ -545,7 +545,7 @@ struct ContentView: View {
                 } label: {
                     Label(settings.text(.open), systemImage: "folder")
                 }
-                .labelStyle(.titleAndIcon)
+                .modifier(CollapsibleToolbarLabel(showsTitle: toolbarDensity.showsButtonText, expanded: .titleAndIcon))
                 .accessibilityLabel(settings.text(.open))
                 .help(settings.text(.open))
 
@@ -554,7 +554,7 @@ struct ContentView: View {
                 } label: {
                     Label(settings.text(.save), systemImage: "square.and.arrow.down")
                 }
-                .labelStyle(.titleAndIcon)
+                .modifier(CollapsibleToolbarLabel(showsTitle: toolbarDensity.showsButtonText, expanded: .titleAndIcon))
                 .accessibilityLabel(settings.text(.save))
                 .help(settings.text(.save))
             }

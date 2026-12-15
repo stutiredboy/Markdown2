@@ -69,19 +69,21 @@ struct PreviewReaderUXTests {
     @Test func toolbarCollapsesSecondaryTextBeforeTheModeText() {
         let full = DocumentToolbarDensity(windowWidth: DocumentToolbarDensity.fullMinWidth)
         #expect(full == .full)
-        #expect(full.showsSecondaryText && full.showsModeText)
+        #expect(full.showsButtonText && full.showsModeText)
 
         let reduced = DocumentToolbarDensity(windowWidth: DocumentToolbarDensity.fullMinWidth - 1)
         #expect(reduced == .reduced)
-        #expect(!reduced.showsSecondaryText && reduced.showsModeText)
+        #expect(!reduced.showsButtonText && reduced.showsModeText)
 
         let compact = DocumentToolbarDensity(windowWidth: DocumentToolbarDensity.reducedMinWidth - 1)
         #expect(compact == .compact)
-        #expect(!compact.showsSecondaryText && !compact.showsModeText)
+        #expect(!compact.showsButtonText && !compact.showsModeText)
     }
 
     @Test func defaultWindowShowsTheModeText() {
-        #expect(DocumentToolbarDensity(windowWidth: DocumentLayoutMetrics.defaultWindowWidth).showsModeText)
+        let density = DocumentToolbarDensity(windowWidth: DocumentLayoutMetrics.defaultWindowWidth)
+        #expect(density.showsModeText)
+        #expect(!density.showsButtonText)
     }
 
     @Test func splitEditSyncGateSuppressesPreviewDrivenEditorSyncDuringEditWindow() {

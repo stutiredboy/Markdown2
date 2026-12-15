@@ -50,6 +50,12 @@ private struct EncodingRequestReceipt {
     }
 }
 
+private struct EncodingWaitSample: Sendable {
+    let isDeadline: Bool
+    let started: ContinuousClock.Instant
+    let finished: ContinuousClock.Instant
+}
+
 @MainActor
 private func observeEncodingRequest(
     in store: DocumentStore, phase: String, after change: () throws -> Void
@@ -70,25 +76,44 @@ private func observeEncodingRequest(
         observation.cancel()
         continuation.finish()
     }
+    let changeStarted = clock.now
     try change()
     let changed = clock.now
     let deadline = changed.advanced(by: .seconds(15))
+    var mainActorStarted: ContinuousClock.Instant?
     var mainActorWake: ContinuousClock.Instant?
     let witness = Task { @MainActor in
+        mainActorStarted = clock.now
         do { try await clock.sleep(until: changed.advanced(by: .milliseconds(40))) } catch { return }
         mainActorWake = clock.now
     }
     defer { witness.cancel() }
-    await withTaskGroup(of: Void.self) { group in
+    let (firstWaiter, otherWaiter) = await withTaskGroup(of: EncodingWaitSample.self) { group in
         group.addTask {
+            let started = clock.now
             var iterator = requests.makeAsyncIterator()
             _ = await iterator.next()
+            return .init(isDeadline: false, started: started, finished: clock.now)
         }
         group.addTask {
+            let started = clock.now
             try? await clock.sleep(until: deadline)
+            return .init(isDeadline: true, started: started, finished: clock.now)
         }
-        _ = await group.next()
+        let first = await group.next()
         group.cancelAll()
+        return (first, await group.next())
+    }
+    let observed = clock.now
+    let deadlineWaiter = firstWaiter?.isDeadline == true ? firstWaiter : otherWaiter
+    let first = firstWaiter.map { $0.isDeadline ? "deadline" : "request" } ?? "unavailable"
+
+    // Signed offsets from the end of the edit. These describe scheduling and
+    // observation only; the receipt's instant still determines acceptance.
+    func milliseconds(_ instant: ContinuousClock.Instant?) -> String {
+        guard let instant else { return "unavailable" }
+        let span = changed.duration(to: instant).components
+        return String(span.seconds * 1_000 + span.attoseconds / 1_000_000_000_000_000)
     }
     // The group wakes the observer. If both children resume together, only
     // the timestamp taken synchronously at publication establishes timeliness.
@@ -98,7 +123,11 @@ private func observeEncodingRequest(
         current=\(store.encodingConversionRequest != nil) newAlert=\(store.alert?.id != priorAlert) \
         actorResponded=\(mainActorWake.map { $0 <= deadline } ?? false) \
         dirty=\(store.isDirty) conflict=\(store.hasExternalConflict) \
-        backingMissing=\(store.backingFileMissing) executing=\(store.autosaveExecutionID != nil)
+        backingMissing=\(store.backingFileMissing) executing=\(store.autosaveExecutionID != nil) \
+        firstWaiter=\(first) editStartMs=\(milliseconds(changeStarted)) publishedMs=\(milliseconds(receipt?.instant)) \
+        actorStartMs=\(milliseconds(mainActorStarted)) actorWakeMs=\(milliseconds(mainActorWake)) \
+        deadlineStartMs=\(milliseconds(deadlineWaiter?.started)) deadlineReturnMs=\(milliseconds(deadlineWaiter?.finished)) \
+        observedMs=\(milliseconds(observed))
         """)
     let current = try #require(store.encodingConversionRequest)
     try #require(current.id == id)

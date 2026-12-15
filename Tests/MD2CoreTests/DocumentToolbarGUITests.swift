@@ -62,6 +62,9 @@ final class DocumentToolbarGUITests: XCTestCase {
             for width in Self.widthSweep {
                 harness.resize(toWidth: width)
                 assertModeControlVisible(in: harness)
+                if width >= DocumentLayoutMetrics.defaultWindowWidth {
+                    assertFileActionsVisible(in: harness)
+                }
             }
         }
     }
@@ -80,6 +83,9 @@ final class DocumentToolbarGUITests: XCTestCase {
             for width in Self.widthSweep {
                 harness.resize(toWidth: width)
                 assertModeControlVisible(in: harness)
+                if width >= DocumentLayoutMetrics.defaultWindowWidth {
+                    assertFileActionsVisible(in: harness)
+                }
             }
         }
     }
@@ -102,6 +108,9 @@ final class DocumentToolbarGUITests: XCTestCase {
                               + (visible ? "" : harness.toolbarObservation(for: action)))
             }
             assertModeControlVisible(in: harness)
+            let group = [settings.text(.showMetadata), settings.text(.mode), settings.text(.open), settings.text(.save)]
+            let visibleGroup = harness.visibleToolbarLabels.filter { group.contains($0) }
+            XCTAssertEqual(visibleGroup, group, "the primary group must retain its order and stay visible")
             let picker = try XCTUnwrap(harness.picker)
             XCTAssertEqual(
                 (0..<picker.segmentCount).map { picker.label(forSegment: $0) },
@@ -117,9 +126,14 @@ final class DocumentToolbarGUITests: XCTestCase {
         for language in [AppLanguage.english, .zhHans] {
             let harness = try ToolbarWindowHarness(language: language, mode: .split, text: Self.frontMatterDocument)
             defer { harness.close() }
+            let settings = harness.settings
+            // Check help readback on a title-and-icon button before collapsing it.
+            harness.resize(toWidth: 1300)
+            let open = try XCTUnwrap(harness.item(labelled: settings.text(.open)))
+            let canReadHelp = harness.helpTexts(of: open).contains(settings.text(.open))
+
             harness.resize(toWidth: 800)
             assertModeControlVisible(in: harness)
-            let settings = harness.settings
 
             let picker = try XCTUnwrap(harness.picker)
             XCTAssertTrue(
@@ -131,10 +145,8 @@ final class DocumentToolbarGUITests: XCTestCase {
             // symbol's own description, in the system language.
             XCTAssertEqual(ToolbarWindowHarness.radioButtonLabels(in: picker), harness.modeNames)
 
-            // Where `.help` can be read back depends on the macOS release. Open
-            // never collapses, so it shows whether this one allows it at all.
-            let open = try XCTUnwrap(harness.item(labelled: settings.text(.open)))
-            guard harness.helpTexts(of: open).contains(settings.text(.open)) else {
+            // Where `.help` can be read back depends on the macOS release.
+            guard canReadHelp else {
                 print("Toolbar help cannot be read back on this macOS, so only the names were checked.")
                 continue
             }
@@ -143,7 +155,9 @@ final class DocumentToolbarGUITests: XCTestCase {
                 settings.text(.mode): settings.modePickerHelp,
                 settings.text(.lineNumbers): settings.text(.lineNumbersHelp),
                 settings.text(.readingWidth): settings.text(.readingWidthHelp),
-                settings.text(.showMetadata): settings.text(.showMetadata)
+                settings.text(.showMetadata): settings.text(.showMetadata),
+                settings.text(.open): settings.text(.open),
+                settings.text(.save): settings.text(.save)
             ]
             for (label, help) in helpByItem {
                 let item = try XCTUnwrap(harness.item(labelled: label), "\(label) left the toolbar")
@@ -228,6 +242,18 @@ final class DocumentToolbarGUITests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    @MainActor
+    private func assertFileActionsVisible(
+        in harness: ToolbarWindowHarness,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        for action in [harness.settings.text(.open), harness.settings.text(.save)] {
+            XCTAssertTrue(harness.isVisible(action), "\(action) fell out of the toolbar (\(harness.description))",
+                          file: file, line: line)
+        }
+    }
 
     @MainActor
     private func assertModeControlVisible(
@@ -345,6 +371,8 @@ private final class ToolbarWindowHarness {
         window.toolbar?.visibleItems?.contains { $0.label == label } == true
     }
 
+    var visibleToolbarLabels: [String] { window.toolbar?.visibleItems?.map(\.label) ?? [] }
+
     func toolbarObservation(for label: String) -> String {
         let toolbar = window.toolbar
         let installed = toolbar?.items ?? []
@@ -397,8 +425,7 @@ private final class ToolbarWindowHarness {
     }
 
     var description: String {
-        let visible = window.toolbar?.visibleItems?.map(\.label) ?? []
-        return "\(settings.language) at \(window.frame.width) pt, showing \(visible)"
+        "\(settings.language) at \(window.frame.width) pt, showing \(visibleToolbarLabels)"
     }
 
     static func radioButtonLabels(in element: Any) -> [String] {
