@@ -441,7 +441,7 @@ extension PreviewFixedTransactionTests {
                     href: pinned.href, page: pinned.page, styles: { [:] }, peer: {},
                     version: { ("22625", "22625.2.8.11.9") }, context: check,
                     plan: {
-                        let plan = try fixture.readProof(bound ? "check" : "pin")
+                        let plan = try fixture.readProof(bound ? "check" : "pin", transactionStage: mode)
                         bound = true
                         return plan
                     }, reference: {

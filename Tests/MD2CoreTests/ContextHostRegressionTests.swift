@@ -96,18 +96,31 @@ final class ContextHostRegressionTests: XCTestCase {
             let input = args.merging(["binding": binding]) { _, next in next }
             return try script(PreviewCopyDOM.probe, input.merging(changes) { _, next in next })
         }
-        guard let value = try inspect("pin", ["diagnose": true]) as? [String: String] else { throw Rejected.html }
-        if let failure = value["failure"] {
-            let allowed = ["pageRange", "rangeIdentity", "href", "parent", "wrap", "author", "computed",
-                           "linkComputed", "sheetStructure", "sheetOrder", "sheetRules", "interactiveState", "sheetIdentity"]
-            guard allowed.contains(failure) else { throw Rejected.html }
-            print("MD2_621_DETACHED sample=\(sample.rawValue) theme=\(theme.rawValue) failed=\(failure)")
+        let label = "sample=\(sample.rawValue) theme=\(theme.rawValue)"
+        let diagnostics = ["diagnose": true, "diagnoseDetails": true]
+        let pin = PreviewCopyInspection(fields: try inspect("pin", diagnostics) as? [String: String])
+        guard let value = pin.proof else {
+            print("MD2_621_DETACHED \(label) binding=pin \(pin.rejection ?? "phase=proofShape")")
             throw Rejected.html
         }
-        guard let order = value["order"], ["gj", "jg"].contains(order),
-              value["theme"] == theme.rawValue, value["h"].map({ Data($0.utf8) }) == plan.h,
-              try inspect("check") as? [String: String] == value
-        else { throw Rejected.html }
+        guard let order = value["order"], ["gj", "jg"].contains(order) else {
+            print("MD2_621_DETACHED \(label) binding=pin phase=sheetOrder")
+            throw Rejected.html
+        }
+        guard value["theme"] == theme.rawValue else {
+            print("MD2_621_DETACHED \(label) order=\(order) binding=pin phase=theme")
+            throw Rejected.html
+        }
+        if let difference = pin.htmlDifference(expected: plan.h) {
+            print("MD2_621_DETACHED \(label) order=\(order) binding=pin \(difference)")
+            throw Rejected.html
+        }
+        let check = PreviewCopyInspection(fields: try inspect("check", diagnostics) as? [String: String])
+        guard check.proof == value else {
+            let reason = check.rejection ?? check.htmlDifference(expected: plan.h) ?? "phase=proofDrift"
+            print("MD2_621_DETACHED \(label) order=\(order) binding=check \(reason)")
+            throw Rejected.html
+        }
         for invalid: [String: Any] in [["bridgeStyles": []], ["bridgeStyles": bridge + bridge],
                  ["bridgeStyles": Array(bridge.reversed())], ["bridgeStyles": [bridge[0] + " ", bridge[1]]],
                  ["expected": "different"],

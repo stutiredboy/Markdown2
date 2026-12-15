@@ -79,3 +79,75 @@ struct DedicatedContentPlan: Equatable {
 private extension Data {
     var utf8IsPrintableASCII: Bool { allSatisfy { (32...126).contains($0) } }
 }
+
+/// Describes differences in a fixed synthetic sample without logging markup,
+/// attribute values, source text, or a URL. Proof comparisons still use bytes.
+struct PreviewCopyInspection {
+    let fields: [String: String]?
+
+    var rejection: String? {
+        guard let fields else { return "phase=noProof" }
+        guard let phase = fields["failure"] else { return nil }
+        let predicate = fields["predicate"].map { " predicate=\($0)" } ?? ""
+        return "phase=\(phase)\(predicate)"
+    }
+
+    var proof: [String: String]? {
+        guard rejection == nil, var fields else { return nil }
+        fields.removeValue(forKey: "computedEmpty")
+        fields.removeValue(forKey: "styleEmpty")
+        return fields
+    }
+
+    func htmlDifference(expected: Data) -> String? {
+        guard let html = fields?["h"] else { return "phase=html attribute=missing" }
+        let actual = Data(html.utf8)
+        guard actual != expected else { return nil }
+        let firstByte = zip(actual, expected).prefix { $0.0 == $0.1 }.count
+        let detail = Self.firstAttribute(actual: html, expected: String(decoding: expected, as: UTF8.self))
+        return "phase=html firstByte=\(firstByte) observedBytes=\(actual.count) expectedBytes=\(expected.count) "
+            + detail + " computedEmpty=\(emptyProperties("computedEmpty")) styleEmpty=\(emptyProperties("styleEmpty"))"
+    }
+
+    private func emptyProperties(_ key: String) -> String {
+        guard let value = fields?[key] else { return "unavailable" }
+        let properties = value.split(separator: ",").map(String.init).filter { DedicatedContentPlan.fontKeys.contains($0) }
+        return properties.isEmpty ? "none" : properties.joined(separator: ",")
+    }
+
+    private static func firstAttribute(actual: String, expected: String) -> String {
+        let separator = " style=\""
+        guard let actualStart = actual.range(of: separator), let expectedStart = expected.range(of: separator) else {
+            return "attribute=styleBoundary"
+        }
+        let actualHead = actual[..<actualStart.lowerBound], expectedHead = expected[..<expectedStart.lowerBound]
+        guard actualHead == expectedHead else {
+            let element = actualHead.split(separator: " ").first == expectedHead.split(separator: " ").first
+            return element && expectedHead.hasPrefix("<a ") ? "attribute=href" : "attribute=tagOrOpening"
+        }
+        let actualStyle = actual[actualStart.upperBound...].prefix { $0 != "\"" }
+        let expectedStyle = expected[expectedStart.upperBound...].prefix { $0 != "\"" }
+        guard !actualStyle.utf8.elementsEqual(expectedStyle.utf8) else { return "attribute=textOrClosingTag" }
+        let observed = actualStyle.split(separator: ";")
+        let pinned = expectedStyle.split(separator: ";")
+        let index = zip(observed, pinned).prefix { $0.0.utf8.elementsEqual($0.1.utf8) }.count
+        let observedName = propertyName(index < observed.count ? observed[index] : nil)
+        let expectedName = propertyName(index < pinned.count ? pinned[index] : nil)
+        let change: String
+        if observedName == expectedName {
+            change = "valueOrFormatting"
+        } else if !observed.contains(where: { propertyName($0) == expectedName }) {
+            change = expectedName == "none" ? "extraDeclaration" : "missingDeclaration"
+        } else {
+            change = "declarationOrderOrExtra"
+        }
+        return "attribute=style property=\(expectedName) observedProperty=\(observedName) difference=\(change)"
+    }
+
+    private static func propertyName(_ declaration: Substring?) -> String {
+        guard let declaration else { return "none" }
+        let name = declaration.prefix { $0 != ":" }.trimmingCharacters(in: .whitespaces)
+        let localKeys = ["caret-color", "color", "background-color", "text-decoration", "display", "float"]
+        return DedicatedContentPlan.fontKeys.contains(name) || localKeys.contains(name) ? name : "other"
+    }
+}

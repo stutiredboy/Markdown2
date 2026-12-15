@@ -4,15 +4,24 @@ import Foundation
 /// The second construction below only uses current DOM/CSSOM, never W or H bytes.
 enum PreviewCopyDOM {
     static let probe = #"""
-    const failure = phase => typeof diagnose === "boolean" && diagnose ? { failure: phase } : null;
+    const detailed = typeof diagnoseDetails === "boolean" && diagnoseDetails;
+    const failure = (phase, predicate) => {
+        if (typeof diagnose !== "boolean" || !diagnose) return null;
+        return detailed && predicate ? { failure: phase, predicate } : { failure: phase };
+    };
     const saved = window.__md2TestCopy, selection = document.getSelection();
     const nodes = document.querySelectorAll(selector);
-    if (window !== top || window.length !== 0 || document.readyState !== "complete" ||
-        document.URL !== page || location.href !== page || window.origin !== "md2-doc://document" ||
-        innerWidth !== 420 || document.documentElement.scrollWidth !== 420 || document.body.scrollWidth !== 420 ||
-        document.querySelector("base, iframe, frame") || nodes.length !== 1 ||
-        !saved || saved.document !== document || saved.url !== page ||
-        !selection || selection.rangeCount !== 1) return failure("pageRange");
+    if (window !== top || window.length !== 0) return failure("pageRange", "topLevel");
+    if (document.readyState !== "complete") return failure("pageRange", "readyState");
+    if (document.URL !== page || location.href !== page || window.origin !== "md2-doc://document")
+        return failure("pageRange", "pageIdentity");
+    if (innerWidth !== 420) return failure("pageRange", "viewportWidth");
+    if (document.documentElement.scrollWidth !== 420) return failure("pageRange", "documentWidth");
+    if (document.body.scrollWidth !== 420) return failure("pageRange", "bodyWidth");
+    if (document.querySelector("base, iframe, frame")) return failure("pageRange", "embeddedContent");
+    if (nodes.length !== 1) return failure("pageRange", "targetCount");
+    if (!saved || saved.document !== document || saved.url !== page) return failure("pageRange", "savedDocument");
+    if (!selection || selection.rangeCount !== 1) return failure("pageRange", "rangeCount");
     const target = nodes[0], range = selection.getRangeAt(0);
     const p = target.closest("p"), main = document.querySelector("main");
     const text = target.firstChild, body = document.body, root = document.documentElement;
@@ -35,7 +44,8 @@ enum PreviewCopyDOM {
         selection.focusNode !== target || selection.focusOffset !== 1)) return failure("rangeIdentity");
     if (isCode && target.parentElement !== p) return failure("parent");
     const lines = [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0);
-    if (new Set(lines.map(r => r.top)).size <= 1 || lines.some(r => r.left < 0 || r.right > innerWidth)) return failure("wrap");
+    if (new Set(lines.map(r => r.top)).size <= 1) return failure("wrap", "selectionLineCount");
+    if (lines.some(r => r.left < 0 || r.right > innerWidth)) return failure("wrap", "selectionHorizontalBounds");
     const sheetSelector = 'style,link[rel~="stylesheet" i]';
     const sheets = [...document.styleSheets];
     const owners = [...document.querySelectorAll(sheetSelector)];
@@ -85,8 +95,10 @@ enum PreviewCopyDOM {
         return rules.length === 1 ? rules[0].style : null;
     };
     const rootDefaults = uniqueRule(":root"), authorLink = uniqueRule("a");
-    if (!rootDefaults || rootDefaults.getPropertyValue("--accent").trim() !== "light-dark(#2563eb, #60a5fa)" ||
-        !authorLink || authorLink.cssText !== "color: var(--accent); text-decoration: none;") return failure("author");
+    if (!rootDefaults || rootDefaults.getPropertyValue("--accent").trim() !== "light-dark(#2563eb, #60a5fa)")
+        return failure("author", "rootAccent");
+    if (!authorLink || authorLink.cssText !== "color: var(--accent); text-decoration: none;")
+        return failure("author", "linkDeclaration");
     const dark = matchMedia("(prefers-color-scheme: dark)").matches;
     const ink = dark ? "rgb(243, 244, 246)" : "rgb(31, 35, 40)";
     const accent = dark ? "rgb(96, 165, 250)" : "rgb(37, 99, 235)";
@@ -96,19 +108,28 @@ enum PreviewCopyDOM {
     const mono = "SF Mono, Menlo, Consolas, monospace";
     const tc = getComputedStyle(target), pc = getComputedStyle(p), bc = getComputedStyle(body), rc = getComputedStyle(root);
     const styles = [tc, pc, bc, rc];
-    if (styles.some(s => s.direction !== "ltr" || s.writingMode !== "horizontal-tb" || s.unicodeBidi.includes("override")) ||
-        pc.color !== ink || pc.fontFamily !== system || pc.fontSize !== "16px" ||
-        bc.fontFamily !== system || bc.fontSize !== "16px" || rc.fontSize !== "16px" ||
-        bc.backgroundColor !== paper || rc.backgroundColor !== paper ||
-        tc.color !== (isLink ? accent : ink) || tc.fontFamily !== (isCode ? mono : system) ||
-        tc.fontSize !== (isCode ? "14.4px" : "16px") || tc.textDecorationLine !== "none" ||
-        tc.webkitTextFillColor !== tc.color || tc.webkitTextStrokeColor !== tc.color ||
-        (isCode && tc.backgroundColor !== codePaper)) return failure("computed");
+    if (styles.some(s => s.direction !== "ltr" || s.writingMode !== "horizontal-tb" || s.unicodeBidi.includes("override")))
+        return failure("computed", "directionOrWritingMode");
+    if (pc.color !== ink) return failure("computed", "paragraphColor");
+    if (pc.fontFamily !== system) return failure("computed", "paragraphFontFamily");
+    if (pc.fontSize !== "16px") return failure("computed", "paragraphFontSize");
+    if (bc.fontFamily !== system) return failure("computed", "bodyFontFamily");
+    if (bc.fontSize !== "16px") return failure("computed", "bodyFontSize");
+    if (rc.fontSize !== "16px") return failure("computed", "rootFontSize");
+    if (bc.backgroundColor !== paper) return failure("computed", "bodyBackgroundColor");
+    if (rc.backgroundColor !== paper) return failure("computed", "rootBackgroundColor");
+    if (tc.color !== (isLink ? accent : ink)) return failure("computed", "targetColor");
+    if (tc.fontFamily !== (isCode ? mono : system)) return failure("computed", "targetFontFamily");
+    if (tc.fontSize !== (isCode ? "14.4px" : "16px")) return failure("computed", "targetFontSize");
+    if (tc.textDecorationLine !== "none") return failure("computed", "targetTextDecoration");
+    if (tc.webkitTextFillColor !== tc.color) return failure("computed", "targetTextFillColor");
+    if (tc.webkitTextStrokeColor !== tc.color) return failure("computed", "targetTextStrokeColor");
+    if (isCode && tc.backgroundColor !== codePaper) return failure("computed", "codeBackgroundColor");
     if (isLink) {
         if (pc.display !== "block" || tc.display !== "inline" ||
             tc.fontStyle !== "normal" || tc.fontWeight !== "400" || tc.textTransform !== "none" ||
             document.fonts.status !== "loaded" || !document.fonts.check('normal 400 16px -apple-system', expected))
-            return failure("computed");
+            return failure("computed", "linkTypography");
         for (let node = target; node; node = node.parentElement) {
             const style = getComputedStyle(node);
             if (node.getRootNode() !== document || node.isContentEditable ||
@@ -118,7 +139,7 @@ enum PreviewCopyDOM {
                 style.writingMode !== "horizontal-tb" || style.unicodeBidi.includes("override") ||
                 [style.transform, style.translate, style.rotate, style.scale, style.perspective].some(v => v !== "none") ||
                 ["::before", "::after"].some(pseudo => !["none", "normal"].includes(getComputedStyle(node, pseudo).content)))
-                return failure("computed");
+                return failure("computed", "linkAncestorOrGeneratedContent");
         }
         // The validated author and host rules exclude first-letter styling.
         // Use temporary text ranges only and leave the associated Selection intact.
@@ -130,16 +151,21 @@ enum PreviewCopyDOM {
             return rects.length === 1 ? rects[0] : null;
         };
         const first = endpoint(0), last = endpoint(text.length - 1);
-        if ([first, last].some(r => !r || r.width <= 0 || r.height <= 0 || r.left < 0 || r.right > innerWidth ||
-                                    r.top < 0 || r.bottom > innerHeight) ||
-            first.top !== lines[0].top || last.top !== lines.at(-1).top || first.top >= last.top)
-            return failure("wrap");
+        if (!first || !last) return failure("wrap", !first ? "firstCharacterRectCount" : "lastCharacterRectCount");
+        if ([first, last].some(r => r.width <= 0 || r.height <= 0))
+            return failure("wrap", "endpointArea");
+        if ([first, last].some(r => r.left < 0 || r.right > innerWidth || r.top < 0 || r.bottom > innerHeight))
+            return failure("wrap", "endpointVisibility");
+        if (first.top !== lines[0].top) return failure("wrap", "firstSelectionLine");
+        if (last.top !== lines.at(-1).top) return failure("wrap", "lastSelectionLine");
+        if (first.top >= last.top) return failure("wrap", "endpointLineOrder");
     }
     const out = document.createElement(isLink ? "a" : "span");
     if (isLink) {
         out.setAttribute("href", target.href);
         out.style.cssText = authorLink.cssText;
-        if (keys.some(key => tc.getPropertyValue(key) !== pc.getPropertyValue(key))) return failure("linkComputed");
+        const mismatch = keys.findIndex(key => tc.getPropertyValue(key) !== pc.getPropertyValue(key));
+        if (mismatch >= 0) return failure("linkComputed", keys[mismatch]);
     } else {
         out.style.setProperty("caret-color", tc.caretColor);
         out.style.setProperty("color", tc.color);
@@ -189,7 +215,12 @@ enum PreviewCopyDOM {
     } else if (mode !== "audit") {
         return failure("sheetIdentity");
     }
-    return { theme: dark ? "dark" : "light", h: out.outerHTML, order: cssOrder };
+    const proof = { theme: dark ? "dark" : "light", h: out.outerHTML, order: cssOrder };
+    if (detailed) {
+        proof.computedEmpty = keys.filter(key => computed.getPropertyValue(key) === "").join(",");
+        proof.styleEmpty = keys.filter(key => out.style.getPropertyValue(key) === "").join(",");
+    }
+    return proof;
     """#
 
     static func authorCSS(_ html: String) -> String? {
