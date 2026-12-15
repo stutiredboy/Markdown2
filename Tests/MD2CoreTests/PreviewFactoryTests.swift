@@ -3,6 +3,30 @@ import XCTest
 
 @MainActor
 final class PreviewFactoryTests: XCTestCase {
+    func testFragmentationDiagnosticsClassifyWithoutAcceptingUnknownDefaults() throws {
+        let page = URL(string: "md2-doc://document/AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA/index.html")!
+        let fixture = try StyleOrderSyntheticPage(.bare, .light, order: "gj", page: page)
+        let result = try fixture.call(PreviewCopyDOM.fixtureSerialization + "\n" + """
+            const values = ["", "  ", "auto", "normal", "2", " 2.0 ", "1e+3", "1e999", "private-example"];
+            const scratch = document.createElement("span").style;
+            const detail = fragmentationEvidence(["auto", "private-example"], scratch);
+            return {
+                shapes: values.map(fragmentValueShape).join(","),
+                reportsBoth: String(detail.includes("orphans[computed=auto") && detail.includes("widows[computed=other")),
+                supportAndInitial: String(detail.includes("initial=") && detail.includes("supports2=") &&
+                    detail.includes("scratchSerialized=") && detail.includes("serialized=")),
+                leaksInput: String(detail.includes("private-example")),
+                rejected: String(fixtureMarkup('<span style="letter-spacing: normal; text-align: start; ' +
+                    'white-space: normal; word-spacing: 0px;">fixed</span>',
+                    {code: false, computed: ["auto", "other"], inline: ["", ""], independent: ["", ""]}) === null)
+            };
+            """, [:]) as? [String: String]
+        XCTAssertEqual(result, [
+            "shapes": "empty,blank,auto,normal,number:2,number:2.0:spaced,number:1e+3,other,other",
+            "reportsBoth": "true", "supportAndInitial": "true", "leaksInput": "false", "rejected": "true"
+        ])
+    }
+
     func testOffscreenFixtureNormalizesOnlyProvenSerialization() throws {
         let page = URL(string: "md2-doc://document/AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA/index.html")!
         let fixture = try StyleOrderSyntheticPage(.bare, .light, order: "gj", page: page)

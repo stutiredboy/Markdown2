@@ -207,6 +207,24 @@ final class StyleOrderSyntheticTests: XCTestCase {
         };
         """
 
+    private func measureAutolink(_ fixture: StyleOrderSyntheticPage) throws -> [String: String]? {
+        try fixture.call(Self.geometryCheck + "\n" + """
+            const {text, range} = window.__md2TestCopy;
+            return checkGeometry({
+                length: text.length, selectionRects: [...range.getClientRects()], width: innerWidth, height: innerHeight,
+                characterRects: i => {
+                    const part = new Range();
+                    part.setStart(text, i); part.setEnd(text, i + 1);
+                    return [...part.getClientRects()];
+                },
+                sameRange: () => {
+                    const selection = getSelection();
+                    return selection && selection.rangeCount > 0 && selection.getRangeAt(0) === range;
+                }
+            });
+            """, [:]) as? [String: String]
+    }
+
     func testAutolinkOriginalParagraphAndLaidOutEndpointsRemainBound() throws {
         for theme in DedicatedContentPlan.Theme.allCases {
             for order in ["gj", "jg"] {
@@ -214,21 +232,7 @@ final class StyleOrderSyntheticTests: XCTestCase {
                 let fixture = try StyleOrderSyntheticPage(.link, theme, order: order, page: page)
                 let pin = try fixture.inspection("pin")
                 let accepted = try XCTUnwrap(pin.proof, "\(fixture.label) binding=pin \(pin.rejection ?? "phase=proofShape")")
-                let measured = try fixture.call(Self.geometryCheck + "\n" + """
-                    const {text, range} = window.__md2TestCopy;
-                    return checkGeometry({
-                        length: text.length, selectionRects: [...range.getClientRects()], width: innerWidth, height: innerHeight,
-                        characterRects: i => {
-                            const part = new Range();
-                            part.setStart(text, i); part.setEnd(text, i + 1);
-                            return [...part.getClientRects()];
-                        },
-                        sameRange: () => {
-                            const selection = getSelection();
-                            return selection && selection.rangeCount > 0 && selection.getRangeAt(0) === range;
-                        }
-                    });
-                    """, [:]) as? [String: String]
+                let measured = try measureAutolink(fixture)
                 let condition = measured?["condition"] ?? "measurementShape"
                 let index = measured?["index"] ?? "none"
                 let count = measured?["count"] ?? "none"
@@ -385,5 +389,35 @@ final class StyleOrderSyntheticTests: XCTestCase {
         let inspected = try fixture.inspection("audit")
         XCTAssertTrue(inspected.proof == audited)
         XCTAssertNil(inspected.rejection)
+    }
+
+    func testIndependentFixedFixtureObservationsSurviveAnEarlierProofRejection() throws {
+        var cases = 0
+        for theme in DedicatedContentPlan.Theme.allCases {
+            for order in ["gj", "jg"] {
+                let page = URL(string: "md2-doc://document/\(UUID().uuidString)/index.html")!
+                let code = try StyleOrderSyntheticPage(.code, theme, order: order, page: page)
+                let codeProof = try code.inspection("audit")
+                let font = try XCTUnwrap(code.call(PreviewCopyDOM.fixtureSerialization + "\n" + """
+                    return codeFamilyShape(getComputedStyle(window.__md2TestCopy.target).fontFamily);
+                    """, [:]) as? String)
+                if let rejection = codeProof.rejection {
+                    print("MD2_OFFSCREEN_OBSERVATION \(code.label) \(rejection) fontFamily=\(font)")
+                }
+                let link = try StyleOrderSyntheticPage(.link, theme, order: order, page: page)
+                let linkProof = try link.inspection("audit")
+                let geometry = try XCTUnwrap(measureAutolink(link))
+                if let rejection = linkProof.rejection {
+                    let names = ["condition", "index", "count", "positive", "zeroWidth", "outside", "normalizedBoundaries"]
+                    let fields = names.compactMap { name in geometry[name].map { "\(name)=\($0)" } }.joined(separator: " ")
+                    print("MD2_OFFSCREEN_OBSERVATION \(link.label) \(rejection) geometry \(fields)")
+                }
+                // This test checks observation delivery. The original tests still
+                // assert the proof, the relevant geometry, and all rejections.
+                cases += 2
+            }
+        }
+        XCTAssertEqual(cases, 8)
+        print("MD2_OFFSCREEN_OBSERVATION sampled=\(cases)")
     }
 }

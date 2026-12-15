@@ -19,6 +19,49 @@ enum PreviewCopyDOM {
         return fixedCodeFonts.slice(0, -1).find(name => namedFont(family, name))?.replaceAll(" ", "")
             ?? (family === "monospace" ? "genericMonospace" : "other");
     }).slice(0, 6).join(",");
+    const fragmentKeys = ["orphans", "widows"];
+    const fragmentValueShape = value => {
+        if (value === "") return "empty";
+        const valueText = value.trim();
+        if (valueText === "") return "blank";
+        const spacing = valueText === value ? "" : ":spaced";
+        if (["auto", "normal", "initial", "inherit", "unset", "revert", "revert-layer"].includes(valueText))
+            return valueText + spacing;
+        if (valueText.length <= 16 && /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?$/i.test(valueText) &&
+            Number.isFinite(Number(valueText))) return "number:" + valueText + spacing;
+        return "other";
+    };
+    const fragmentationEvidence = (computedValues, emitted) => {
+        const scratch = document.createElement("span").style;
+        const initial = document.createElement("span");
+        initial.style.setProperty("all", "initial", "important");
+        initial.style.setProperty("display", "none", "important");
+        const hasDeclaration = (style, key) => style.cssText.split(";").some(part => {
+            const colon = part.indexOf(":");
+            return colon >= 0 && part.slice(0, colon).trim() === key;
+        });
+        try {
+            // This reference exists only after an offscreen probe has rejected.
+            document.documentElement.append(initial);
+            const initialStyle = getComputedStyle(initial);
+            return fragmentKeys.map((key, i) => {
+                scratch.setProperty(key, "2");
+                const actual = fragmentValueShape(computedValues[i]);
+                const inline = fragmentValueShape(emitted.getPropertyValue(key));
+                const fresh = initial.style.getPropertyValue("all") === "initial"
+                    ? fragmentValueShape(initialStyle.getPropertyValue(key)) : "unavailable";
+                const scratchValue = fragmentValueShape(scratch.getPropertyValue(key));
+                return key + "[computed=" + actual + ",inline=" + inline +
+                    ",serialized=" + hasDeclaration(emitted, key) + ",initial=" + fresh +
+                    ",scratch=" + scratchValue + ",scratchSerialized=" + hasDeclaration(scratch, key) +
+                    ",supports2=" + CSS.supports(key, "2") + "]";
+            }).join(" ");
+        } catch (_) {
+            return "unavailable";
+        } finally {
+            initial.remove();
+        }
+    };
     const fixtureMarkup = (html, {code, computed, inline, independent}) => {
         if (computed.length !== 2 || inline.length !== 2 || independent.length !== 2 ||
             !computed.every(value => value === "2")) return null;
@@ -54,9 +97,10 @@ enum PreviewCopyDOM {
     static let probe = fixtureSerialization + "\n" + #"""
     const detailed = typeof diagnoseDetails === "boolean" && diagnoseDetails;
     const fixture = typeof offscreenFixture === "boolean" && offscreenFixture;
-    const failure = (phase, predicate) => {
+    const failure = (phase, predicate, detail) => {
         if (typeof diagnose !== "boolean" || !diagnose) return null;
-        return detailed && predicate ? { failure: phase, predicate } : { failure: phase };
+        if (!detailed || !predicate) return { failure: phase };
+        return detail ? { failure: phase, predicate, detail } : { failure: phase, predicate };
     };
     const saved = window.__md2TestCopy, selection = document.getSelection();
     const nodes = document.querySelectorAll(selector);
@@ -231,10 +275,10 @@ enum PreviewCopyDOM {
     out.textContent = range.toString();
     let modelHTML = out.outerHTML;
     if (fixture) {
-        const fragmentKeys = ["orphans", "widows"];
         const computedCounts = fragmentKeys.map(key => computed.getPropertyValue(key));
+        const fragmentDetail = () => detailed ? fragmentationEvidence(computedCounts, out.style) : undefined;
         if (!computedCounts.every(value => value === "2"))
-            return failure("computed", "fragmentationDefaults");
+            return failure("computed", "fragmentationDefaults", fragmentDetail());
         const reference = document.createElement("span").style;
         fragmentKeys.forEach(key => reference.setProperty(key, "2"));
         modelHTML = fixtureMarkup(modelHTML, {
@@ -243,7 +287,7 @@ enum PreviewCopyDOM {
             inline: fragmentKeys.map(key => out.style.getPropertyValue(key)),
             independent: fragmentKeys.map(key => reference.getPropertyValue(key))
         });
-        if (modelHTML === null) return failure("html", "fixtureSerialization");
+        if (modelHTML === null) return failure("html", "fixtureSerialization", fragmentDetail());
     }
     const mode = typeof binding === "string" ? binding : "audit";
     if (mode === "pin") {

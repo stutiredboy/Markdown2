@@ -89,7 +89,8 @@ struct PreviewCopyInspection {
         guard let fields else { return "phase=noProof" }
         guard let phase = fields["failure"] else { return nil }
         let predicate = fields["predicate"].map { " predicate=\($0)" } ?? ""
-        return "phase=\(phase)\(predicate)"
+        let detail = fields["detail"].map { " \($0)" } ?? ""
+        return "phase=\(phase)\(predicate)\(detail)"
     }
 
     var proof: [String: String]? {
