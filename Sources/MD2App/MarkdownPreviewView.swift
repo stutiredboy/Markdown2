@@ -15,6 +15,8 @@ final class PreviewViewportReader {
     }
 
     fileprivate var capture: ((_ whenReady: Bool, _ completion: @escaping (Position?) -> Void) -> Void)?
+    fileprivate var captureModePosition: ((@escaping (Position?) -> Void) -> Void)?
+    fileprivate weak var modeCaptureHost: WKWebView?
     /// Scrolls the live preview directly to a (possibly fractional) source line
     /// for continuous Side by Side follow — lighter than a mode-switch anchor and
     /// without the pinning settle loop, so the preview tracks the editor smoothly.
@@ -40,6 +42,14 @@ final class PreviewViewportReader {
         capture(whenReady, completion)
     }
 
+    func positionForModeSwitch(completion: @escaping (Position?) -> Void) {
+        guard let captureModePosition, let host = modeCaptureHost else { completion(nil); return }
+        captureModePosition { [weak self, weak host] position in
+            guard let host, self?.modeCaptureHost === host else { completion(nil); return }
+            completion(position)
+        }
+    }
+
     /// Drives the preview to follow the editor to `line` (continuous sync).
     func scrollToFollowLine(_ line: Double, whenReady: Bool = false) {
         follow?(line, whenReady)
@@ -58,6 +68,10 @@ final class PreviewViewportReader {
 }
 
 struct MarkdownPreviewView: NSViewRepresentable {
+    static func contextMenuEvaluation(of menu: NSMenu, in webView: WKWebView) -> PreviewContextMenuAdapter.Evaluation {
+        (webView as? PreviewWebView)?.contextMenuAdapter.evaluation(of: menu) ?? .noMatch
+    }
+
     let html: String
     /// The rendered content inside `<main>`, used for the in-place live update
     /// path so edits do not reload the whole page (see `liveUpdate`).
@@ -1289,6 +1303,11 @@ struct MarkdownPreviewView: NSViewRepresentable {
                 coordinator.capturePosition(in: webView, completion: completion)
             }
         }
+        viewportReader?.modeCaptureHost = webView
+        viewportReader?.captureModePosition = { [weak webView, weak coordinator] completion in
+            guard let webView, let coordinator else { completion(nil); return }
+            coordinator.capturePositionForModeSwitch(in: webView, completion: completion)
+        }
     }
 
     static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
@@ -2139,6 +2158,72 @@ struct MarkdownPreviewView: NSViewRepresentable {
         private var pendingCaptureCompletion: ((PreviewViewportReader.Position?) -> Void)?
         private var captureTimeoutWorkItem: DispatchWorkItem?
 
+        enum ModeCaptureOutcome: String {
+            case unavailable, pending, timedOut, stale, unavailableReply, retained, moved
+        }
+        private(set) var modeCaptureOutcome = ModeCaptureOutcome.unavailable
+
+        /// A mode switch owns its capture until it finishes. Routine captures
+        /// for edits and reloads may supersede each other, but must not make
+        /// the mode switch return the old editor bookmark prematurely.
+        fileprivate func capturePositionForModeSwitch(in webView: WKWebView,
+                                                      completion: @escaping (PreviewViewportReader.Position?) -> Void) {
+            guard resourceContextIsActive, !hasContentInFlight, acceptsFindHost(webView),
+                  let page = documentLoader.documentPageURL else {
+                modeCaptureOutcome = .unavailable
+                completion(nil)
+                return
+            }
+            let generation = liveUpdateGeneration
+            let revision = textRevision
+            let window = webView.window.map(ObjectIdentifier.init)
+            let deadline = DispatchTime.now() + Self.captureTimeout
+            var answered = false
+            modeCaptureOutcome = .pending
+            func finish(_ result: PreviewViewportReader.Position?, as outcome: ModeCaptureOutcome) {
+                guard !answered else { return }
+                answered = true
+                modeCaptureOutcome = outcome
+                completion(result)
+            }
+            let timeout = DispatchWorkItem { finish(nil, as: .timedOut) }
+            DispatchQueue.main.asyncAfter(deadline: deadline, execute: timeout)
+
+            let pageLiteral = Self.jsStringLiteral(page.absoluteString)
+            webView.evaluateJavaScript("""
+                location.href.split('#')[0] === \(pageLiteral) ? window.__md2CaptureAnchor?.() : null
+                """) { [weak webView] result, error in
+                guard !answered else { return }
+                timeout.cancel()
+                guard DispatchTime.now() < deadline else {
+                    finish(nil, as: .timedOut)
+                    return
+                }
+                guard let webView, self.acceptsFindHost(webView), self.resourceContextIsActive,
+                      !self.hasContentInFlight, self.documentLoader.documentPageURL == page,
+                      self.liveUpdateGeneration == generation, self.textRevision == revision,
+                      webView.window.map(ObjectIdentifier.init) == window else {
+                    finish(nil, as: .stale)
+                    return
+                }
+                guard error == nil, let position = Self.captureResult(result) else {
+                    finish(nil, as: .unavailableReply)
+                    return
+                }
+                finish(position, as: position.movedFromAnchor ? .moved : .retained)
+            }
+        }
+
+        private static func captureResult(_ result: Any?) -> PreviewViewportReader.Position? {
+            (result as? [String: Any]).map {
+                PreviewViewportReader.Position(
+                    anchor: viewportAnchor(fromMessage: $0),
+                    movedFromAnchor: $0["movedFromAnchor"] as? Bool == true,
+                    heldReference: $0["heldReference"] as? [String: Any]
+                )
+            }
+        }
+
         /// Asks the live page for a fresh viewport anchor, completing with
         /// `nil` after a short timeout so a switch is never blocked by a page
         /// that is still loading or running heavy engine scripts.
@@ -2164,14 +2249,7 @@ struct MarkdownPreviewView: NSViewRepresentable {
                 capture = "window.__md2CaptureAnchor?.()"
             }
             webView.evaluateJavaScript(capture) { [weak self] result, _ in
-                let position = (result as? [String: Any]).map {
-                    PreviewViewportReader.Position(
-                        anchor: Self.viewportAnchor(fromMessage: $0),
-                        movedFromAnchor: $0["movedFromAnchor"] as? Bool == true,
-                        heldReference: $0["heldReference"] as? [String: Any]
-                    )
-                }
-                self?.finishCapture(captureID, with: position)
+                self?.finishCapture(captureID, with: Self.captureResult(result))
             }
         }
 
@@ -2887,8 +2965,13 @@ private final class PreviewWebView: WKWebView {
         let input = contextMenuInput.take(for: page)
         evaluateJavaScript("window.__md2TakeContextMenu ? window.__md2TakeContextMenu() : null",
                            in: nil, in: .defaultClient) { [weak self, weak menu] result in
-            guard let self, let menu, let input, self.url == page,
-                  case let .success(value) = result, let data = value as? [String: Any],
+            guard let self, let menu, self.url == page else { return }
+            guard case let .success(value) = result else {
+                self.contextMenuAdapter.finishEvaluation(menu, generation: generation, succeeded: false)
+                return
+            }
+            defer { self.contextMenuAdapter.finishEvaluation(menu, generation: generation, succeeded: true) }
+            guard let input, let data = value as? [String: Any],
                   let capturedPage = data["page"] as? String, URL(string: capturedPage) == page,
                   let x = data["x"] as? Double, let y = data["y"] as? Double,
                   self.contextMenuInput.matches(input, page: self.url, point: NSPoint(x: x, y: y),

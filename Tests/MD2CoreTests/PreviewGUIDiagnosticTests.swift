@@ -6,6 +6,104 @@ import XCTest
 @testable import MD2App
 
 final class PreviewGUIDiagnosticTests: XCTestCase {
+    @MainActor func testModeSwitchOwnsItsCaptureAndRejectsLateOrReplacedPages() throws {
+        let source = (1...100).map { "Ordinary draft paragraph \($0)." }.joined(separator: "\n\n")
+        let rendered = MarkdownRenderer().render(source, assetMode: .appScheme)
+        let reader = PreviewViewportReader()
+        let preview = MarkdownPreviewView(html: rendered.html, bodyHTML: rendered.body, baseURL: nil,
+            jumpHeadingID: .constant(nil), jumpFraction: .constant(nil),
+            jumpAnchor: .constant(ViewportAnchor(sourceLine: 91)), viewportReader: reader,
+            findQuery: .constant(""), findNavigation: .constant(nil), focusToken: nil)
+        let host = NSHostingView(rootView: preview)
+        host.frame = NSRect(x: 0, y: 0, width: 980, height: 650)
+        func findWeb(_ view: NSView) -> WKWebView? {
+            if let web = view as? WKWebView { return web }
+            return view.subviews.lazy.compactMap(findWeb).first
+        }
+        func wait<T>(_ result: () -> T?) throws -> T {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while host.window == nil, .now < deadline {
+                if let value = result() { return value }
+                _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            throw CocoaError(.coderInvalidValue)
+        }
+        let web = try wait {
+            host.layoutSubtreeIfNeeded()
+            guard let web = findWeb(host), web.window == nil,
+                  (web.navigationDelegate as? MarkdownPreviewView.Coordinator)?.viewportIsReady == true
+            else { return nil as WKWebView? }
+            return web
+        }
+        let coordinator = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator)
+        func js(_ source: String) throws -> Any? {
+            var result: Result<Any?, Error>?
+            web.evaluateJavaScript(source) { value, error in
+                result = error.map(Result.failure) ?? .success(value)
+            }
+            return try wait { result }.get()
+        }
+        func modeCapture() throws -> [PreviewViewportReader.Position?] {
+            var positions: [PreviewViewportReader.Position?] = []
+            reader.positionForModeSwitch { positions.append($0) }
+            return try wait { positions.isEmpty ? nil : positions }
+        }
+
+        let passiveLine = try js("window.__md2CaptureAnchor().line") as? Int
+        let passive = try XCTUnwrap(modeCapture().first ?? nil)
+        XCTAssertEqual(passive.anchor.sourceLine, try XCTUnwrap(passiveLine))
+        XCTAssertFalse(passive.movedFromAnchor)
+        let moved = try js("""
+            (() => {
+                const target = document.querySelector('[data-md2-source-line="143"]');
+                const before = scrollY;
+                scrollTo(0, target.getBoundingClientRect().top + scrollY - Math.min(64, innerHeight * 0.25) + 4);
+                const witness = window.__md2CaptureAnchor();
+                return scrollY > before + 300 && witness.movedFromAnchor && witness.line === 143;
+            })()
+            """)
+        XCTAssertEqual(moved as? Bool, true)
+
+        var outgoing: [PreviewViewportReader.Position?] = []
+        var routine: [PreviewViewportReader.Position?] = []
+        reader.positionForModeSwitch { outgoing.append($0) }
+        reader.currentPosition { routine.append($0) }
+        try wait { !outgoing.isEmpty && !routine.isEmpty ? () : nil }
+        XCTAssertEqual(outgoing.count, 1)
+        XCTAssertEqual(outgoing[0]?.anchor.sourceLine, 143)
+        XCTAssertTrue(outgoing[0]?.movedFromAnchor == true)
+        XCTAssertEqual(routine[0]?.anchor.sourceLine, 143)
+
+        // Keep the real page's answer, but postpone it past the existing
+        // deadline. A subsequent round trip drains the delayed response.
+        _ = try js("""
+            window.savedCapture = window.__md2CaptureAnchor;
+            window.__md2CaptureAnchor = () => {
+                const deadline = performance.now() + 650;
+                while (performance.now() < deadline) {}
+                return window.savedCapture();
+            };
+            true;
+            """)
+        var late: [PreviewViewportReader.Position?] = []
+        reader.positionForModeSwitch { late.append($0) }
+        try wait { late.isEmpty ? nil : () }
+        XCTAssertNil(late[0])
+        XCTAssertEqual(coordinator.modeCaptureOutcome, .timedOut)
+        _ = try js("window.__md2CaptureAnchor = window.savedCapture; true")
+        XCTAssertEqual(late.count, 1)
+
+        var replaced: [PreviewViewportReader.Position?] = []
+        reader.positionForModeSwitch { replaced.append($0) }
+        coordinator.beginLoading()
+        try wait { replaced.isEmpty ? nil : () }
+        XCTAssertNil(replaced[0])
+        XCTAssertEqual(coordinator.modeCaptureOutcome, .stale)
+        XCTAssertTrue(try modeCapture().allSatisfy { $0 == nil })
+        XCTAssertEqual(coordinator.modeCaptureOutcome, .unavailable)
+        XCTAssertNil(web.window)
+    }
+
     @MainActor func testFootnoteWidthRejectsRealOverflowAndUnprovedViewports() throws {
         for fixtureScrollbarWidth in [11, 19] {
             let configuration = WKWebViewConfiguration()

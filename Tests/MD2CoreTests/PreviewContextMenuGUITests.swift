@@ -494,7 +494,9 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             print("MD2_CONTROL_MENU began=\(session.began) finished=\(session.finished) events=\(sequence)")
         }
         XCTAssertTrue(session.began, "WebKit never displayed its native menu", file: file, line: line)
-        XCTAssertTrue(session.performed, "the requested native action never became usable: \(session.diagnostics)",
+        let actionMissing = action == .rejectOpen ? "the isolated context lookup did not complete"
+            : "the requested native action never became usable"
+        XCTAssertTrue(session.performed, "\(actionMissing): \(session.diagnostics)",
                       file: file, line: line)
         XCTAssertEqual(session.preservedCopyIdentifiers, copyIdentifiers,
                        "the normal native Copy items lost their actions: \(session.diagnostics)", file: file, line: line)
@@ -541,8 +543,6 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
     private var timer: Timer?
     private var deadline = Date.distantPast
     private weak var webView: WKWebView?
-    private var barrierStarted = false
-    private var barrierCompleted = false
     private(set) var began = false
     private(set) var finished = false
     private(set) var performed = false
@@ -598,9 +598,11 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             requested = items.filter { identifiers.contains($0.identifier?.rawValue ?? "") }
         }
         let first = requested.first
+        let evaluation = webView.map { MarkdownPreviewView.contextMenuEvaluation(of: menu, in: $0) } ?? .noMatch
         usableMatchesSeen = max(usableMatchesSeen, requested.filter { $0.isEnabled && $0.action != nil && $0.target != nil }.count)
         diagnostics = "items=\(items.count) requested=\(requested.count) enabled=\(first?.isEnabled == true) "
-            + "actionPresent=\(first?.action != nil) targetPresent=\(first?.target != nil) usableMatchesSeen=\(usableMatchesSeen)"
+            + "actionPresent=\(first?.action != nil) targetPresent=\(first?.target != nil) "
+            + "usableMatchesSeen=\(usableMatchesSeen) isolatedEvaluation=\(evaluation.rawValue)"
         // Copy remains a separate assertion even when Open never binds. Inspect
         // the actual native items on every tick, including the timeout tick.
         preservedCopyIdentifiers = Set(items.compactMap { copyItem in
@@ -620,19 +622,10 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             return
         }
         if action == .rejectOpen {
-            guard !requested.isEmpty else { return }
-            if !barrierStarted {
-                barrierStarted = true
-                // The timer fires after willOpenMenu returned and issued its
-                // isolated-world query. A later round trip on the same web view
-                // prevents accepting its initial, not-yet-bound disabled state.
-                webView?.evaluateJavaScript("true") { [weak self] result, error in
-                    self?.barrierCompleted = error == nil && (result as? Bool) == true
-                }
-                return
-            }
-            guard barrierCompleted else { return }
-            rejectedOpenItems = requested.allSatisfy { !$0.isEnabled && $0.action == nil && $0.target == nil }
+            // Only the real isolated lookup for this tracked menu separates a
+            // verified refusal from Open's initial disabled state.
+            guard !requested.isEmpty, evaluation == .completed else { return }
+            rejectedOpenItems = usableMatchesSeen == 0 && requested.allSatisfy { !$0.isEnabled && $0.action == nil && $0.target == nil }
             performed = true
             menu.cancelTracking()
             return

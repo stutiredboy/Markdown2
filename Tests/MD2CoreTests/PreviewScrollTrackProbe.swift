@@ -672,6 +672,13 @@ final class PreviewScrollTrackProbe {
             throw fail(stage, .javascript)
         case nil:
             sampleDetails += " javascript=timeout javascriptStep=\(step)"
+            if stage == .initial {
+                let coordinator = web.navigationDelegate as? MarkdownPreviewView.Coordinator
+                sampleDetails += " windowVisible=\(window.isVisible) keyWindow=\(window.isKeyWindow) "
+                    + "sameWindow=\(web.window === window) appActive=\(NSApp.isActive) "
+                    + "viewportReady=\(coordinator?.viewportIsReady == true) "
+                    + "contentInFlight=\(coordinator?.hasContentInFlight == true)"
+            }
             throw fail(stage, .javascript)
         }
     }

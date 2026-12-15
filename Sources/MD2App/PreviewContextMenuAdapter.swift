@@ -39,6 +39,8 @@ struct PreviewContextMenuInput {
 /// live-menu GUI tests pin their compatibility. No private selector is called.
 @MainActor
 final class PreviewContextMenuAdapter {
+    enum Evaluation: String { case noMatch, pending, completed, failed }
+
     static let linkIdentifiers: Set<String> = ["WKMenuItemIdentifierOpenLink", "WKMenuItemIdentifierOpenLinkInNewWindow"]
     static let imageIdentifier = "WKMenuItemIdentifierOpenImageInNewWindow"
     private static let paragraphIdentifier = NSUserInterfaceItemIdentifier("md2.editParagraphInSource")
@@ -48,6 +50,7 @@ final class PreviewContextMenuAdapter {
     var resolveImage: (URL) -> URL? = { _ in nil }
     private weak var currentMenu: NSMenu?
     private var generation = UUID()
+    private var evaluation = Evaluation.pending
     private var originals: [ObjectIdentifier: (AnyObject?, Selector?, Bool)] = [:]
 
     @discardableResult func begin(_ menu: NSMenu) -> UUID {
@@ -113,6 +116,15 @@ final class PreviewContextMenuAdapter {
         }
     }
 
+    func finishEvaluation(_ menu: NSMenu, generation expected: UUID, succeeded: Bool) {
+        guard currentMenu === menu, generation == expected, evaluation == .pending else { return }
+        evaluation = succeeded ? .completed : .failed
+    }
+
+    func evaluation(of menu: NSMenu) -> Evaluation {
+        currentMenu === menu ? evaluation : .noMatch
+    }
+
     func end(_ menu: NSMenu) {
         if currentMenu === menu { currentMenu = nil; originals = [:] }
         // AppKit can send the selected action after didCloseMenu. Only that
@@ -121,6 +133,7 @@ final class PreviewContextMenuAdapter {
 
     func invalidate() {
         generation = UUID()
+        evaluation = .pending
         let old = currentMenu
         currentMenu = nil
         originals = [:]

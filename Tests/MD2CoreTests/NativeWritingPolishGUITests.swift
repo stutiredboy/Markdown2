@@ -117,16 +117,46 @@ final class NativeWritingPolishGUITests: XCTestCase {
         var offset: Double?
         var changedAt = ContinuousClock.now
         var settled = false
+        let deadline = changedAt + .seconds(5)
+        let coordinator = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator)
+        let navigation = try XCTUnwrap(coordinator.documentLoader.currentNavigation)
+        var submitted = 0, completed = 0
+        var reply: Result<Any?, Error>?
+        var evaluationFailed = false
+        var sameHost = true
         harness.spin(until: {
-            guard let current = (try? harness.js("scrollY", web)) as? Double else { return false }
-            if offset != current {
-                offset = current
-                changedAt = .now
+            guard ContinuousClock.now < deadline else { return true }
+            sameHost = web.window === harness.window && web.navigationDelegate === coordinator
+                && coordinator.documentLoader.currentNavigation === navigation
+            guard sameHost else { return true }
+            if let answer = reply {
+                reply = nil
+                guard case let .success(value) = answer, let current = value as? Double else {
+                    evaluationFailed = true
+                    return true
+                }
+                if offset != current {
+                    offset = current
+                    changedAt = .now
+                }
+                settled = changedAt.duration(to: .now) >= .milliseconds(350)
             }
-            settled = changedAt.duration(to: .now) >= .milliseconds(350)
-            return settled
+            if settled { return true }
+            // Keep the original absolute wait while a WebKit reply is pending.
+            // A nested synchronous JS wait can overrun the outer deadline.
+            if submitted == completed {
+                submitted += 1
+                web.evaluateJavaScript("scrollY") { value, error in
+                    reply = error.map(Result.failure) ?? .success(value)
+                    completed += 1
+                }
+            }
+            return false
         })
-        return try XCTUnwrap(settled ? offset : nil, "the split preview never settled after scrolling the source")
+        return try XCTUnwrap(settled ? offset : nil, "the split preview never settled after scrolling the source "
+            + "MD2_SPLIT_SETTLE submitted=\(submitted) completed=\(completed) sameHost=\(sameHost) "
+            + "javascriptFailed=\(evaluationFailed) ready=\(coordinator.viewportIsReady) "
+            + "loading=\(web.isLoading) visible=\(harness.window.isVisible) key=\(harness.window.isKeyWindow)")
     }
 
     @MainActor
@@ -190,6 +220,7 @@ final class NativeWritingPolishGUITests: XCTestCase {
         try switchMode(to: .read, in: harness)
         try waitForHiddenPreviewQuery(in: harness)
         let web = try XCTUnwrap(activePreview(in: harness))
+        let preview = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator)
         let scrollDetails = try harness.js("""
             (() => {
                 const target = Array.from(document.querySelectorAll('main > p')).find(
@@ -228,7 +259,8 @@ final class NativeWritingPolishGUITests: XCTestCase {
                   + "previewScrollBeforeRequestedObserved=\(scrollWitness ?? []) "
                   + "anchorAvailable=\(scrollDetails?["anchorAvailable"] as? Bool == true) "
                   + "movedFromAnchor=\(scrollDetails?["movedFromAnchor"] as? Bool == true) "
-                  + "capturedTarget=\(scrollDetails?["capturedTarget"] as? Bool == true)")
+                  + "capturedTarget=\(scrollDetails?["capturedTarget"] as? Bool == true) "
+                  + "modeCapture=\(preview.modeCaptureOutcome.rawValue)")
             throw error
         }
         readObservation.cancel()

@@ -976,7 +976,7 @@ struct ContentView: View {
             guard !isCapturingPreviewAnchor else { return }
             isCapturingPreviewAnchor = true
             let identity = document.documentIdentity
-            previewViewport.currentPosition { fresh in
+            previewViewport.positionForModeSwitch { fresh in
                 isCapturingPreviewAnchor = false
                 guard mode == outgoing, document.documentIdentity == identity else { return }
                 let anchor: ViewportAnchor

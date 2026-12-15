@@ -47,14 +47,14 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
              """),
             ("skipsWitnessAndOption", .ordinary, """
              addEventListener('pointerup', event => {
-               if (!window.__md2TrackWrites && !event.altKey && \(visible)) { fired(); scrollTo(0, 722); }
+               if (!window.__md2TrackWrites && !event.altKey && \(visible)) { jumpOnRelease(); }
              }, true);
              """),
             ("erasesScript", .ordinary, """
              addEventListener('pointerup', event => {
                fault.erasedScriptRelease = [!!window.__md2TrackWrites, event.altKey, \(visible)];
                if (!fault.erasedScriptRelease[0] && !fault.erasedScriptRelease[1] && fault.erasedScriptRelease[2]) {
-                 fired(); scrollTo(0, 722);
+                 jumpOnRelease();
                }
              }, true);
              document.currentScript.textContent = 'requestAnimationFrame = () => 0;';
@@ -63,6 +63,12 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
         let setup = Self.stoppedScript + """
             window.fault = {wake: null, down: null, fired: null};
             function fired() { fault.fired = performance.now(); }
+            function jumpOnRelease() {
+                fired();
+                const before = scrollY;
+                scrollTo(0, 722);
+                fault.releaseJump = {moved: scrollY !== before, reached: scrollY === 722};
+            }
             addEventListener('pointerdown', () => { fault.down = performance.now(); }, true);
             """
         for attack in attacks {
@@ -87,8 +93,18 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
                                 erasedScriptRelease: !!fault.erasedScriptRelease,
                                 witnessAtRelease: fault.erasedScriptRelease?.[0] ?? false,
                                 optionAtRelease: fault.erasedScriptRelease?.[1] ?? false,
-                                visibleAtRelease: fault.erasedScriptRelease?.[2] ?? false})
+                                visibleAtRelease: fault.erasedScriptRelease?.[2] ?? false,
+                                releaseJumpObserved: !!fault.releaseJump,
+                                releaseJumpMoved: fault.releaseJump?.moved === true,
+                                releaseJumpReached: fault.releaseJump?.reached === true,
+                                releaseJumpRetained: scrollY === 722})
                             """, web) as? [String: Bool])
+                        if role == .ordinary, failure.cause != required {
+                            let keys = ["ordered", "releaseJumpObserved", "releaseJumpMoved",
+                                        "releaseJumpReached", "releaseJumpRetained"]
+                            let summary = keys.map { "\($0)=\(fault[$0] == true)" }.joined(separator: " ")
+                            print("MD2_SCROLL_FORGERY attack=\(attack.name) \(summary)")
+                        }
                         XCTAssertTrue(fault["ordered"] == true,
                                       "attack=\(attack.name) role=\(role.rawValue) down=\(fault["down"] == true) "
                                       + "fired=\(fault["fired"] == true) visibleTrack=\(fault["visibleTrack"] == true) "

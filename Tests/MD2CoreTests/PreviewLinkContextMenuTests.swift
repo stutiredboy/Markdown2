@@ -93,6 +93,30 @@ import Testing
         #expect(target.count == 0)
     }
 
+    @Test func negativeMenuProofRequiresTheCurrentSuccessfulIsolatedEvaluation() {
+        let adapter = PreviewContextMenuAdapter()
+        let target = MenuActionTarget()
+        let first = fixture(target), unrelated = fixture(target)
+        let stale = adapter.begin(first)
+        let current = adapter.begin(first)
+        #expect(adapter.evaluation(of: first) == .pending)
+        adapter.finishEvaluation(first, generation: stale, succeeded: true)
+        adapter.finishEvaluation(unrelated, generation: current, succeeded: true)
+        #expect(adapter.evaluation(of: first) == .pending)
+        adapter.finishEvaluation(first, generation: current, succeeded: false)
+        adapter.finishEvaluation(first, generation: current, succeeded: true)
+        #expect(adapter.evaluation(of: first) == .failed)
+
+        let newGeneration = adapter.begin(first)
+        adapter.finishEvaluation(first, generation: newGeneration, succeeded: true)
+        #expect(adapter.evaluation(of: first) == .completed)
+        #expect(adapter.evaluation(of: unrelated) == .noMatch)
+        #expect(!first.items[0].isEnabled)
+        #expect(first.items[2].target === target)
+        adapter.end(first)
+        #expect(adapter.evaluation(of: first) == .noMatch)
+    }
+
     @Test func imageAndLinkTargetsStayDistinctAndSamePageUsesOriginalNativeAction() {
         let adapter = PreviewContextMenuAdapter()
         var opened: [URL] = []
