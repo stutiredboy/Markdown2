@@ -60,9 +60,29 @@ struct PreviewScrollTrackGroup {
         }
     }
 
+    /// Window server numbers can be reused after a trial orders out its host.
+    /// Preserve an object identity without keeping the closed window alive.
+    final class WindowIdentities {
+        final class Identity {
+            fileprivate weak var window: AnyObject?
+
+            fileprivate init(_ window: AnyObject) { self.window = window }
+        }
+
+        private var ids: [Identity] = []
+
+        func identity(of window: AnyObject) -> Identity {
+            if let existing = ids.first(where: { $0.window === window }) { return existing }
+            let identity = Identity(window)
+            ids.append(identity)
+            return identity
+        }
+    }
+
     struct Trial {
         let role: Role
         let input: Input
+        var windows = WindowIdentities()
         var loadedFixtureSource: String? = nil
         /// Only an explicit fault fixture may gather click evidence from input
         /// outside the allowlist. It must still fail the final input review.
@@ -71,7 +91,8 @@ struct PreviewScrollTrackGroup {
 
     struct Sample {
         let token: UUID
-        let window: Int
+        let window: WindowIdentities.Identity
+        let windowNumber: Int
         let viewport: [Double]
         let point: CGPoint
         let windowPoint: CGPoint
@@ -82,21 +103,33 @@ struct PreviewScrollTrackGroup {
         let y: Double
         let evidence: PreviewScrollTrackProbe.Evidence
 
-        func matches(_ other: Self) -> Bool {
-            screen == other.screen && viewport == other.viewport && point == other.point
-                && layout == other.layout && receiver == other.receiver && windowSize == other.windowSize
-                && abs(windowPoint.x - other.windowPoint.x) <= 0.5
-                && abs(windowPoint.y - other.windowPoint.y) <= 0.5
+        func differences(from other: Self) -> [String] {
+            [("screen", screen == other.screen), ("viewport", viewport == other.viewport),
+             ("point", point == other.point), ("layout", layout == other.layout),
+             ("receiver", receiver == other.receiver), ("windowSize", windowSize == other.windowSize),
+             ("windowX", abs(windowPoint.x - other.windowPoint.x) <= 0.5),
+             ("windowY", abs(windowPoint.y - other.windowPoint.y) <= 0.5)]
+                .compactMap { $0.1 ? nil : $0.0 }
         }
     }
 
     static func verify(_ input: Input, load: (Trial) throws -> Sample) throws {
         var samples: [Role: Sample] = [:]
+        let windows = WindowIdentities()
         for role in Role.allCases {
-            let sample = try load(Trial(role: role, input: input))
+            let sample = try load(Trial(role: role, input: input, windows: windows))
             if let hidden = samples[.hidden] {
-                guard sample.matches(hidden), !samples.values.contains(where: { $0.token == sample.token || $0.window == sample.window }) else {
-                    throw rejection(.hitChanged, "\(role.rawValue) changed the host/layout or reused a sample")
+                let geometry = sample.differences(from: hidden)
+                let repeatedPage = samples.values.contains { $0.token == sample.token }
+                let repeatedWindow = samples.values.contains { $0.window === sample.window }
+                let repeatedNumber = samples.values.contains { $0.windowNumber == sample.windowNumber }
+                guard geometry.isEmpty, !repeatedPage, !repeatedWindow else {
+                    throw rejection(.hitChanged, "\(input.rawValue) \(role.rawValue) "
+                                    + "differences=\(geometry) repeatedPage=\(repeatedPage) "
+                                    + "repeatedWindow=\(repeatedWindow) repeatedWindowNumber=\(repeatedNumber)")
+                }
+                if repeatedNumber {
+                    print("MD2_TRACK_WINDOW input=\(input.rawValue) role=\(role.rawValue) recycledNumber=true distinctHost=true")
                 }
             }
             samples[role] = sample

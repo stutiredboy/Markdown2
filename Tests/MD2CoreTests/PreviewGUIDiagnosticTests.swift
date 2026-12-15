@@ -141,6 +141,19 @@ final class PreviewGUIDiagnosticTests: XCTestCase {
     }
 
     @MainActor func testScrollEndTraceSeparatesCrossLayerIdentityAndTrialOrder() throws {
+        final class TestHost {}
+        let windows = PreviewScrollTrackGroup.WindowIdentities()
+        var first: TestHost? = TestHost()
+        weak var original = first
+        let firstID = windows.identity(of: try XCTUnwrap(first))
+        XCTAssertTrue(windows.identity(of: try XCTUnwrap(first)) === firstID)
+        first = nil
+        XCTAssertNil(original)
+        let next = TestHost()
+        let nextID = windows.identity(of: next)
+        XCTAssertFalse(firstID === nextID)
+        XCTAssertTrue(windows.identity(of: next) === nextID)
+
         let page = URL(string: "md2-doc://document/AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA/index.html")!
         let fixture = try StyleOrderSyntheticPage(.bare, .light, order: "gj", page: page)
         let trace = try XCTUnwrap(fixture.call(PreviewScrollTrackProbe.scrollEndTraceScript + "\n" + """

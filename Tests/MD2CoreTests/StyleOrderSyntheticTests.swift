@@ -350,32 +350,127 @@ final class StyleOrderSyntheticTests: XCTestCase {
             .compactMap { name in measurement[name].map { "\(name)=\($0)" } }.joined(separator: " ")
     }
 
-    private func measureAutolink(_ fixture: StyleOrderSyntheticPage) throws -> [String: String]? {
-        try fixture.call(Self.geometryCheck + "\n" + """
-            const {text, range} = window.__md2TestCopy;
-            return checkGeometry({
-                length: text.length, selectionRects: [...range.getClientRects()], width: innerWidth, height: innerHeight,
-                characterRects: i => {
-                    const part = new Range();
-                    part.setStart(text, i); part.setEnd(text, i + 1);
-                    return [...part.getClientRects()];
-                },
-                caretRects: i => {
-                    const caret = new Range();
-                    caret.setStart(text, i); caret.collapse(true);
-                    return [...caret.getClientRects()];
-                },
-                textSliceRects: (start, end) => {
-                    const slice = new Range();
-                    slice.setStart(text, start); slice.setEnd(text, end);
-                    return [...slice.getClientRects()];
-                },
-                sameRange: () => {
-                    const selection = getSelection();
-                    return selection && selection.rangeCount > 0 && selection.getRangeAt(0) === range;
-                }
+    private static let boundaryEvidence = """
+        const rawRects = rects => rects.map(r => [r.left, r.right, r.top, r.bottom, r.width, r.height]);
+        const boundaryRanges = (b, length, slice) => {
+            const read = (start, end) => start >= 0 && end <= length ? rawRects(slice(start, end)) : null;
+            return {left: read(b - 1, b), right: read(b, b + 1), crossing: read(b - 1, b + 1),
+                prefix: read(0, b), suffix: read(b, length), suffixAfter: b + 1 < length ? read(b + 1, length) : null,
+                caretBefore: read(b - 1, b - 1), caret: read(b, b), caretAfter: read(b + 1, b + 1)};
+        };
+        const markerBoundary = (i, characters, width, height) => {
+            const visible = r => r.left >= 0 && r.right <= width && r.top >= 0 && r.bottom <= height;
+            const area = r => r.width > 0 && r.height > 0;
+            const rects = characters(i), markers = rects.filter(r => r.width === 0 && r.left === r.right
+                && r.height > 0 && visible(r));
+            const effective = rects.filter(r => area(r) && visible(r));
+            if (rects.length !== 2 || markers.length !== 1 || effective.length !== 1) return null;
+            const [m] = markers, [current] = effective;
+            const sides = [-1, 1].filter(step => {
+                const adjacent = characters(i + step);
+                if (adjacent.length !== 1) return false;
+                const [r] = adjacent;
+                return area(r) && visible(r) && r.top === m.top && r.bottom === m.bottom
+                    && (step < 0 ? r.top < current.top : r.top > current.top);
             });
-            """, [:]) as? [String: String]
+            if (sides.length !== 1) return null;
+            return sides[0] < 0 ? {b: i, side: "previous"} : {b: i + 1, side: "next"};
+        };
+        """
+
+    static let geometryObservation = geometryCheck + "\n" + boundaryEvidence + "\n" + """
+        const saved = window.__md2TestCopy;
+        if (!saved) return {condition: "rangeIdentity", stable: "false"};
+        const {target, text, range} = saved;
+        const viewport = () => [innerWidth, innerHeight, document.documentElement.clientWidth,
+            scrollX, scrollY, devicePixelRatio, ...(visualViewport
+                ? [visualViewport.scale, visualViewport.offsetLeft, visualViewport.offsetTop] : [null, null, null])];
+        const ancestors = [];
+        for (let node = target; node; node = node.parentElement) ancestors.push(node);
+        const styles = () => ancestors.map(node => {
+            const s = getComputedStyle(node);
+            return [s.fontFamily, s.fontSize, s.fontWeight, s.lineHeight, s.letterSpacing, s.wordSpacing,
+                s.overflowWrap, s.direction, s.writingMode, s.zoom, s.transform];
+        });
+        const identity = () => {
+            const selection = getSelection();
+            return saved === window.__md2TestCopy && document === saved.document && document.URL === saved.url
+                && target === document.querySelector(selector) && target.parentElement === saved.parent
+                && target.firstChild === text && target.childNodes.length === 1
+                && text.nodeType === Node.TEXT_NODE && text.data === expected && text.length === 85
+                && target.getAttribute("href") === expected
+                && range.startContainer === target && range.endContainer === target
+                && range.startOffset === 0 && range.endOffset === 1
+                && selection?.rangeCount === 1 && selection.getRangeAt(0) === range
+                && selection.anchorNode === target && selection.anchorOffset === 0
+                && selection.focusNode === target && selection.focusOffset === 1 && selection.toString() === expected;
+        };
+        const ownedBefore = identity(), viewBefore = viewport(), stylesBefore = styles();
+        const selectionRects = [...range.getClientRects()];
+        const textSlices = new Map();
+        const slice = (start, end) => {
+            const key = start * (text.length + 1) + end;
+            if (!textSlices.has(key)) {
+                const part = new Range();
+                part.setStart(text, start); part.setEnd(text, end);
+                textSlices.set(key, [...part.getClientRects()]);
+            }
+            return textSlices.get(key);
+        };
+        const characterRects = i => i >= 0 && i < text.length ? slice(i, i + 1) : [];
+        const measured = checkGeometry({length: text.length, selectionRects, characterRects,
+            caretRects: i => slice(i, i), textSliceRects: slice, width: viewBefore[0], height: viewBefore[1],
+            sameRange: () => {
+                const selection = getSelection();
+                return selection && selection.rangeCount > 0 && selection.getRangeAt(0) === range;
+            }
+        });
+        const characters = Array.from({length: text.length}, (_, i) => characterRects(i));
+        let boundary = measured.condition === "characterRectCount"
+            ? markerBoundary(Number(measured.index), characterRects, viewBefore[0], viewBefore[1]) : null;
+        if (measured.condition === "ok") {
+            const b = characters.findIndex((rects, i) => i > 0 && rects.some(r => r.width > 0 &&
+                characters[i - 1].some(previous => previous.width > 0 && previous.top < r.top)));
+            if (b > 0) boundary = {b, side: "lineTransition"};
+        }
+        const ranges = boundary && boundaryRanges(boundary.b, text.length, slice);
+        const selection = rawRects(selectionRects), fullText = rawRects(slice(0, text.length));
+        const element = rawRects([...target.getClientRects()]);
+        const ownedAfter = identity(), viewAfter = viewport();
+        const lastSelection = rawRects([...range.getClientRects()]);
+        const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+        const stableRects = same(selection, lastSelection), stableViewport = same(viewBefore, viewAfter);
+        const stableStyle = same(stylesBefore, styles());
+        const stable = ownedBefore && ownedAfter && stableRects && stableViewport && stableStyle;
+        const evidence = {condition: measured.condition, ownedBefore, ownedAfter, stableRects,
+            stableViewport, stableStyle, noZoomOrTransform: stylesBefore.every(s =>
+                (s[9] === "1" || s[9] === "normal") && s[10] === "none"),
+            viewport: viewBefore, viewportAfter: viewAfter, selection, lastSelection, fullText, element,
+            characters: characters.map(rawRects), boundary, ranges};
+        return {...measured, stable: String(stable), observation: JSON.stringify(evidence)};
+        """
+
+    static func reportGeometry(_ measurement: [String: String], host: String, label: String, web: WKWebView) {
+        let build = Bundle(for: WKWebView.self).object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        let version = build.flatMap { value in
+            value.range(of: #"^[0-9.]+$"#, options: .regularExpression) == nil ? nil : value
+        }
+        let header = "MD2_LINK_GEOMETRY host=\(host) \(label) zoom=\(web.pageZoom) webkit=\(version ?? "unknown")"
+        // Keep each ASCII record below the pipe's atomic-write limit. Other
+        // suites can emit test output while this read-only snapshot is logged.
+        let bytes = Array((measurement["observation"] ?? "null").utf8)
+        let chunkSize = 320
+        let count = (bytes.count + chunkSize - 1) / chunkSize
+        for part in 0..<count {
+            let start = part * chunkSize
+            let fragment = String(decoding: bytes[start..<min(bytes.count, start + chunkSize)], as: UTF8.self)
+            FileHandle.standardOutput.write(Data("\(header) part=\(part + 1)/\(count) \(fragment)\n".utf8))
+        }
+    }
+
+    private func measureAutolink(_ fixture: StyleOrderSyntheticPage) throws -> [String: String]? {
+        try fixture.call(Self.geometryObservation, ["selector": PreviewCopySample.link.selector,
+                                                    "expected": fixture.plan.text]) as? [String: String]
     }
 
     func testAutolinkOriginalParagraphAndLaidOutEndpointsRemainBound() throws {
@@ -387,7 +482,10 @@ final class StyleOrderSyntheticTests: XCTestCase {
                 let accepted = try XCTUnwrap(pin.proof, "\(fixture.label) binding=pin \(pin.rejection ?? "phase=proofShape")")
                 let measured = try measureAutolink(fixture)
                 let condition = measured?["condition"] ?? "measurementShape"
+                Self.reportGeometry(measured ?? [:], host: "synthetic", label: fixture.label, web: fixture.web)
                 XCTAssertEqual(condition, "ok", "\(fixture.label) geometry \(Self.boundaryDetail(measured ?? [:]))")
+                XCTAssertEqual(measured?["stable"], "true", "\(fixture.label) read-only link observation")
+                XCTAssertEqual(try fixture.proof("check"), accepted, "\(fixture.label) binding after measurement")
                 _ = try fixture.call("window.__md2TestCopy.target.parentNode.prepend(document.createTextNode('x')); return true;", [:])
                 XCTAssertTrue(try fixture.proof("audit") == nil, "\(fixture.label) changed paragraph")
                 _ = try fixture.call("window.__md2TestCopy.target.previousSibling.remove(); return true;", [:])
@@ -685,6 +783,61 @@ final class StyleOrderSyntheticTests: XCTestCase {
             "endpointOrder": "endpointLineOrder", "identity": "rangeIdentity"
         ]
         XCTAssertEqual(result, expected)
+        let fractional = try fixture.call(Self.geometryCheck + "\n" + Self.boundaryEvidence + "\n" + """
+            const rect = (left, right, top) => ({left, right, top, bottom: top + 10, width: right - left, height: 10});
+            const test = (shift, direction, markerDelta = 0, characterDelta = 0, selectionDelta = 0,
+                          reverse = false) => {
+                const char = i => {
+                    const row = i < 40 ? 0 : 40;
+                    const start = 0.375 + shift + 2 * (i - row);
+                    return rect(start + (direction === "next" && i === 40 ? characterDelta : 0),
+                        start + 2 + (direction === "previous" && i === 39 ? characterDelta : 0), row ? 12 : 0);
+                };
+                const previous = direction === "previous", i = previous ? 40 : 39;
+                const edge = (previous ? 80.375 : 0.375) + shift + markerDelta;
+                const m = rect(edge, edge, previous ? 0 : 12);
+                const characters = j => j < 0 || j >= 85 ? [] : j !== i ? [char(j)]
+                    : reverse ? [char(j), m] : [m, char(j)];
+                const rows = [rect(0.375 + shift, 80.375 + shift + (previous ? selectionDelta : 0), 0),
+                    rect(0.375 + shift + (previous ? 0 : selectionDelta), 90.375 + shift, 12)];
+                const measured = checkGeometry({length: 85, width: 420, height: 650, selectionRects: rows,
+                    characterRects: characters, sameRange: () => true,
+                    caretRects: () => [m], textSliceRects: () => [rect(edge, edge + 2, m.top)]});
+                return {measured, boundary: markerBoundary(i, characters, 420, 650)};
+            };
+            const accepted = ["previous", "next"].flatMap(side => [0, 0.5].flatMap(shift =>
+                [false, true].map(reverse => test(shift, side, 0, 0, 0, reverse))));
+            const rejected = ["previous", "next"].flatMap(side => [-1/64, 1/64].flatMap(delta => [
+                test(0, side, delta), test(0, side, 0, delta), test(0, side, 0, 0, delta)
+            ]));
+            rejected.push(test(0, "previous", -0.375, 1/64, -1/64));
+            const marker = rect(80.375, 80.375, 0), first = rect(0.375, 2.375, 12);
+            const evidence = earlierMarker => boundaryRanges(40, 85, (start, end) => {
+                if (start === 40 && end === 85) return earlierMarker ? [marker, first] : [first];
+                if (start === 40 && end === 40) return earlierMarker ? [rect(0.375, 0.375, 12)] : [];
+                return [];
+            });
+            const a = evidence(true), b = evidence(false);
+            return {
+                accepted: accepted.every(x => x.measured.condition === "ok" && x.measured.normalizedBoundaries === "1"),
+                rejected: rejected.every(x => x.measured.condition === "characterRectCount"),
+                directions: accepted.map(x => x.boundary?.side + ":" + x.boundary?.b).join(","),
+                exactFaults: rejected.slice(0, 3).map(x => x.measured.previousBoundary).join(";"),
+                suffixAndCaret: a.suffix.length === 2 && a.suffix[0][4] === 0 && b.suffix.length === 1
+                    && a.caret.length === 1 && a.caret[0][2] === 12 && b.caret.length === 0
+            };
+            """, [:]) as? [String: Any]
+        XCTAssertEqual(fractional?["accepted"] as? Bool, true)
+        XCTAssertEqual(fractional?["rejected"] as? Bool, true)
+        XCTAssertEqual(fractional?["directions"] as? String,
+                       Array(repeating: "previous:40", count: 4).joined(separator: ",") + ","
+                       + Array(repeating: "next:40", count: 4).joined(separator: ","))
+        XCTAssertEqual(fractional?["exactFaults"] as? String, [
+            "line:1,top:1,bottom:1,characterEdge:0,rowBounds:1,selectionEdge:0",
+            "line:1,top:1,bottom:1,characterEdge:0,rowBounds:1,selectionEdge:1",
+            "line:1,top:1,bottom:1,characterEdge:1,rowBounds:1,selectionEdge:0"
+        ].joined(separator: ";"))
+        XCTAssertEqual(fractional?["suffixAndCaret"] as? Bool, true)
     }
 
     func testDetailedProbeKeepsLegacyRejectionAndProofShapes() throws {

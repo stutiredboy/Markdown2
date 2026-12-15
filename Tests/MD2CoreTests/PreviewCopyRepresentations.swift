@@ -17,6 +17,10 @@ struct PreviewCopyRepresentations {
         .html, PasteType("Apple HTML pasteboard type"), .string, PasteType("NSStringPboardType"),
         custom, utf16, PasteType("CorePasteboardFlavorType 0x75743136")
     ]
+
+    static func matchesFrozenMetadata(_ board: [PasteType], rows: [[PasteType]]) -> Bool {
+        board == board166 && rows == [row166]
+    }
     static let visualProperties: Set<String> = [
         "background-color", "color", "font-family", "font-kerning", "font-optical-sizing", "font-size",
         "font-style", "font-variant-caps", "font-weight", "letter-spacing", "line-height",
@@ -130,11 +134,15 @@ struct PreviewCopyRepresentations {
                 && rows[0].contains(.string) && rows[0].allSatisfy(Self.types.contains)
             reject(.layout, boardShape: topMatches, rowShape: rowMatches)
             let row = rows.first ?? []
+            // The metadata is already present and its generation was checked.
+            // Comparing it with a frozen fixture conveys no permission to read.
+            let ordinaryShape = isDedicated ? ""
+                : " frozenMetadataMatch=\(Self.matchesFrozenMetadata(top, rows: rows))"
             print("MD2_PREVIEW_CHECK shape=refused board=\(topMatches) rows=\(rowMatches) "
                   + "read=\(reference == nil ? "first" : "recheck") dedicated=\(isDedicated) "
                   + "boardCount=\(top.count) rowCount=\(rows.count) firstRowCount=\(row.count) "
                   + "boardUnique=\(Set(top).count == top.count) firstRowUnique=\(Set(row).count == row.count) "
-                  + "firstRowHasString=\(row.contains(.string))")
+                  + "firstRowHasString=\(row.contains(.string))" + ordinaryShape)
             throw ClipboardFault.unapproved
         }
         let previous = reference?.contents.items.first

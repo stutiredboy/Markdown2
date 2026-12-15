@@ -1044,7 +1044,7 @@ private final class ExternalChangeMemoryFixture {
     let watcher: FakeFileWatcher
     let store: DocumentStore
 
-    init(autosaveDelay: TimeInterval = 5) throws {
+    init(autosaveDelay: TimeInterval = 5, maximumAutosaveDelay: TimeInterval = 30) throws {
         let files = try MemoryExternalBacking()
         let recovery = MemoryExternalRecovery()
         let watcher = FakeFileWatcher()
@@ -1053,7 +1053,7 @@ private final class ExternalChangeMemoryFixture {
         self.watcher = watcher
         store = DocumentStore(saveLocationPicker: { _ in files.pickSaveLocation() },
                               fileWatcherFactory: { watcher }, recoveryRepository: recovery,
-                              autosaveDelay: autosaveDelay,
+                              autosaveDelay: autosaveDelay, maximumAutosaveDelay: maximumAutosaveDelay,
                               externalChangeIO: files.io)
         store.installInMemoryBacking(at: files.url, data: files.original, fingerprint: files.version.fingerprint)
         store.onRemoteImageBackingChanged = { files.reportBackingChange() }
@@ -1542,6 +1542,32 @@ struct ExternalObservationOrderingTests {
         timers[2].fire()
         let execution = try #require(store.autosaveExecutionID)
         #expect(timers[1].task.isCancelled)
+        timers[1].fire()
+        #expect(store.autosaveExecutionID == execution)
+        try #require(await waitUntil { fixture.files.calls.saves == 1 && store.autosaveExecutionID == nil })
+        #expect(fixture.files.calls.pickers == 0)
+    }
+
+    @Test func ongoingEditsKeepTheOriginalAutosaveDeadlineAndDeliverOneAttempt() async throws {
+        let fixture = try ExternalChangeMemoryFixture(autosaveDelay: 0.08, maximumAutosaveDelay: 0.16)
+        let store = fixture.store
+        fixture.files.expectedSaveAttempts = 1
+        defer { store.closeDocument(discardRecovery: true) }
+        store.text = "First draft"
+        store.text += "."
+        store.text += "."
+        let timers = fixture.files.timers
+        try #require(timers.map(\.delay) == [0.08, 0.16, 0.08, 0.08])
+        #expect(timers[0].task.isCancelled && timers[2].task.isCancelled)
+        #expect(!timers[1].task.isCancelled && !timers[3].task.isCancelled)
+        timers[0].fire()
+        timers[2].fire()
+        #expect(store.autosaveExecutionID == nil && fixture.files.calls.saves == 0)
+
+        timers[1].fire()
+        let execution = try #require(store.autosaveExecutionID)
+        #expect(timers[3].task.isCancelled)
+        timers[3].fire()
         timers[1].fire()
         #expect(store.autosaveExecutionID == execution)
         try #require(await waitUntil { fixture.files.calls.saves == 1 && store.autosaveExecutionID == nil })

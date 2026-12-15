@@ -1,3 +1,4 @@
+import Combine
 import Darwin
 import Foundation
 import Testing
@@ -6,8 +7,9 @@ import Testing
 @MainActor
 private final class SaveTestWatcher: DocumentFileWatching {
     var onEvent: (() -> Void)?
-    func watch(url: URL) {}
-    func stop() {}
+    private(set) var url: URL?
+    func watch(url: URL) { self.url = url }
+    func stop() { url = nil }
 }
 
 enum SaveTestBinding: CaseIterable, Sendable {
@@ -95,11 +97,11 @@ private struct SaveTestFixture {
     }
 
     static func wait(timeout: TimeInterval = 15, condition: @MainActor () -> Bool) async -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
         repeat {
             if condition() { return true }
             try? await Task.sleep(for: .milliseconds(15))
-        } while Date() < deadline
+        } while ContinuousClock.now < deadline
         return condition()
     }
 }
@@ -249,23 +251,86 @@ struct DocumentAutosaveTests {
         let initial = large ? String(repeating: "Base text\n", count: 8_000) : (binding == .history ? "Base text" : "")
         let fixture = try await SaveTestFixture.make(binding, original: Data(initial.utf8), idle: 0.08, deadline: 0.16)
         defer { fixture.remove() }
+        let store = fixture.store
+        try #require(store.fileURL == fixture.target && fixture.watcher.url == fixture.target && fixture.watcher.onEvent != nil)
+        try #require(store.text.utf8.elementsEqual(initial.utf8) && !store.isDirty)
+        try #require(store.lastKnownFingerprint?.contentHash == DocumentFileFingerprint.hash(of: fixture.original))
+        try #require(store.alert == nil && !store.hasExternalConflict && !store.backingFileMissing)
+
+        let stage = store.copySaveIO.writeTemporary
+        let replace = store.copySaveIO.replace
+        var attempts = 0
         var committed = 0
-        fixture.store.copySaveIO.replace = { url, staged in
+        var cleanTransitions = 0
+        var firstStage: ContinuousClock.Instant?
+        var firstAttempt: ContinuousClock.Instant?
+        var firstPublication: ContinuousClock.Instant?
+        var firstClean: ContinuousClock.Instant?
+        let dirtyObservation = store.$isDirty.dropFirst().sink { dirty in
+            if !dirty {
+                cleanTransitions += 1
+                if firstClean == nil { firstClean = .now }
+            }
+        }
+        defer { dirtyObservation.cancel() }
+        store.copySaveIO.writeTemporary = { data, staged in
+            if firstStage == nil { firstStage = .now }
+            try stage(data, staged)
+        }
+        store.copySaveIO.replace = { url, staged in
             #expect(!Task.isCancelled)
+            attempts += 1
+            if firstAttempt == nil { firstAttempt = .now }
+            try replace(url, staged)
             committed += 1
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: staged, backupItemName: nil)
+            if firstPublication == nil { firstPublication = .now }
         }
-        fixture.store.text = initial + "First draft"
-        try #require(await SaveTestFixture.wait { committed == 1 && !fixture.store.isDirty })
-        #expect(try String(contentsOf: fixture.target, encoding: .utf8) == fixture.store.text)
-        fixture.store.text = initial + "Second draft"
+        let edit = ContinuousClock.now
+        store.text = initial + "First draft"
+        try #require(store.isDirty)
+        var polls = 0
+        var firstResumption: ContinuousClock.Instant?
+        let saved = await SaveTestFixture.wait {
+            polls += 1
+            if polls == 2 { firstResumption = .now }
+            return attempts == 1 && committed == 1 && !store.isDirty
+        }
+        func elapsed(_ instant: ContinuousClock.Instant?) -> String {
+            instant.map { String(describing: edit.duration(to: $0)) } ?? "none"
+        }
+        print("MD2_AUTOSAVE_FIRST binding=\(binding) large=\(large) ready=true resumption=\(elapsed(firstResumption))",
+              "stage=\(elapsed(firstStage)) attempt=\(elapsed(firstAttempt)) published=\(elapsed(firstPublication))",
+              "clean=\(elapsed(firstClean)) polls=\(polls) attempts=\(attempts) committed=\(committed)",
+              "dirty=\(store.isDirty) conflict=\(store.hasExternalConflict) missing=\(store.backingFileMissing)",
+              "alert=\(store.alert != nil) executing=\(store.autosaveExecutionID != nil)")
+        try #require(saved && cleanTransitions == 1)
+        let milestones = [firstStage, firstAttempt, firstPublication, firstClean].compactMap { $0 }
+        #expect(milestones.count == 4 && milestones == milestones.sorted())
+        #expect(try String(contentsOf: fixture.target, encoding: .utf8) == store.text)
+        store.text = initial + "Second draft"
         let started = ContinuousClock.now
-        while committed < 2, started.duration(to: .now) < .seconds(15) {
+        while attempts < 2, started.duration(to: .now) < .seconds(15) {
             try await Task.sleep(for: .milliseconds(20))
-            if committed == 1 { fixture.store.text += "." }
+            if attempts == 1 { store.text += "." }
         }
-        try #require(committed == 2 && !fixture.store.isDirty)
-        #expect(try String(contentsOf: fixture.target, encoding: .utf8) == fixture.store.text)
+        try #require(attempts == 2 && committed == 2 && cleanTransitions == 2 && !store.isDirty)
+        #expect(try String(contentsOf: fixture.target, encoding: .utf8) == store.text)
+    }
+
+    @Test func failedFirstAutosavePublicationLeavesBackingAndRecoveryIntact() async throws {
+        let fixture = try await SaveTestFixture.make(.ordinary, original: Data(), idle: 0.08, deadline: 0.16)
+        defer { fixture.remove() }
+        var attempts = 0
+        fixture.store.copySaveIO.replace = { _, _ in
+            attempts += 1
+            throw DocumentFileAccessError.io(EIO)
+        }
+        fixture.store.text = "Unpublished draft"
+        try #require(await SaveTestFixture.wait { fixture.store.alert != nil })
+        #expect(attempts == 1 && fixture.store.isDirty && !fixture.store.hasExternalConflict)
+        #expect(try Data(contentsOf: fixture.target).isEmpty)
+        let snapshot = try #require(try fixture.recovery.load().first { $0.id == fixture.store.recoveryID })
+        #expect(snapshot.isDirty && snapshot.text == "Unpublished draft")
     }
 
     @Test func realDefaultTimersSavePinnedDocuments() async throws {

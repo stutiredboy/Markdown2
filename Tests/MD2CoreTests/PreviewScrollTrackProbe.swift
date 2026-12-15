@@ -202,7 +202,7 @@ final class PreviewScrollTrackProbe {
                 guard pageURL?.absoluteString == "about:blank", coordinator == nil else { throw fail(.initial, .pageChanged) }
             }
             if trial.role == .witness, trial.input.markdown != nil {
-                guard try evaluate(PreviewScrollTrackGroup.writeObserver, at: .initial) as? Bool == true else {
+                guard try evaluate(PreviewScrollTrackGroup.writeObserver, at: .initial, step: "witness") as? Bool == true else {
                     throw fail(.initial, .javascript)
                 }
             }
@@ -214,12 +214,12 @@ final class PreviewScrollTrackProbe {
                       document.head.appendChild(style);
                       return true;
                     })()
-                    """, at: .initial)
+                    """, at: .initial, step: "hideTrack")
             }
         }
         let inventory = try trial.map { try reviewInput($0) }
         if let trial, inventory?.reviewed != true, !trial.observingFault { throw fail(.initial, .trackUnproven) }
-        guard try evaluate(observerScript, at: .initial) as? Bool == true else {
+        guard try evaluate(observerScript, at: .initial, step: "installObserver") as? Bool == true else {
             throw fail(.initial, .javascript)
         }
         let link = screen.displayLink(target: display, selector: #selector(DisplayTicks.tick(_:)))
@@ -237,7 +237,7 @@ final class PreviewScrollTrackProbe {
                 return false
             }
             if needsPositioning {
-                _ = try self.evaluate("scrollTo(0, \(start)); true", at: .initial)
+                _ = try self.evaluate("scrollTo(0, \(start)); true", at: .initial, step: "position")
                 needsPositioning = false
                 return false
             }
@@ -389,7 +389,9 @@ final class PreviewScrollTrackProbe {
                 .filter(a => a.name.startsWith('on')).map(a => [a.name, a.value])),
               document.querySelectorAll('iframe,object,embed').length])
             """
-        guard let rendered = try evaluate(script, at: stage) as? String else { throw fail(stage, .javascript) }
+        guard let rendered = try evaluate(script, at: stage, step: "domInventory") as? String else {
+            throw fail(stage, .javascript)
+        }
         let observer = PreviewScrollTrackGroup.writeObserver
         let configured = web.configuration.userContentController.userScripts
         let witnesses = configured.filter { $0.source == observer }
@@ -406,14 +408,15 @@ final class PreviewScrollTrackProbe {
         if trial.input.markdown != nil {
             let pageWorld = try evaluate("""
                 typeof window.__md2CaptureAnchor === 'function' && typeof window.__md2RemoteImagesAllowed === 'undefined'
-                """, at: stage) as? Bool
+                """, at: stage, step: "pageWorld") as? Bool
             let clientWorld = try evaluate("""
                 typeof window.__md2CaptureAnchor === 'undefined' && window.__md2RemoteImagesAllowed === false
-                """, at: stage, world: .defaultClient) as? Bool
+                """, at: stage, world: .defaultClient, step: "clientWorld") as? Bool
             pageWorldMatches = pageWorld == true
             clientWorldMatches = clientWorld == true
         } else if expectsDocumentStart {
-            pageWorldMatches = try evaluate("typeof window.__md2TrackWrites === 'function'", at: stage) as? Bool == true
+            pageWorldMatches = try evaluate("typeof window.__md2TrackWrites === 'function'", at: stage,
+                                            step: "witnessWorld") as? Bool == true
         }
         let domMatches = dom == expected.dom
         let nativeMatches = native == expected.native
@@ -539,7 +542,8 @@ final class PreviewScrollTrackProbe {
         guard let screenNumber, let token = UUID(uuidString: pageToken), let interaction else {
             throw fail(.click, .pageChanged)
         }
-        return .init(token: token, window: windowNumber, viewport: before.geometry.dom, point: fresh.point,
+        return .init(token: token, window: trial.windows.identity(of: window), windowNumber: windowNumber,
+                     viewport: before.geometry.dom, point: fresh.point,
                      windowPoint: down.locationInWindow, windowSize: window.frame.size, screen: screenNumber,
                      layout: layout, receiver: String(describing: type(of: fresh.hit)), y: after.geometry.y,
                      evidence: interaction)
@@ -555,7 +559,7 @@ final class PreviewScrollTrackProbe {
     }
 
     private func startPhase(_ stage: Stage) throws -> Sample {
-        try read(stage, expression: "window.__md2TrackProbe?.start()")
+        try read(stage, expression: "window.__md2TrackProbe?.start()", step: "phaseStart")
     }
 
     private func wait(_ stage: Stage, newDisplayTicksOnly: Bool = false,
@@ -577,7 +581,7 @@ final class PreviewScrollTrackProbe {
         return last
     }
 
-    private func read(_ stage: Stage, expression: String) throws -> Sample {
+    private func read(_ stage: Stage, expression: String, step: String = "snapshot") throws -> Sample {
         // Request and record one sample at a time. Count its request tick, so
         // frames passing while IPC is in flight cannot add stable comparisons.
         if observingTrial { host.deliverTrackWindowEvents() }
@@ -588,7 +592,7 @@ final class PreviewScrollTrackProbe {
             const value = \(expression);
             return JSON.stringify({value, type:typeof window.__md2TrackProbe});
           })()
-          """, at: stage)
+          """, at: stage, step: step)
         let raw = response as? String
         let envelope = raw.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String: Any]
         let page = envelope?["value"] as? [String: Any]
@@ -648,7 +652,8 @@ final class PreviewScrollTrackProbe {
                       proof: page["proof"] as? [String: Any])
     }
 
-    private func evaluate(_ expression: String, at stage: Stage, world: WKContentWorld = .page) throws -> Any? {
+    private func evaluate(_ expression: String, at stage: Stage, world: WKContentWorld = .page,
+                          step: String = "other") throws -> Any? {
         var result: Result<Any?, Error>?
         if world == .page {
             web.evaluateJavaScript(expression) { value, error in
@@ -663,10 +668,10 @@ final class PreviewScrollTrackProbe {
         switch result {
         case .success(let value): return value
         case .failure:
-            sampleDetails += " javascript=failed"
+            sampleDetails += " javascript=failed javascriptStep=\(step)"
             throw fail(stage, .javascript)
         case nil:
-            sampleDetails += " javascript=timeout"
+            sampleDetails += " javascript=timeout javascriptStep=\(step)"
             throw fail(stage, .javascript)
         }
     }

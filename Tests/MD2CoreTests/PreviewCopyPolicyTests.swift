@@ -173,6 +173,11 @@ final class PreviewCopyPolicyTests: XCTestCase {
         XCTAssertEqual(top.count, 11)
         XCTAssertEqual(row.count, 6)
         XCTAssertGreaterThan(top.count, PreviewCopyRepresentations.types.count)
+        XCTAssertTrue(PreviewCopyRepresentations.matchesFrozenMetadata(top, rows: [row]))
+        XCTAssertFalse(PreviewCopyRepresentations.matchesFrozenMetadata(Array(top.reversed()), rows: [row]))
+        XCTAssertFalse(PreviewCopyRepresentations.matchesFrozenMetadata(top, rows: [Array(row.reversed())]))
+        XCTAssertFalse(PreviewCopyRepresentations.matchesFrozenMetadata(Array(top.dropLast()) + [.png], rows: [row]))
+        XCTAssertFalse(PreviewCopyRepresentations.matchesFrozenMetadata(top, rows: [Array(row.dropLast()) + [.png]]))
         var requests = 0
         XCTAssertThrowsError(try ordinary.capture(reference: nil, generation: { 1 },
             metadata: { (top, [row]) }, types: { $0 },

@@ -555,12 +555,21 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
 
     @objc private func tick() {
         guard let menu, !finished else { return }
-        diagnostics = menu.items.map {
-            "\($0.title) \($0.identifier?.rawValue ?? "nil") enabled=\($0.isEnabled) action=\($0.action.map(NSStringFromSelector) ?? "nil")"
-        }.joined(separator: "; ")
+        let items = menu.items
+        let identifiers: Set<String> = action == .openImage ? ["WKMenuItemIdentifierOpenImageInNewWindow"] :
+            ["WKMenuItemIdentifierOpenLink", "WKMenuItemIdentifierOpenLinkInNewWindow"]
+        let requested: [NSMenuItem]
+        if case .editParagraph(let title) = action {
+            requested = items.filter { $0.title == title }
+        } else {
+            requested = items.filter { identifiers.contains($0.identifier?.rawValue ?? "") }
+        }
+        let first = requested.first
+        diagnostics = "items=\(items.count) requested=\(requested.count) enabled=\(first?.isEnabled == true) "
+            + "actionPresent=\(first?.action != nil) targetPresent=\(first?.target != nil)"
         // Copy remains a separate assertion even when Open never binds. Inspect
         // the actual native items on every tick, including the timeout tick.
-        preservedCopyIdentifiers = Set(menu.items.compactMap { copyItem in
+        preservedCopyIdentifiers = Set(items.compactMap { copyItem in
             guard let identifier = copyItem.identifier?.rawValue, copyIdentifiers.contains(identifier),
                   copyItem.isEnabled, copyItem.action != nil,
                   copyItem.action != NSSelectorFromString("openMenuTarget:") else { return nil }
@@ -568,19 +577,16 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         })
         guard Date() < deadline else { menu.cancelTracking(); return }
         guard !performed else { return }
-        if case .editParagraph(let title) = action {
-            guard let item = menu.items.first(where: { $0.title == title }),
+        if case .editParagraph = action {
+            guard let item = first,
                   item.isEnabled, item.action != nil, item.target != nil else { return }
             performed = true
             menu.performActionForItem(at: menu.index(of: item))
             menu.cancelTracking()
             return
         }
-        let identifiers: Set<String> = action == .openImage ? ["WKMenuItemIdentifierOpenImageInNewWindow"] :
-            ["WKMenuItemIdentifierOpenLink", "WKMenuItemIdentifierOpenLinkInNewWindow"]
-        let openItems = menu.items.filter { identifiers.contains($0.identifier?.rawValue ?? "") }
         if action == .rejectOpen {
-            guard !openItems.isEmpty else { return }
+            guard !requested.isEmpty else { return }
             if !barrierStarted {
                 barrierStarted = true
                 // The timer fires after willOpenMenu returned and issued its
@@ -592,12 +598,12 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
                 return
             }
             guard barrierCompleted else { return }
-            rejectedOpenItems = openItems.allSatisfy { !$0.isEnabled && $0.action == nil && $0.target == nil }
+            rejectedOpenItems = requested.allSatisfy { !$0.isEnabled && $0.action == nil && $0.target == nil }
             performed = true
             menu.cancelTracking()
             return
         }
-        guard let item = openItems.first,
+        guard let item = first,
               item.isEnabled, item.action == NSSelectorFromString("openMenuTarget:"), item.target != nil else { return }
         performed = true
         if action != .cancel {

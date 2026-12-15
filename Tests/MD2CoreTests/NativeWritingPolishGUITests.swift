@@ -203,10 +203,24 @@ final class NativeWritingPolishGUITests: XCTestCase {
             """, web) as? Bool, true)
         // Request the switch straight away, before a debounced scroll report
         // can substitute for the fresh position of the live page.
+        var route: [(line: Int?, editorPosition: Bool)] = []
+        let readObservation = harness.store.$editorJumpAnchor.dropFirst().compactMap { $0 }.sink {
+            route.append(($0.targetSourceLine, $0.editorPosition != nil))
+        }
+        defer { readObservation.cancel() }
         try switchMode(to: .write, in: harness)
         let destination = nativeSource.range(of: "Ordinary draft paragraph 72.")
-        try harness.waitForTarget(destination, in: editor,
-                                  context: "Read navigation must take precedence over the passive source bookmark")
+        do {
+            try harness.waitForTarget(destination, in: editor,
+                                      context: "Read navigation must take precedence over the passive source bookmark")
+        } catch {
+            let targetLine = destination.location == NSNotFound ? nil
+                : nativeSource.substring(to: destination.location).components(separatedBy: "\n").count
+            print("MD2_READ_NAVIGATION observations=\(route.count) matchedTarget=\(targetLine != nil && route.contains { $0.line == targetLine }) "
+                  + "anchorLines=\(route.map { $0.line ?? -1 }) nativePositions=\(route.map { $0.editorPosition })")
+            throw error
+        }
+        readObservation.cancel()
         XCTAssertEqual(editor.selectedRange(), workingSelection,
                        "Read navigation changes the viewport while retaining the source selection")
         XCTAssertTrue(harness.window.firstResponder === editor)

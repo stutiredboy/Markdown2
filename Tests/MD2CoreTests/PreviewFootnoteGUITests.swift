@@ -49,7 +49,10 @@ final class PreviewFootnoteGUITests: XCTestCase {
                 const main = document.querySelector('main');
                 window.__md2FootnoteDiagnostic = {
                     body: document.body.textContent, main: main?.innerText, mainText: main?.textContent,
-                    blocks: Array.from(main?.children ?? [], node => [node, node.innerText]),
+                    blocks: Array.from(main?.children ?? [], node => {
+                        const text = node.innerText, box = node.getBoundingClientRect();
+                        return [node, text, box.top, box.width, box.height];
+                    }),
                     definitions: [...document.querySelectorAll('section.footnotes li')]
                 };
                 return document.body.innerText;
@@ -72,12 +75,19 @@ final class PreviewFootnoteGUITests: XCTestCase {
                 const firstBlockDiff = sameBlocks
                     ? blocks.findIndex((node, i) => node.innerText !== previous.blocks[i][1]) : -1;
                 const beforeBlock = previous.blocks[firstBlockDiff]?.[1];
-                const afterBlock = blocks[firstBlockDiff]?.innerText;
+                const changedBlock = blocks[firstBlockDiff], afterBlock = changedBlock?.innerText;
+                const box = changedBlock?.getBoundingClientRect(), previousBlock = previous.blocks[firstBlockDiff];
                 return {body: document.body.innerText,
                     rawBodyMatches: document.body.textContent === previous.body,
                     mainMatches: main?.innerText === previous.main,
                     rawMainMatches: main?.textContent === previous.mainText,
                     sameBlocks, firstBlockDiff,
+                    blockIsFootnotes: changedBlock?.matches('section.footnotes') === true,
+                    blockLayoutMatches: !!box && box.top === previousBlock[2]
+                        && box.width === previousBlock[3] && box.height === previousBlock[4],
+                    blockHasNewTrailingBreak: typeof beforeBlock === 'string' &&
+                        !beforeBlock.endsWith('\\n') && afterBlock?.endsWith('\\n') === true,
+                    tooltipOutsideMain: main?.contains(\(tip)) === false,
                     blockLengthDelta: typeof beforeBlock === 'string' && typeof afterBlock === 'string'
                         ? afterBlock.length - beforeBlock.length : 0,
                     definitionsMatch: definitions.length === previous.definitions.length &&
@@ -86,7 +96,8 @@ final class PreviewFootnoteGUITests: XCTestCase {
             })()
             """, web) as? [String: Any]
         let visibleBody = after?["body"] as? String
-        let comparison = ["rawBodyMatches", "mainMatches", "rawMainMatches", "sameBlocks", "definitionsMatch"].map { key in
+        let comparison = ["rawBodyMatches", "mainMatches", "rawMainMatches", "sameBlocks", "definitionsMatch",
+                          "blockIsFootnotes", "blockLayoutMatches", "blockHasNewTrailingBreak", "tooltipOutsideMain"].map { key in
             "\(key)=\((after?[key] as? Bool).map(String.init) ?? "unavailable")"
         }.joined(separator: " ")
         XCTAssertTrue(visibleBody == before,
@@ -127,6 +138,7 @@ final class PreviewFootnoteGUITests: XCTestCase {
             let valid = try h.js("""
                 (() => {
                     const tip = \(tip), rect = tip.getBoundingClientRect(), style = getComputedStyle(tip);
+                    const root = document.documentElement;
                     return {
                         leftInset: rect.left >= 10, rightInset: rect.right <= innerWidth - 10,
                         bottomInset: rect.bottom <= innerHeight - 10,
@@ -137,7 +149,11 @@ final class PreviewFootnoteGUITests: XCTestCase {
                         ellipsis: tip.getAttribute('aria-label').endsWith('…'),
                         noHorizontalOverflow: document.documentElement.scrollWidth === innerWidth,
                         viewport: [document.documentElement.clientWidth, innerWidth, document.documentElement.scrollWidth],
-                        verticalOverflow: document.documentElement.scrollHeight > document.documentElement.clientHeight
+                        verticalOverflow: root.scrollHeight > root.clientHeight,
+                        rootScrolls: document.scrollingElement === root,
+                        verticalScrollbarForced: getComputedStyle(root).overflowY === 'scroll',
+                        visualWidthMatchesClient: visualViewport?.width === root.clientWidth,
+                        tooltipFitsClient: rect.right <= root.clientWidth - 10
                     };
                 })()
                 """, web) as? [String: Any]
@@ -151,10 +167,13 @@ final class PreviewFootnoteGUITests: XCTestCase {
                     + "scrollMinusInner=\(sizes[2] - sizes[1])" : nil
             } ?? "viewportDeltas=unavailable"
             let theme = appearance == .aqua ? "light" : "dark"
+            let widthEvidence = ["verticalOverflow", "rootScrolls", "verticalScrollbarForced",
+                                 "visualWidthMatchesClient", "tooltipFitsClient"].map { key in
+                "\(key)=\((valid?[key] as? Bool).map(String.init) ?? "unavailable")"
+            }.joined(separator: " ")
             XCTAssertTrue(missing.isEmpty,
                           "MD2_FOOTNOTE_LAYOUT theme=\(theme) failed=\(missing.joined(separator: ",")) "
-                          + "unchangedWidth=\(unchangedWidth) \(deltas) "
-                          + "verticalOverflow=\((valid?["verticalOverflow"] as? Bool).map(String.init) ?? "unavailable")")
+                          + "unchangedWidth=\(unchangedWidth) \(deltas) \(widthEvidence)")
             try capture("footnote-\(appearance.rawValue)", web)
             let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: h.window.windowNumber, context: nil,

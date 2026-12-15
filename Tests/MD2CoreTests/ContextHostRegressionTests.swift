@@ -125,6 +125,14 @@ final class ContextHostRegressionTests: XCTestCase {
             print("MD2_621_DETACHED \(label) order=\(order) binding=check \(reason)")
             throw Rejected.html
         }
+        if sample == .link {
+            let observation = try script(StyleOrderSyntheticTests.geometryObservation,
+                                         ["selector": sample.selector, "expected": plan.text]) as? [String: String]
+            StyleOrderSyntheticTests.reportGeometry(observation ?? [:], host: "production",
+                                                     label: "\(label) order=\(order)", web: web)
+            XCTAssertEqual(observation?["stable"], "true", "\(label) read-only link observation")
+            XCTAssertEqual(try inspect("check").proof, value, "\(label) binding after measurement")
+        }
         for invalid: [String: Any] in [["bridgeStyles": []], ["bridgeStyles": bridge + bridge],
                  ["bridgeStyles": Array(bridge.reversed())], ["bridgeStyles": [bridge[0] + " ", bridge[1]]],
                  ["expected": "different"],

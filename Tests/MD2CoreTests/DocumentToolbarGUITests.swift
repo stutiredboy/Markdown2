@@ -97,10 +97,9 @@ final class DocumentToolbarGUITests: XCTestCase {
 
             for action in [settings.text(.showOutline), settings.text(.open), settings.text(.save),
                            settings.text(.readingWidth)] {
-                XCTAssertTrue(
-                    harness.spin(until: { harness.isVisible(action) }, timeout: 3),
-                    "\(action) must stay in the toolbar at the default width (\(harness.description))"
-                )
+                let visible = harness.spin(until: { harness.isVisible(action) }, timeout: 3)
+                XCTAssertTrue(visible, "\(action) must stay in the toolbar at the default width (\(harness.description)) "
+                              + (visible ? "" : harness.toolbarObservation(for: action)))
             }
             assertModeControlVisible(in: harness)
             let picker = try XCTUnwrap(harness.picker)
@@ -344,6 +343,16 @@ private final class ToolbarWindowHarness {
 
     func isVisible(_ label: String) -> Bool {
         window.toolbar?.visibleItems?.contains { $0.label == label } == true
+    }
+
+    func toolbarObservation(for label: String) -> String {
+        let toolbar = window.toolbar
+        let installed = toolbar?.items ?? []
+        let visible = toolbar?.visibleItems ?? []
+        return "installed=\(installed.count) visibleItems=\(visible.count) "
+            + "installedLabelMatches=\(installed.filter { $0.label == label }.count) "
+            + "visibleLabelMatches=\(visible.filter { $0.label == label }.count) "
+            + "toolbarVisible=\(toolbar?.isVisible == true)"
     }
 
     var picker: NSSegmentedControl? {

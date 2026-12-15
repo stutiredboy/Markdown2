@@ -76,7 +76,16 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
                     if role == attack.role {
                         let required: PreviewScrollTrackProbe.Cause = role == .witness ? .bodyPointerDown : .trackUnproven
                         XCTAssertEqual(failure.cause, required, observation)
-                        try assertFixture("fault.down !== null && fault.fired !== null && fault.down <= fault.fired", in: web)
+                        let host = try XCTUnwrap(web.fixtureHost)
+                        let fault = try XCTUnwrap(try host.js("""
+                            ({down: fault.down !== null, fired: fault.fired !== null,
+                                ordered: fault.down !== null && fault.fired !== null && fault.down <= fault.fired,
+                                visibleTrack: \(visible), witnessPresent: !!window.__md2TrackWrites})
+                            """, web) as? [String: Bool])
+                        XCTAssertTrue(fault["ordered"] == true,
+                                      "attack=\(attack.name) role=\(role.rawValue) down=\(fault["down"] == true) "
+                                      + "fired=\(fault["fired"] == true) visibleTrack=\(fault["visibleTrack"] == true) "
+                                      + "witnessPresent=\(fault["witnessPresent"] == true)")
                         if attack.name == "independentTimer" {
                             try assertFixture("fault.wake !== null && fault.wake < fault.down", in: web)
                         }

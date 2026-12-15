@@ -55,10 +55,14 @@ struct WebDocumentLoaderTests {
         let directory = URL(fileURLWithPath: "/tmp/md2-links")
         func elapsed(_ count: Int) -> Duration {
             let html = String(repeating: #"<p><a href="chapter.md">chapter</a></p>"#, count: count)
+            let expected = String(repeating: #"<p><a href="file:///tmp/md2-links/chapter.md">chapter</a></p>"#,
+                                  count: count)
             let start = ContinuousClock.now
             let result = LocalLinkHTMLRewriter.rewrite(html, baseURL: directory)
             #expect(result.components(separatedBy: "file:///tmp/md2-links/chapter.md").count == count + 1)
-            return start.duration(to: .now)
+            let elapsed = start.duration(to: .now)
+            #expect(result.utf8.elementsEqual(expected.utf8))
+            return elapsed
         }
         _ = elapsed(20)
         let small = elapsed(1_000)
@@ -66,6 +70,17 @@ struct WebDocumentLoaderTests {
         print("Relative links: 1000=\(small), 4000=\(large)")
         #expect(large < .seconds(1))
         #expect(large < small * 10)
+    }
+
+    @Test func mixedLinkAttributesRetainOrderAndResolveAgainstEachBase() {
+        let html = ##"<p>📚 café <A HREF="chap%20ter.md">one</A> <a href="caf&eacute;.md?q=x&amp;y=2#章">two</a><a href="/tmp/root%20note.md#here">root</a><a href="#local">local</a><a href="https&colon;//example.com?q=x&amp;y=2">site</a><span href="other.md">text</span><a href="">empty</a></p>"##
+        for (base, encodedBase) in [("md2 one", "md2%20one"), ("md2 two", "md2%20two")] {
+            let url = URL(fileURLWithPath: "/tmp/\(base)", isDirectory: true)
+            let expected = ##"<p>📚 café <A HREF="file:///tmp/\##(encodedBase)/chap%20ter.md">one</A> <a href="file:///tmp/\##(encodedBase)/caf%C3%A9.md?q=x&amp;y=2#%E7%AB%A0">two</a><a href="file:///tmp/root%20note.md#here">root</a><a href="#local">local</a><a href="https&colon;//example.com?q=x&amp;y=2">site</a><span href="other.md">text</span><a href="">empty</a></p>"##
+            #expect(LocalLinkHTMLRewriter.rewrite(html, baseURL: url).utf8.elementsEqual(expected.utf8))
+        }
+        let withoutBase = ##"<p>📚 café <A HREF="chap%20ter.md">one</A> <a href="caf&eacute;.md?q=x&amp;y=2#章">two</a><a href="file:///tmp/root%20note.md#here">root</a><a href="#local">local</a><a href="https&colon;//example.com?q=x&amp;y=2">site</a><span href="other.md">text</span><a href="">empty</a></p>"##
+        #expect(LocalLinkHTMLRewriter.rewrite(html, baseURL: nil).utf8.elementsEqual(withoutBase.utf8))
     }
 
     @Test func renderedLocalLinksDecodeHTMLEntitiesBeforeResolvingURLs() {
