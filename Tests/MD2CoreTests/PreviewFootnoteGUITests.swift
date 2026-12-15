@@ -5,6 +5,27 @@ import WebKit
 import XCTest
 @testable import MD2App
 
+enum FootnoteTextObservation {
+    static func difference(before: String?, after: String?) -> String {
+        guard let before, let after else { return "category=missing" }
+        let first = zip(before.utf16, after.utf16).prefix { $0.0 == $0.1 }.count
+        let delta = after.utf16.count - before.utf16.count
+        let category: String
+        if before == after {
+            category = "equal"
+        } else if before.unicodeScalars.filter({ !CharacterSet.newlines.contains($0) })
+                    == after.unicodeScalars.filter({ !CharacterSet.newlines.contains($0) }) {
+            category = "newline"
+        } else if before.unicodeScalars.filter({ !CharacterSet.whitespacesAndNewlines.contains($0) })
+                    == after.unicodeScalars.filter({ !CharacterSet.whitespacesAndNewlines.contains($0) }) {
+            category = "whitespace"
+        } else {
+            category = "content"
+        }
+        return "category=\(category) firstUTF16=\(first) lengthDelta=\(delta)"
+    }
+}
+
 final class PreviewFootnoteGUITests: XCTestCase {
     private let tip = "document.querySelector('body > .md2-footnote-tooltip')"
     private let ref = "document.querySelector('sup.footnote-ref a')"
@@ -23,12 +44,43 @@ final class PreviewFootnoteGUITests: XCTestCase {
         let web = try mount(source, h)
         let second = "document.querySelectorAll('sup.footnote-ref a')[1]"
         let point = try midpoint(second, web, h)
-        let before = try h.js("document.body.innerText", web) as? String
+        let before = try h.js("""
+            (() => {
+                const main = document.querySelector('main');
+                window.__md2FootnoteDiagnostic = {
+                    body: document.body.textContent, main: main?.innerText, mainText: main?.textContent,
+                    definitions: [...document.querySelectorAll('section.footnotes li')]
+                };
+                return document.body.innerText;
+            })()
+            """, web) as? String
         try h.dragMouse(to: point, in: web)
         try h.waitForPage("!!\(tip)", in: web, context: "native hover on the second reference")
-        XCTAssertEqual(try h.js("\(tip).getAttribute('aria-label')", web) as? String, "说明 链接 <img src=x> 第二行")
+        XCTAssertTrue(try h.js("\(tip).getAttribute('aria-label')", web) as? String == "说明 链接 <img src=x> 第二行",
+                      "Repeated reference exposes the exact label")
         XCTAssertEqual(try h.js("\(tip).childNodes.length", web) as? Int, 0)
-        XCTAssertEqual(try h.js("document.body.innerText", web) as? String, before)
+        let after = try h.js("""
+            (() => {
+                const previous = window.__md2FootnoteDiagnostic;
+                delete window.__md2FootnoteDiagnostic;
+                const main = document.querySelector('main');
+                const definitions = [...document.querySelectorAll('section.footnotes li')];
+                return {body: document.body.innerText,
+                    rawBodyMatches: document.body.textContent === previous.body,
+                    mainMatches: main?.innerText === previous.main,
+                    rawMainMatches: main?.textContent === previous.mainText,
+                    definitionsMatch: definitions.length === previous.definitions.length &&
+                        definitions.every((node, i) => node === previous.definitions[i]),
+                    definitionCount: definitions.length};
+            })()
+            """, web) as? [String: Any]
+        let visibleBody = after?["body"] as? String
+        let comparison = ["rawBodyMatches", "mainMatches", "rawMainMatches", "definitionsMatch"].map { key in
+            "\(key)=\((after?[key] as? Bool).map(String.init) ?? "unavailable")"
+        }.joined(separator: " ")
+        XCTAssertTrue(visibleBody == before,
+                      "MD2_FOOTNOTE_TEXT \(FootnoteTextObservation.difference(before: before, after: visibleBody)) "
+                      + "\(comparison) definitionCount=\(after?["definitionCount"] as? Int ?? 0)")
         XCTAssertEqual(try h.js("scrollY", web) as? Double, 0)
         XCTAssertEqual(try h.js("document.elementFromPoint(\(point.x), \(point.y)) === \(second)", web) as? Bool, true)
 
@@ -50,21 +102,38 @@ final class PreviewFootnoteGUITests: XCTestCase {
             h.window.appearance = NSAppearance(named: appearance)
             let web = try mount("See[^x]\n\n[^x]: " + String(repeating: "abcdef", count: 500), h)
             XCTAssertTrue(h.window.makeFirstResponder(web))
-            _ = try h.js("\(ref).focus(); true", web)
+            let before = try h.js("""
+                (() => {
+                    const before = [document.documentElement.clientWidth, innerWidth, document.documentElement.scrollWidth];
+                    \(ref).focus();
+                    return before;
+                })()
+                """, web) as? [Int]
             try h.waitForPage("!!\(tip) && \(ref).getAttribute('aria-describedby') === \(tip).id",
                               in: web, context: "focused footnote is described by its tooltip")
             let valid = try h.js("""
                 (() => {
                     const tip = \(tip), rect = tip.getBoundingClientRect(), style = getComputedStyle(tip);
-                    return rect.left >= 10 && rect.right <= innerWidth - 10 && rect.bottom <= innerHeight - 10 &&
-                        rect.top > \(ref).getBoundingClientRect().bottom && rect.height >= 45 &&
-                        style.color === getComputedStyle(document.body).color &&
-                        style.backgroundColor === getComputedStyle(document.body).backgroundColor &&
-                        tip.getAttribute('aria-label').endsWith('…') &&
-                        document.documentElement.scrollWidth === innerWidth;
+                    return {
+                        leftInset: rect.left >= 10, rightInset: rect.right <= innerWidth - 10,
+                        bottomInset: rect.bottom <= innerHeight - 10,
+                        belowReference: rect.top > \(ref).getBoundingClientRect().bottom,
+                        minimumHeight: rect.height >= 45,
+                        textColor: style.color === getComputedStyle(document.body).color,
+                        backgroundColor: style.backgroundColor === getComputedStyle(document.body).backgroundColor,
+                        ellipsis: tip.getAttribute('aria-label').endsWith('…'),
+                        noHorizontalOverflow: document.documentElement.scrollWidth === innerWidth,
+                        viewport: [document.documentElement.clientWidth, innerWidth, document.documentElement.scrollWidth]
+                    };
                 })()
-                """, web)
-            XCTAssertEqual(valid as? Bool, true)
+                """, web) as? [String: Any]
+            let fields = ["leftInset", "rightInset", "bottomInset", "belowReference", "minimumHeight",
+                          "textColor", "backgroundColor", "ellipsis", "noHorizontalOverflow"]
+            let missing = fields.filter { valid?[$0] as? Bool != true }
+            let unchangedWidth = before.map { $0 == valid?["viewport"] as? [Int] } ?? false
+            let theme = appearance == .aqua ? "light" : "dark"
+            XCTAssertTrue(missing.isEmpty,
+                          "MD2_FOOTNOTE_LAYOUT theme=\(theme) failed=\(missing.joined(separator: ",")) unchangedWidth=\(unchangedWidth)")
             try capture("footnote-\(appearance.rawValue)", web)
             let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: h.window.windowNumber, context: nil,
@@ -86,13 +155,14 @@ final class PreviewFootnoteGUITests: XCTestCase {
             true
             """, web)
         try h.waitForPage("!!document.querySelector('section.footnotes .katex') && \(ref).getBoundingClientRect().bottom > innerHeight - 20",
-                          in: web, context: "typeset note and reference near viewport bottom")
+                          in: web, context: "typeset note and reference near viewport bottom", observation: .footnoteBottom)
         try h.dragMouse(to: midpoint(ref, web, h), in: web)
-        try h.waitForPage("!!\(tip)", in: web, context: "note above reference")
-        XCTAssertEqual(try h.js("\(tip).getAttribute('aria-label')", web) as? String, "Cost x^2 today")
+        try h.waitForPage("!!\(tip)", in: web, context: "note above reference", observation: .footnoteAbove)
+        XCTAssertTrue(try h.js("\(tip).getAttribute('aria-label')", web) as? String == "Cost x^2 today",
+                      "Bottom reference exposes the exact typeset label")
         XCTAssertEqual(try h.js("\(tip).getBoundingClientRect().bottom < \(ref).getBoundingClientRect().top", web) as? Bool, true)
         _ = try h.js("window.scrollBy(0, 80); true", web)
-        try h.waitForPage("!\(tip)", in: web, context: "scroll dismisses the note")
+        try h.waitForPage("!\(tip)", in: web, context: "scroll dismisses the note", observation: .footnoteAbove)
     }
 
     @MainActor

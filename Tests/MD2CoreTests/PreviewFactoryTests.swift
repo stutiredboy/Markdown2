@@ -3,6 +3,80 @@ import XCTest
 
 @MainActor
 final class PreviewFactoryTests: XCTestCase {
+    func testReferenceRequiresCompleteIndependentEnvironmentEvidence() {
+        let exact: [String: Any] = ["initial": ["2", "2"], "reset": ["2", "2"], "resetWritten": true,
+                                     "parentIsTwo": true, "twoFull": true, "twoAbsent": false, "autoAbsent": false]
+        func profile(_ changes: [String: Any]) -> OffscreenPreviewReference? {
+            OffscreenPreviewReference(evidence: exact.merging(changes) { _, next in next })
+        }
+        XCTAssertEqual(profile([:]), .two)
+        XCTAssertEqual(profile(["twoFull": false, "twoAbsent": true]), .omittedTwo)
+        let auto: [String: Any] = ["initial": ["auto", "auto"], "reset": ["auto", "auto"], "autoAbsent": true]
+        XCTAssertEqual(profile(auto), .auto)
+        for invalid: [String: Any] in [["initial": ["", ""]], ["reset": []], ["resetWritten": false],
+                                      ["parentIsTwo": false], ["twoFull": false], ["twoAbsent": true],
+                                      ["initial": ["auto", "2"]], ["initial": ["3", "2"]], ["initial": [" 2", "2"]]] {
+            XCTAssertNil(profile(invalid))
+        }
+        for invalid: [String: Any] in [["twoFull": false, "twoAbsent": true], ["autoAbsent": false],
+                                      ["reset": ["auto", "2"]], ["resetWritten": false], ["parentIsTwo": false]] {
+            XCTAssertNil(profile(auto.merging(invalid) { _, next in next }))
+        }
+    }
+
+    func testOffscreenAutoNeedsItsOwnModelAndTheExactTwoControl() throws {
+        let archive = NSPasteboard.PasteboardType("com.apple.webarchive")
+        for sample in PreviewCopySample.allCases {
+            for theme in DedicatedContentPlan.Theme.allCases {
+                let full = Self.independentHTML(sample, theme)
+                let omitted = Self.independentOffscreenAutoHTML(sample, theme)
+                let plan = DedicatedContentPlan(sample: sample, page: page, theme: theme)
+                let auto = OffscreenPreviewValidation(reference: .auto, plan: plan)
+                let two = OffscreenPreviewValidation(reference: .two, plan: plan)
+                let legacy = OffscreenPreviewValidation(reference: .omittedTwo, plan: plan)
+                let candidate = ["fixtureReference": "auto", "h": omitted, "fixtureControl": full,
+                                 "theme": theme.rawValue, "order": "gj"]
+                func check(_ validator: OffscreenPreviewValidation, _ changes: [String: String]) -> PreviewCopyInspection {
+                    validator.inspect(candidate.merging(changes) { _, next in next }, diagnose: true, detailed: true)
+                }
+                XCTAssertTrue(check(auto, [:]).proof == ["h": omitted, "theme": theme.rawValue, "order": "gj"])
+                XCTAssertTrue(check(two, [:]).proof == nil)
+                XCTAssertTrue(check(legacy, [:]).proof == nil)
+                XCTAssertTrue(check(.init(reference: .unproved, plan: plan), ["fixtureReference": "unproved"]).proof == nil)
+                XCTAssertTrue(check(auto, ["fixtureReference": "two", "h": full]).proof == nil)
+                XCTAssertTrue(check(auto, ["h": full]).proof == nil)
+                XCTAssertTrue(check(auto, ["h": omitted + " "]).proof == nil)
+                XCTAssertTrue(check(auto, ["h": full.replacingOccurrences(of: "widows: 2; ", with: "")]).proof == nil)
+                XCTAssertTrue(check(auto, ["h": omitted.replacingOccurrences(of: "text-align: start; text-indent: 0px;",
+                    with: "text-indent: 0px; text-align: start;")]).proof == nil)
+                XCTAssertTrue(check(auto, ["fixtureControl": omitted]).proof == nil)
+                XCTAssertTrue(check(auto, ["fixtureControl": full + " "]).proof == nil)
+                if sample == .code {
+                    XCTAssertTrue(check(auto, ["h": omitted.replacingOccurrences(of: "SF Mono, Menlo", with: "Menlo, SF Mono")]).proof == nil)
+                    XCTAssertTrue(check(auto, ["h": omitted.replacingOccurrences(of: ", monospace", with: ", &quot;monospace&quot;")]).proof == nil)
+                }
+                for validator in [two, legacy] {
+                    var twoCandidate = candidate
+                    twoCandidate.removeValue(forKey: "fixtureControl")
+                    twoCandidate["fixtureReference"] = validator.reference.rawValue
+                    XCTAssertTrue(validator.inspect(twoCandidate, diagnose: true, detailed: true).proof == nil)
+                    twoCandidate["h"] = full
+                    XCTAssertNotNil(validator.inspect(twoCandidate, diagnose: true, detailed: true).proof)
+                    XCTAssertTrue(auto.inspect(twoCandidate, diagnose: true, detailed: true).proof == nil)
+                }
+                let policy = PreviewCopyRepresentations(text: plan.text, href: plan.href, page: page, styles: [:],
+                                                         rtf: Data([1]), dedicatedContent: plan)
+                let wrapper = "<!DOCTYPE html><body dir=\"ltr\">"
+                let fullMain = Data((wrapper + full + "</body>").utf8)
+                let omittedMain = Data((wrapper + omitted + "</body>").utf8)
+                XCTAssertNil(policy.dedicatedFailure(.init(type: .html, bytes: Data(full.utf8))))
+                XCTAssertEqual(policy.dedicatedFailure(.init(type: .html, bytes: Data(omitted.utf8))), .htmlBytes)
+                XCTAssertNil(policy.dedicatedFailure(.init(type: archive, bytes: try webArchive(fullMain))))
+                XCTAssertEqual(policy.dedicatedFailure(.init(type: archive, bytes: try webArchive(omittedMain))), .archiveMain)
+            }
+        }
+    }
+
     func testFragmentationDiagnosticsClassifyWithoutAcceptingUnknownDefaults() throws {
         let page = URL(string: "md2-doc://document/AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA/index.html")!
         let fixture = try StyleOrderSyntheticPage(.bare, .light, order: "gj", page: page)
@@ -377,6 +451,15 @@ final class PreviewFactoryTests: XCTestCase {
     }
 
     static func independentHTML(_ sample: PreviewCopySample, _ theme: DedicatedContentPlan.Theme) -> String {
+        fixedHTML(sample, theme, fragmentationTwo: true)
+    }
+
+    static func independentOffscreenAutoHTML(_ sample: PreviewCopySample, _ theme: DedicatedContentPlan.Theme) -> String {
+        fixedHTML(sample, theme, fragmentationTwo: false)
+    }
+
+    private static func fixedHTML(_ sample: PreviewCopySample, _ theme: DedicatedContentPlan.Theme,
+                                  fragmentationTwo: Bool) -> String {
         let syntheticHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         let link = "https://example.test/" + syntheticHash
         let bodyFont = "-apple-system, BlinkMacSystemFont, sans-serif"
@@ -386,8 +469,10 @@ final class PreviewFactoryTests: XCTestCase {
         let body = dark ? "rgb(24, 24, 27)" : "rgb(255, 255, 255)"
         let code = dark ? "rgb(39, 39, 42)" : "rgb(246, 248, 250)"
         let common = "font-style: normal; font-variant-caps: normal; font-weight: 400; letter-spacing: normal; "
-            + "orphans: 2; text-align: start; text-indent: 0px; text-transform: none; white-space: normal; "
-            + "widows: 2; word-spacing: 0px; -webkit-text-stroke-width: 0px;"
+            + (fragmentationTwo ? "orphans: 2; " : "")
+            + "text-align: start; text-indent: 0px; text-transform: none; white-space: normal; "
+            + (fragmentationTwo ? "widows: 2; " : "")
+            + "word-spacing: 0px; -webkit-text-stroke-width: 0px;"
         if sample == .link {
             return "<a href=\"\(link)\" style=\"color: var(--accent); text-decoration: none; font-family: \(bodyFont); "
                 + "font-size: 16px; \(common) background-color: \(body);\">\(link)</a>"

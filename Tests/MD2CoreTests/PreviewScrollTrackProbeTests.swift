@@ -69,11 +69,13 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
                     let failure = try XCTUnwrap(captureFailure {
                         _ = try probe.measure(try XCTUnwrap(loaded), from: 160, past: 170, reposition: true)
                     })
+                    let observation = "attack=\(attack.name) role=\(role.rawValue) webDown=\(web.presses) "
+                        + "webUp=\(web.releases) \(failure.description)"
                     assertOnePress(probe, web: web)
-                    XCTAssertEqual(failure.stage, .click, failure.description)
+                    XCTAssertEqual(failure.stage, .click, observation)
                     if role == attack.role {
                         let required: PreviewScrollTrackProbe.Cause = role == .witness ? .bodyPointerDown : .trackUnproven
-                        XCTAssertEqual(failure.cause, required, failure.description)
+                        XCTAssertEqual(failure.cause, required, observation)
                         try assertFixture("fault.down !== null && fault.fired !== null && fault.down <= fault.fired", in: web)
                         if attack.name == "independentTimer" {
                             try assertFixture("fault.wake !== null && fault.wake < fault.down", in: web)

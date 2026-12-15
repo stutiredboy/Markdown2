@@ -4,6 +4,103 @@ import WebKit
 import XCTest
 @testable import MD2App
 
+enum OffscreenPreviewReference: String {
+    case two, omittedTwo, auto, unproved
+
+    init?(evidence: [String: Any]) {
+        guard let initial = evidence["initial"] as? [String],
+              initial == evidence["reset"] as? [String],
+              evidence["resetWritten"] as? Bool == true,
+              evidence["parentIsTwo"] as? Bool == true,
+              let full = evidence["twoFull"] as? Bool,
+              let absent = evidence["twoAbsent"] as? Bool, full != absent
+        else { return nil }
+        if initial == ["2", "2"] {
+            self = full ? .two : .omittedTwo
+        } else if initial == ["auto", "auto"] && full && evidence["autoAbsent"] as? Bool == true {
+            self = .auto
+        } else {
+            return nil
+        }
+    }
+
+    @MainActor static func measure() throws -> Self {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 420, height: 650), configuration: config)
+        let deadline = DispatchTime.now().uptimeNanoseconds + 6_000_000_000
+        func spin() throws {
+            guard DispatchTime.now().uptimeNanoseconds < deadline, web.window == nil, web.nextResponder == nil
+            else { throw ClipboardFault.context }
+            _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        web.loadHTMLString("""
+            <!doctype html><html><head>
+            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+            </head><body></body></html>
+            """, baseURL: nil)
+        while web.isLoading || web.url == nil { try spin() }
+        var result: Result<Any, Error>?
+        web.callAsyncJavaScript(PreviewCopyDOM.fragmentationEnvironment, arguments: [:], in: nil, in: .page) { result = $0 }
+        while result == nil { try spin() }
+        guard case let .success(value)? = result, let evidence = value as? [String: Any] else {
+            print("MD2_OFFSCREEN_OBSERVATION environment=unproved reason=probe")
+            return .unproved
+        }
+        if let reference = Self(evidence: evidence) { return reference }
+        let marks = ["resetWritten", "parentIsTwo", "twoFull", "twoAbsent", "autoAbsent"].map { name in
+            "\(name)=\((evidence[name] as? Bool).map(String.init) ?? "unavailable")"
+        }.joined(separator: " ")
+        print("MD2_OFFSCREEN_OBSERVATION environment=unproved initial=\(evidence["initialShape"] as? String ?? "unavailable") "
+              + "reset=\(evidence["resetShape"] as? String ?? "unavailable") \(marks)")
+        return .unproved
+    }
+}
+
+struct OffscreenPreviewValidation {
+    let reference: OffscreenPreviewReference
+    let plan: DedicatedContentPlan
+
+    @MainActor var expectedHTML: Data {
+        reference == .auto ? Data(PreviewFactoryTests.independentOffscreenAutoHTML(plan.sample, plan.theme).utf8) : plan.h
+    }
+
+    var arguments: [String: Any] {
+        ["offscreenFixture": true, "fixtureReference": reference.rawValue, "fixtureAssetCSS": BundledWebAsset.katexCSS.text]
+    }
+
+    @MainActor func inspect(_ raw: Any, diagnose: Bool, detailed: Bool) -> PreviewCopyInspection {
+        guard var fields = raw as? [String: String], fields["failure"] == nil else {
+            return PreviewCopyInspection(fields: raw as? [String: String])
+        }
+        func failed(_ predicate: String, _ detail: String? = nil) -> PreviewCopyInspection {
+            guard diagnose else { return PreviewCopyInspection(fields: nil) }
+            var report = ["failure": "html"]
+            if detailed {
+                report["predicate"] = predicate
+                report["detail"] = detail
+            }
+            return PreviewCopyInspection(fields: report)
+        }
+        guard reference != .unproved, fields.removeValue(forKey: "fixtureReference") == reference.rawValue
+        else { return failed("fixtureReference") }
+        let control = fields.removeValue(forKey: "fixtureControl")
+        if reference == .auto {
+            guard let control else { return failed("fixtureControl") }
+            let inspection = PreviewCopyInspection(fields: ["h": control])
+            if let detail = inspection.htmlDifference(expected: plan.h) { return failed("fixtureControl", detail) }
+        } else if control != nil {
+            return failed("fixtureControl")
+        }
+        let inspection = PreviewCopyInspection(fields: fields)
+        if let detail = inspection.htmlDifference(expected: expectedHTML) { return failed("fixtureModel", detail) }
+        guard let proof = inspection.proof, Set(proof.keys) == ["h", "theme", "order"],
+              proof["theme"] == plan.theme.rawValue, ["gj", "jg"].contains(proof["order"] ?? "")
+        else { return failed("fixtureProofShape") }
+        return inspection
+    }
+}
+
 @MainActor
 private final class SyntheticDocument: NSObject, WKURLSchemeHandler {
     let page: URL
@@ -37,12 +134,15 @@ private final class SyntheticDocument: NSObject, WKURLSchemeHandler {
 final class StyleOrderSyntheticPage {
     let web: WKWebView
     let plan: DedicatedContentPlan
+    let validation: OffscreenPreviewValidation
     let arguments: [String: Any]
     let label: String
-    let stop = DispatchTime.now().uptimeNanoseconds + 6_000_000_000
+    let stop: UInt64
     private let scheme: SyntheticDocument
 
     init(_ sample: PreviewCopySample, _ theme: DedicatedContentPlan.Theme, order: String, page: URL) throws {
+        let reference = try OffscreenPreviewReference.measure()
+        stop = DispatchTime.now().uptimeNanoseconds + 6_000_000_000
         let html = MarkdownRenderer().render(DedicatedContentPlan.markdown(sample), assetMode: .appScheme).html
         let g = try XCTUnwrap(PreviewCopyDOM.hostStyles(gutter: MarkdownPreviewView.lineNumberGutterScript(showsLineNumbers: false),
                                                         search: PreviewTextSearch.script))
@@ -50,11 +150,12 @@ final class StyleOrderSyntheticPage {
         let author = try XCTUnwrap(PreviewCopyDOM.authorCSS(html))
         let typography = TypographySettings(fontSize: 16).previewCSS
         plan = DedicatedContentPlan(sample: sample, page: page, theme: theme)
+        validation = OffscreenPreviewValidation(reference: reference, plan: plan)
         label = "sample=\(sample.rawValue) theme=\(theme.rawValue) order=\(order)"
         arguments = ["selector": sample.selector, "sample": sample.rawValue, "page": page.absoluteString,
                      "expected": plan.text, "author": author, "typography": typography, "hostStyles": g, "bridgeStyles": j,
-                     "asset": BundledWebAsset.katexCSS.url.absoluteString, "keys": DedicatedContentPlan.fontKeys,
-                     "offscreenFixture": true]
+                     "asset": BundledWebAsset.katexCSS.url.absoluteString, "keys": DedicatedContentPlan.fontKeys]
+            .merging(validation.arguments) { _, next in next }
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let local = SyntheticDocument(page: page, html: html)
@@ -102,13 +203,17 @@ final class StyleOrderSyntheticPage {
     }
 
     func proof(_ mode: String) throws -> [String: String]? {
-        try call(PreviewCopyDOM.probe, arguments.merging(["binding": mode]) { _, next in next }) as? [String: String]
+        try inspect(mode, diagnose: false).proof
     }
 
     func inspection(_ mode: String) throws -> PreviewCopyInspection {
-        let options: [String: Any] = ["binding": mode, "diagnose": true, "diagnoseDetails": true]
+        try inspect(mode, diagnose: true)
+    }
+
+    private func inspect(_ mode: String, diagnose: Bool) throws -> PreviewCopyInspection {
+        let options: [String: Any] = ["binding": mode, "diagnose": diagnose, "diagnoseDetails": diagnose]
         let result = try call(PreviewCopyDOM.probe, arguments.merging(options) { _, next in next })
-        return PreviewCopyInspection(fields: result as? [String: String])
+        return validation.inspect(result, diagnose: diagnose, detailed: diagnose)
     }
 
     func readProof(_ mode: String, transactionStage: String) throws -> DedicatedContentPlan {
@@ -118,14 +223,7 @@ final class StyleOrderSyntheticPage {
             print("\(context) \(inspected.rejection ?? "phase=proofShape")")
             throw ClipboardFault.context
         }
-        guard info["theme"] == plan.theme.rawValue else {
-            print("\(context) phase=theme")
-            throw ClipboardFault.context
-        }
-        if let difference = inspected.htmlDifference(expected: plan.h) {
-            print("\(context) \(difference)")
-            throw ClipboardFault.context
-        }
+        guard info["theme"] == plan.theme.rawValue else { throw ClipboardFault.context }
         return plan
     }
 
@@ -152,24 +250,37 @@ final class StyleOrderSyntheticTests: XCTestCase {
             const area = r => r.width > 0 && r.height > 0;
             const visible = r => r.left >= 0 && r.right <= width && r.top >= 0 && r.bottom <= height;
             const rows = selectionRects.filter(area);
-            const atWrapBoundary = (marker, character, index) => {
+            const wrapBoundary = (marker, character, index) => {
                 if (!(marker.width === 0 && marker.left === marker.right && marker.height > 0 && visible(marker)))
-                    return false;
+                    return {matched: false, markerShape: "invalid"};
+                const details = {markerShape: "valid"};
                 for (const move of [-1, 1]) {
+                    const side = move < 0 ? "previousBoundary" : "nextBoundary";
                     const nearby = index + move;
-                    if (nearby < 0 || nearby >= length) continue;
+                    if (nearby < 0 || nearby >= length) {
+                        details[side] = "noNeighbor";
+                        continue;
+                    }
                     const adjacentRects = characterRects(nearby);
-                    if (adjacentRects.length !== 1 || !area(adjacentRects[0]) || !visible(adjacentRects[0])) continue;
+                    if (adjacentRects.length !== 1 || !area(adjacentRects[0]) || !visible(adjacentRects[0])) {
+                        details[side] = "neighborCount:" + adjacentRects.length +
+                            ",effective:" + adjacentRects.filter(r => area(r) && visible(r)).length;
+                        continue;
+                    }
                     const adjacent = adjacentRects[0];
                     const earlier = move < 0;
                     const edge = earlier ? "right" : "left";
-                    if ((earlier ? adjacent.top < character.top : adjacent.top > character.top) &&
-                        marker.top === adjacent.top && marker.bottom === adjacent.bottom &&
-                        marker.left === adjacent[edge] &&
-                        rows.some(row => row.top === marker.top && row.bottom === marker.bottom && row[edge] === marker.left))
-                        return true;
+                    const line = earlier ? adjacent.top < character.top : adjacent.top > character.top;
+                    const top = marker.top === adjacent.top, bottom = marker.bottom === adjacent.bottom;
+                    const characterEdge = marker.left === adjacent[edge];
+                    const rowBounds = rows.filter(row => row.top === marker.top && row.bottom === marker.bottom);
+                    const selectionEdge = rowBounds.some(row => row[edge] === marker.left);
+                    if (line && top && bottom && characterEdge && selectionEdge) return {matched: true};
+                    details[side] = "line:" + Number(line) + ",top:" + Number(top) + ",bottom:" + Number(bottom) +
+                        ",characterEdge:" + Number(characterEdge) + ",rowBounds:" + rowBounds.length +
+                        ",selectionEdge:" + Number(selectionEdge);
                 }
-                return false;
+                return {matched: false, ...details};
             };
             let first, previous;
             let normalizedBoundaries = 0;
@@ -181,11 +292,13 @@ final class StyleOrderSyntheticTests: XCTestCase {
                 } else {
                     const effective = rects.filter(area);
                     const markers = rects.filter(rect => rect.width === 0 && rect.height > 0);
-                    if (rects.length !== 2 || effective.length !== 1 || markers.length !== 1 ||
-                        !atWrapBoundary(markers[0], effective[0], i)) {
+                    const boundary = rects.length === 2 && effective.length === 1 && markers.length === 1
+                        ? wrapBoundary(markers[0], effective[0], i) : {matched: false};
+                    const {matched, ...detail} = boundary;
+                    if (!matched) {
                         return { condition: "characterRectCount", index: String(i), count: String(rects.length),
                             positive: String(effective.length), zeroWidth: String(markers.length),
-                            outside: String(rects.filter(rect => !visible(rect)).length) };
+                            outside: String(rects.filter(rect => !visible(rect)).length), ...detail };
                     }
                     r = effective[0];
                     ++normalizedBoundaries;
@@ -206,6 +319,12 @@ final class StyleOrderSyntheticTests: XCTestCase {
             return { condition: "ok", normalizedBoundaries: String(normalizedBoundaries) };
         };
         """
+
+    private static func boundaryDetail(_ measurement: [String: String]) -> String {
+        ["condition", "index", "count", "positive", "zeroWidth", "outside", "markerShape",
+         "previousBoundary", "nextBoundary", "normalizedBoundaries"]
+            .compactMap { name in measurement[name].map { "\(name)=\($0)" } }.joined(separator: " ")
+    }
 
     private func measureAutolink(_ fixture: StyleOrderSyntheticPage) throws -> [String: String]? {
         try fixture.call(Self.geometryCheck + "\n" + """
@@ -234,11 +353,7 @@ final class StyleOrderSyntheticTests: XCTestCase {
                 let accepted = try XCTUnwrap(pin.proof, "\(fixture.label) binding=pin \(pin.rejection ?? "phase=proofShape")")
                 let measured = try measureAutolink(fixture)
                 let condition = measured?["condition"] ?? "measurementShape"
-                let index = measured?["index"] ?? "none"
-                let count = measured?["count"] ?? "none"
-                let geometryDetail = ["positive", "zeroWidth", "outside"]
-                    .compactMap { key in measured?[key].map { "\(key)=\($0)" } }.joined(separator: " ")
-                XCTAssertEqual(condition, "ok", "\(fixture.label) geometry characterIndex=\(index) count=\(count) \(geometryDetail)")
+                XCTAssertEqual(condition, "ok", "\(fixture.label) geometry \(Self.boundaryDetail(measured ?? [:]))")
                 _ = try fixture.call("window.__md2TestCopy.target.parentNode.prepend(document.createTextNode('x')); return true;", [:])
                 XCTAssertTrue(try fixture.proof("audit") == nil, "\(fixture.label) changed paragraph")
                 _ = try fixture.call("window.__md2TestCopy.target.previousSibling.remove(); return true;", [:])
@@ -275,8 +390,8 @@ final class StyleOrderSyntheticTests: XCTestCase {
                     let accepted = try XCTUnwrap(pin.proof, "\(fixture.label) binding=pin \(pin.rejection ?? "phase=proofShape")")
                     XCTAssertEqual(accepted["order"], order, fixture.label)
                     XCTAssertEqual(accepted["theme"], theme.rawValue, fixture.label)
-                    XCTAssertEqual(accepted["h"].map { Data($0.utf8) }, fixture.plan.h,
-                                   "\(fixture.label) \(pin.htmlDifference(expected: fixture.plan.h) ?? "")")
+                    XCTAssertTrue(accepted["h"].map { Data($0.utf8) } == fixture.validation.expectedHTML,
+                                  "\(fixture.label) \(pin.htmlDifference(expected: fixture.validation.expectedHTML) ?? "")")
                     XCTAssertTrue(try fixture.proof("check") == accepted, fixture.label)
                     try fixture.swapBlocks()
                     XCTAssertEqual(try fixture.proof("audit")?["order"], order == "gj" ? "jg" : "gj")
@@ -292,6 +407,92 @@ final class StyleOrderSyntheticTests: XCTestCase {
         XCTAssertEqual(total, 12)
         XCTAssertEqual(rejections, 24)
         print("MD2_621_GRID accepted=\(total) latentSwapStopped=\(rejections)")
+    }
+
+    func testFragmentationEvidenceCannotFollowAnOverrideOrAReferenceSwap() throws {
+        let page = URL(string: "md2-doc://document/AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA/index.html")!
+        let cases: [(String, String)] = [
+            ("inline", """
+                const node = document.querySelector("main"), previous = node.getAttribute("style");
+                node.style.setProperty("orphans", current, "important");
+                const attempted = getComputedStyle(node).orphans === current;
+                if (previous === null) node.removeAttribute("style"); else node.setAttribute("style", previous);
+                return attempted;
+                """),
+            ("source", """
+                const owner = document.querySelector("head>style"), previous = owner.textContent;
+                owner.textContent += "html{widows:" + current + " !important}";
+                const changed = owner.textContent !== previous;
+                owner.textContent = previous;
+                return changed;
+                """),
+            ("ruleWrite", """
+                const rule = Array.from(document.styleSheets[1].cssRules).find(rule => rule.selectorText === ":root");
+                const before = rule.style.cssText;
+                rule.style.setProperty("widows", "1", "important");
+                const changed = rule.style.getPropertyValue("widows") === "1";
+                rule.style.cssText = before;
+                return changed && rule.style.cssText === before;
+                """),
+            ("ruleProperty", """
+                const rule = Array.from(document.styleSheets[1].cssRules).find(rule => rule.selectorText === ":root");
+                const before = rule.style.cssText;
+                rule.style.orphans = "1";
+                const changed = rule.style.getPropertyValue("orphans") === "1";
+                rule.style.cssText = before;
+                return changed && rule.style.cssText === before;
+                """),
+            ("insertRule", """
+                const sheet = document.styleSheets[1], before = sheet.cssRules.length;
+                const position = sheet.insertRule("html{orphans:" + current + "}", before);
+                const inserted = sheet.cssRules.length === before + 1;
+                sheet.deleteRule(position);
+                return inserted && sheet.cssRules.length === before;
+                """),
+            ("adoptedSheet", """
+                const sheet = new CSSStyleSheet();
+                sheet.replaceSync("html{orphans:" + current + "}");
+                document.adoptedStyleSheets.push(sheet);
+                const added = document.adoptedStyleSheets.length === 1;
+                document.adoptedStyleSheets.pop();
+                return added && document.adoptedStyleSheets.length === 0;
+                """),
+            ("disabledOwner", """
+                const owner = document.querySelector("head>style");
+                owner.disabled = true;
+                const disabled = owner.sheet.disabled;
+                owner.disabled = false;
+                return disabled && !owner.sheet.disabled;
+                """)
+        ]
+        for (name, mutation) in cases {
+            let fixture = try StyleOrderSyntheticPage(.bare, .light, order: "gj", page: page)
+            let pin = try XCTUnwrap(fixture.proof("pin"), name)
+            let current = fixture.validation.reference == .auto ? "auto" : "2"
+            XCTAssertTrue(try fixture.call(mutation, ["current": current]) as? Bool == true, name)
+            XCTAssertTrue(try fixture.proof("audit") == pin, name)
+            XCTAssertTrue(try fixture.proof("check") == nil, name)
+            XCTAssertTrue(try fixture.proof("pin") == nil, name)
+        }
+        let fixture = try StyleOrderSyntheticPage(.bare, .light, order: "gj", page: page)
+        let pin = try XCTUnwrap(fixture.proof("pin"))
+        let alternate = fixture.validation.reference == .auto ? "two" : "auto"
+        let wrong = fixture.arguments.merging(["binding": "check", "fixtureReference": alternate]) { _, next in next }
+        XCTAssertTrue(try fixture.call(PreviewCopyDOM.probe, wrong) is NSNull)
+        XCTAssertTrue(try fixture.proof("audit") == pin)
+        XCTAssertTrue(try fixture.proof("check") == nil)
+        XCTAssertTrue(try fixture.proof("pin") == nil)
+
+        let unpinned = try StyleOrderSyntheticPage(.bare, .light, order: "gj", page: page)
+        let initial = unpinned.validation.reference == .auto ? "auto" : "2"
+        XCTAssertTrue(try unpinned.call("""
+            const node = document.querySelector("main");
+            // Retain raw authorship even if this engine drops the value in CSSOM.
+            node.setAttribute("style", "orphans: " + initial + " !important");
+            return getComputedStyle(node).orphans === initial;
+            """, ["initial": initial]) as? Bool == true)
+        XCTAssertTrue(try unpinned.proof("pin") == nil)
+        print("MD2_OFFSCREEN_OBSERVATION model=\(fixture.validation.reference.rawValue) latentRejected=\(cases.count + 1) sameValueRejected=1")
     }
 
     func testFixedHTMLDifferenceNamesTheFirstChangeWithoutPrintingValues() throws {
@@ -341,13 +542,22 @@ final class StyleOrderSyntheticTests: XCTestCase {
                 const result = checkGeometry({...valid, characterRects: replace(i, rects)});
                 return result.condition + ":" + result.normalizedBoundaries;
             };
+            const offEdge = {...before, left: 1, right: 1};
+            const wrongEdge = checkGeometry({...valid, characterRects: replace(40, [rect(40), offEdge])});
+            const wrongNeighbors = checkGeometry({...valid, characterRects: i => {
+                if (i === 40) return [rect(40), offEdge];
+                if (i === 41) return [rect(41), rect(41)];
+                return [rect(i)];
+            }});
             return {
                 valid: run({}),
                 rectCount: run({characterRects: replace(4, [rect(4), rect(4)])}),
                 previousLineBoundary: withBoundary(40, [before, rect(40)]),
                 nextLineBoundary: withBoundary(39, [rect(39), after]),
                 sameLineMarker: run({characterRects: replace(4, [rect(4), marker(rect(3), "right")])}),
-                misplacedMarker: run({characterRects: replace(40, [rect(40), {...before, left: 1, right: 1}])}),
+                misplacedMarker: wrongEdge.condition,
+                wrongEdgeEvidence: wrongEdge.previousBoundary,
+                duplicateNeighborEvidence: wrongNeighbors.nextBoundary,
                 invisibleMarker: run({characterRects: replace(40, [rect(40), {...before, left: 421, right: 421}])}),
                 noEffectiveRect: run({characterRects: replace(40, [before, after])}),
                 area: run({characterRects: replace(4, [{...rect(4), width: 0}])}),
@@ -365,6 +575,8 @@ final class StyleOrderSyntheticTests: XCTestCase {
             "valid": "ok", "rectCount": "characterRectCount", "area": "characterArea",
             "previousLineBoundary": "ok:1", "nextLineBoundary": "ok:1",
             "sameLineMarker": "characterRectCount", "misplacedMarker": "characterRectCount",
+            "wrongEdgeEvidence": "line:1,top:1,bottom:1,characterEdge:0,rowBounds:1,selectionEdge:0",
+            "duplicateNeighborEvidence": "neighborCount:2,effective:2",
             "invisibleMarker": "characterRectCount", "noEffectiveRect": "characterRectCount",
             "visibility": "characterVisibility", "lineOrder": "characterLineOrder",
             "horizontalOrder": "characterHorizontalOrder", "length": "textLength",
@@ -408,9 +620,7 @@ final class StyleOrderSyntheticTests: XCTestCase {
                 let linkProof = try link.inspection("audit")
                 let geometry = try XCTUnwrap(measureAutolink(link))
                 if let rejection = linkProof.rejection {
-                    let names = ["condition", "index", "count", "positive", "zeroWidth", "outside", "normalizedBoundaries"]
-                    let fields = names.compactMap { name in geometry[name].map { "\(name)=\($0)" } }.joined(separator: " ")
-                    print("MD2_OFFSCREEN_OBSERVATION \(link.label) \(rejection) geometry \(fields)")
+                    print("MD2_OFFSCREEN_OBSERVATION \(link.label) \(rejection) geometry \(Self.boundaryDetail(geometry))")
                 }
                 // This test checks observation delivery. The original tests still
                 // assert the proof, the relevant geometry, and all rejections.

@@ -167,7 +167,7 @@ final class NarrowPreviewGUITests: XCTestCase {
             let web = try mountPreview(source, target: target, in: host)
             try selectForContextTest(target, in: web, host: host)
             let result = try previewCopyContext(json(expected), from: web, in: host.window,
-                                                operation: { 1 }, checkCurrent: deadline())
+                                                operation: { 1 }, checkCurrent: deadline(), reportFailure: true)
             XCTAssertTrue(result)
         }
 
@@ -184,7 +184,7 @@ final class NarrowPreviewGUITests: XCTestCase {
             try selectForContextTest(target, atTextOffset: repeated ? 0 : nil, in: web, host: host)
             let expectedJS = try json(hash)
             guard try previewCopyContext(expectedJS, from: web, in: host.window,
-                                         operation: { 1 }, checkCurrent: deadline()) else {
+                                         operation: { 1 }, checkCurrent: deadline(), reportFailure: true) else {
                 XCTFail("regression fixture must start with a valid context")
                 continue
             }
@@ -340,8 +340,9 @@ final class NarrowPreviewGUITests: XCTestCase {
                 activate: { _ in NSApp.activate(ignoringOtherApps: true) })
         } else {
             if !host.window.isKeyWindow { NSApp.activate(ignoringOtherApps: true) }
+            let sample = PreviewCopySample.allCases.first { $0.selector == target }
             try host.waitForPage(predicate, in: web, context: "420 CSS px preview and 16 px body in the key test window",
-                                 requireKeyWindow: true)
+                                 requireKeyWindow: true, observation: sample.map { .narrow($0) })
         }
         try Self.setPreviewResponder(authorize: gate.map { $0.authorizeWindow },
                                      request: { host.window.makeFirstResponder(web) },
@@ -821,31 +822,49 @@ return true;
     @MainActor private func previewCopyContext(_ expectedJS: String, from web: WKWebView, in window: NSWindow,
                                                operation: () -> Int, checkCurrent: () throws -> Void,
                                                fixedSelector: String? = nil, fixedURL: String? = nil,
-                                               expectedHref: String? = nil) throws -> Bool {
-        guard ownsCopyFocus(web, window: window) else { return false }
+                                               expectedHref: String? = nil, reportFailure: Bool = false) throws -> Bool {
+        guard ownsCopyFocus(web, window: window) else {
+            if reportFailure { print("MD2_GUI_RANGE stage=initialFocus sameWindow=\(web.window === window) keyWindow=\(window.isKeyWindow) loading=\(web.isLoading)") }
+            return false
+        }
         let started = operation()
         let selector = try fixedSelector.map(json) ?? "null"
         let href = try expectedHref.map(json) ?? "null"
         let url = fixedURL ?? "null"
         var completed = false
         var matches = false
+        var reason = "notReached"
         web.evaluateJavaScript("""
             (() => {
+                const report = \(reportFailure);
+                const reject = reason => report ? {matches: false, reason} : false;
                 const w = window.__md2TestCopy, s = window.getSelection();
-                if (!w || w.document !== document || document.readyState !== 'complete'
-                    || !w.target.isConnected || s.rangeCount !== 1) return false;
+                if (!w || w.document !== document || document.readyState !== 'complete') return reject('document');
+                if (!w.target.isConnected) return reject('targetDisconnected');
+                if (s.rangeCount !== 1) return reject('rangeCount');
                 const selector = \(selector), page = \(url), href = \(href);
                 if ((selector !== null && w.target !== document.querySelector(selector)) ||
                     (page !== null && (document.URL !== page || w.url !== page)) ||
-                    (href !== null && w.target.getAttribute('href') !== href)) return false;
+                    (href !== null && w.target.getAttribute('href') !== href)) return reject('targetIdentity');
                 const r = s.getRangeAt(0);
-                return r.startContainer === w.start && r.endContainer === w.end
-                    && r.startOffset === w.startOffset && r.endOffset === w.endOffset
-                    && w.target.contains(r.startContainer) && w.target.contains(r.endContainer)
-                    && s.toString() === \(expectedJS);
+                if (r.startContainer !== w.start || r.endContainer !== w.end) return reject('rangeEndpoints');
+                if (r.startOffset !== w.startOffset || r.endOffset !== w.endOffset) return reject('rangeOffsets');
+                if (!w.target.contains(r.startContainer) || !w.target.contains(r.endContainer)) return reject('rangeOutsideTarget');
+                if (s.toString() !== \(expectedJS)) return reject('textMismatch');
+                return report ? {matches: true, reason: 'none'} : true;
             })()
             """) { value, error in
-            matches = error == nil && (value as? Bool == true)
+            if reportFailure {
+                let fields = value as? [String: Any]
+                matches = error == nil && fields?["matches"] as? Bool == true
+                let allowed = ["document", "targetDisconnected", "rangeCount", "targetIdentity",
+                               "rangeEndpoints", "rangeOffsets", "rangeOutsideTarget", "textMismatch", "none"]
+                reason = error != nil ? "javascript" : ((fields?["reason"] as? String).flatMap {
+                    allowed.contains($0) ? $0 : nil
+                } ?? "responseShape")
+            } else {
+                matches = error == nil && (value as? Bool == true)
+            }
             completed = true
         }
         while !completed {
@@ -853,6 +872,13 @@ return true;
             _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
         }
         try checkCurrent()
-        return operation() == started && matches && ownsCopyFocus(web, window: window)
+        let sameOperation = operation() == started
+        guard sameOperation && matches else {
+            if reportFailure { print("MD2_GUI_RANGE stage=measurement reason=\(reason) sameOperation=\(sameOperation)") }
+            return false
+        }
+        let focused = ownsCopyFocus(web, window: window)
+        if reportFailure && !focused { print("MD2_GUI_RANGE stage=finalFocus") }
+        return focused
     }
 }

@@ -97,12 +97,18 @@ struct AppKitClipboardBoard: ClipboardBoard {
     func capture(allowing allowed: Set<NSPasteboard.PasteboardType>) throws -> ClipboardSample {
         let before = generation
         guard let types = board.types, let items = board.pasteboardItems else { throw ClipboardFault.unreadable }
-        guard types.allSatisfy(allowed.contains) else { throw ClipboardFault.unapproved }
+        guard types.allSatisfy(allowed.contains) else {
+            print("MD2_CLIPBOARD_METADATA rejected=board topCount=\(types.count) rowCount=\(items.count)")
+            throw ClipboardFault.unapproved
+        }
         guard types.isEmpty == items.isEmpty else { throw ClipboardFault.incomplete }
         let rows = try items.map { item in
             let rowTypes = item.types
             guard !rowTypes.isEmpty else { throw ClipboardFault.incomplete }
-            guard rowTypes.allSatisfy(allowed.contains) else { throw ClipboardFault.unapproved }
+            guard rowTypes.allSatisfy(allowed.contains) else {
+                print("MD2_CLIPBOARD_METADATA rejected=row rowTypeCount=\(rowTypes.count) rowCount=\(items.count)")
+                throw ClipboardFault.unapproved
+            }
             return try rowTypes.map { type in
                 guard generation == before else { throw ClipboardFault.changedDuringRead }
                 guard let data = item.data(forType: type) else { throw ClipboardFault.unreadable }
@@ -175,8 +181,13 @@ final class ControlledPasteboard {
         self.clock = clock
         self.checkWitness = checkWitness
         self.trace = trace
-        owned = try board.capture(allowing: initial.contents.knownTypes)
+        do { owned = try board.capture(allowing: initial.contents.knownTypes) }
+        catch {
+            trace(.entry, error as? ClipboardFault ?? .consumer)
+            throw error
+        }
         guard owned.contents == initial.contents, previous == nil || previous == owned else {
+            trace(.entry, .ownership)
             throw ClipboardFault.ownership
         }
         trace(.entry, nil)
@@ -506,6 +517,7 @@ enum NativeTestClipboard {
                     catch { throw ClipboardFault.witness }
                 }, trace: { stage, fault in
                     print("MD2_CLIPBOARD method=\(method) phase=\(stage.rawValue) result=\(fault?.rawValue ?? "equal")")
+                    if let fault { previewEvent?("checkpoint-\(stage.rawValue)-\(fault.rawValue)") }
                 })
                 do {
                     try previewCancellation?()
@@ -542,6 +554,7 @@ enum NativeTestClipboard {
             throw safe.original
         } catch {
             stopped = true
+            previewEvent?("stop-\((error as? ClipboardFault)?.rawValue ?? "consumer")")
             print("MD2_CLIPBOARD method=\(method) phase=stop result=\((error as? ClipboardFault)?.rawValue ?? "consumer")")
             throw error
         }

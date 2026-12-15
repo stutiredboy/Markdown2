@@ -129,7 +129,12 @@ struct PreviewCopyRepresentations {
             let rowMatches = isDedicated ? rows == [Self.row166] : rows.count == 1
                 && rows[0].contains(.string) && rows[0].allSatisfy(Self.types.contains)
             reject(.layout, boardShape: topMatches, rowShape: rowMatches)
-            print("MD2_PREVIEW_CHECK shape=refused board=\(topMatches) rows=\(rowMatches)")
+            let row = rows.first ?? []
+            print("MD2_PREVIEW_CHECK shape=refused board=\(topMatches) rows=\(rowMatches) "
+                  + "read=\(reference == nil ? "first" : "recheck") dedicated=\(isDedicated) "
+                  + "boardCount=\(top.count) rowCount=\(rows.count) firstRowCount=\(row.count) "
+                  + "boardUnique=\(Set(top).count == top.count) firstRowUnique=\(Set(row).count == row.count) "
+                  + "firstRowHasString=\(row.contains(.string))")
             throw ClipboardFault.unapproved
         }
         let previous = reference?.contents.items.first

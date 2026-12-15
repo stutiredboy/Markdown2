@@ -24,6 +24,7 @@ final class ContextHostRegressionTests: XCTestCase {
     }
 
     @MainActor private func check(_ sample: PreviewCopySample, theme: DedicatedContentPlan.Theme) throws {
+        let reference = try OffscreenPreviewReference.measure()
         let renderer = MarkdownRenderer()
         let rendered = renderer.render(DedicatedContentPlan.markdown(sample), assetMode: .appScheme)
         let settings = TypographySettings(fontSize: 16)
@@ -72,6 +73,7 @@ final class ContextHostRegressionTests: XCTestCase {
             try spin(.page)
         }
         let plan = DedicatedContentPlan(sample: sample, page: page, theme: theme)
+        let validation = OffscreenPreviewValidation(reference: reference, plan: plan)
         let selected = try script("""
             const target = document.querySelector(selector), range = document.createRange();
             range.selectNodeContents(target);
@@ -90,15 +92,17 @@ final class ContextHostRegressionTests: XCTestCase {
             "selector": sample.selector, "sample": sample.rawValue, "page": page.absoluteString,
             "expected": plan.text, "author": author, "keys": DedicatedContentPlan.fontKeys,
             "typography": settings.previewCSS, "asset": BundledWebAsset.katexCSS.url.absoluteString,
-            "hostStyles": styles, "bridgeStyles": bridge, "offscreenFixture": true
+            "hostStyles": styles, "bridgeStyles": bridge
         ]
-        func inspect(_ binding: String, _ changes: [String: Any] = [:]) throws -> Any {
-            let input = args.merging(["binding": binding]) { _, next in next }
-            return try script(PreviewCopyDOM.probe, input.merging(changes) { _, next in next })
+        func inspect(_ binding: String, _ changes: [String: Any] = [:]) throws -> PreviewCopyInspection {
+            let input = args.merging(validation.arguments) { _, next in next }.merging(["binding": binding]) { _, next in next }
+            let raw = try script(PreviewCopyDOM.probe, input.merging(changes) { _, next in next })
+            return validation.inspect(raw, diagnose: changes["diagnose"] as? Bool == true,
+                                      detailed: changes["diagnoseDetails"] as? Bool == true)
         }
         let label = "sample=\(sample.rawValue) theme=\(theme.rawValue)"
         let diagnostics = ["diagnose": true, "diagnoseDetails": true]
-        let pin = PreviewCopyInspection(fields: try inspect("pin", diagnostics) as? [String: String])
+        let pin = try inspect("pin", diagnostics)
         guard let value = pin.proof else {
             print("MD2_621_DETACHED \(label) binding=pin \(pin.rejection ?? "phase=proofShape")")
             throw Rejected.html
@@ -111,13 +115,13 @@ final class ContextHostRegressionTests: XCTestCase {
             print("MD2_621_DETACHED \(label) order=\(order) binding=pin phase=theme")
             throw Rejected.html
         }
-        if let difference = pin.htmlDifference(expected: plan.h) {
+        if let difference = pin.htmlDifference(expected: validation.expectedHTML) {
             print("MD2_621_DETACHED \(label) order=\(order) binding=pin \(difference)")
             throw Rejected.html
         }
-        let check = PreviewCopyInspection(fields: try inspect("check", diagnostics) as? [String: String])
+        let check = try inspect("check", diagnostics)
         guard check.proof == value else {
-            let reason = check.rejection ?? check.htmlDifference(expected: plan.h) ?? "phase=proofDrift"
+            let reason = check.rejection ?? check.htmlDifference(expected: validation.expectedHTML) ?? "phase=proofDrift"
             print("MD2_621_DETACHED \(label) order=\(order) binding=check \(reason)")
             throw Rejected.html
         }
@@ -125,7 +129,7 @@ final class ContextHostRegressionTests: XCTestCase {
                  ["bridgeStyles": Array(bridge.reversed())], ["bridgeStyles": [bridge[0] + " ", bridge[1]]],
                  ["expected": "different"],
                  ["page": "md2-doc://document/BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB/index.html"]] {
-            guard try inspect("audit", invalid) is NSNull else { throw Rejected.drift }
+            guard try inspect("audit", invalid).fields == nil else { throw Rejected.drift }
         }
         guard try script("""
             const owner = [...document.styleSheets].map(s => s.ownerNode)
@@ -136,9 +140,9 @@ final class ContextHostRegressionTests: XCTestCase {
             document.head.insertBefore(owner, next);
             return owner.isConnected;
             """, ["frozen": bridge[1]]) as? Bool == true,
-            try inspect("check", ["diagnose": true]) as? [String: String] == ["failure": "sheetIdentity"],
-            try inspect("audit") as? [String: String] == value
+            try inspect("check", ["diagnose": true]).fields == ["failure": "sheetIdentity"],
+            try inspect("audit").proof == value
         else { throw Rejected.drift }
-        print("MD2_621_DETACHED sample=\(sample.rawValue) theme=\(theme.rawValue) order=\(order) typography=true hBytes=true rejects=7")
+        print("MD2_621_DETACHED sample=\(sample.rawValue) theme=\(theme.rawValue) order=\(order) model=\(reference.rawValue) typography=true hBytes=true rejects=7")
     }
 }

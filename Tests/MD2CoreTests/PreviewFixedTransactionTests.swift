@@ -432,9 +432,24 @@ extension PreviewFixedTransactionTests {
         for mode in ["betweenR", "afterDispatch", "beforeRestore"] {
             let fixture = try StyleOrderSyntheticPage(.bare, pinned.theme, order: "gj", page: sourcePolicy.page)
             var bound = false
+            var pins = 0
+            var references = 0
+            var installs = 0
+            var injected = false
+            var postInjectionRejections = 0
             func check() throws -> Bool {
                 guard bound else { return true }
-                return try fixture.proof("check") != nil
+                let accepted = try fixture.proof("check") != nil
+                if injected && !accepted { postInjectionRejections += 1 }
+                return accepted
+            }
+            func injectOrderDrift() throws {
+                XCTAssertEqual(pins, 1)
+                XCTAssertFalse(injected)
+                XCTAssertEqual(try fixture.proof("check")?["order"], "gj")
+                try fixture.swapBlocks()
+                XCTAssertEqual(try fixture.proof("audit")?["order"], "jg")
+                injected = true
             }
             func makePolicy() throws -> PreviewCopyRepresentations {
                 try PreviewPolicyFactory.make(supervised: true, sample: .bare, text: pinned.text,
@@ -442,6 +457,7 @@ extension PreviewFixedTransactionTests {
                     version: { ("22625", "22625.2.8.11.9") }, context: check,
                     plan: {
                         let plan = try fixture.readProof(bound ? "check" : "pin", transactionStage: mode)
+                        if !bound { pins += 1 }
                         bound = true
                         return plan
                     }, reference: {
@@ -449,28 +465,43 @@ extension PreviewFixedTransactionTests {
                         // Two modeled references share the original snapshot.
                         // Neither this test nor its synthetic WebKit page opens a board.
                         let firstReference = bytes.row[1]
+                        references += 1
                         guard try check() else { throw ClipboardFault.context }
-                        if mode == "betweenR" { try fixture.swapBlocks() }
+                        if mode == "betweenR" { try injectOrderDrift() }
                         guard try check() else { throw ClipboardFault.context }
                         let secondReference = bytes.row[1]
+                        references += 1
                         guard firstReference == secondReference, try check() else { throw ClipboardFault.context }
                         return firstReference
-                    }, install: { true }, reject: { _ in XCTFail() })
+                    }, install: { installs += 1; return true }, reject: { _ in XCTFail() })
             }
             if mode == "betweenR" {
                 var acquisitions = 0
                 expect(.context, try NativeTestClipboard.enterPreview(prepare: makePolicy, hasWitness: true) { _ in
                     acquisitions += 1
                 })
+                XCTAssertEqual(pins, 1)
+                XCTAssertTrue(injected)
+                XCTAssertEqual(references, 1)
+                XCTAssertEqual(postInjectionRejections, 1)
+                XCTAssertEqual(installs, 0)
                 XCTAssertEqual(acquisitions, 0)
+                print("MD2_621_FACTORY stage=betweenR pins=\(pins) references=\(references) rejected=\(postInjectionRejections) acquisitions=\(acquisitions)")
                 blocked += 1
                 continue
             }
             let memory = ArchiveMemoryBoard(bytes)
             let scope = try ControlledPasteboard(board: memory, initial: .empty)
             scope.setPreviewPolicy(try makePolicy())
+            XCTAssertEqual(pins, 1)
+            XCTAssertEqual(references, 2)
+            XCTAssertEqual(installs, 1)
             let controlledTiming = ControlledPasteboard.PreviewTiming(arm: { true }, awaitSignal: {
-                if mode == "afterDispatch" { try fixture.swapBlocks() }
+                if mode == "afterDispatch" {
+                    XCTAssertTrue(memory.current)
+                    XCTAssertEqual(memory.writes, 1)
+                    try injectOrderDrift()
+                }
                 return true
             }, valid: check)
             try scope.beginCopy(context: check, timing: controlledTiming)
@@ -479,19 +510,37 @@ extension PreviewFixedTransactionTests {
             }
             if mode == "afterDispatch" {
                 expect(.context, try dispatch())
+                XCTAssertEqual(scope.stage, .dispatchAfter)
                 XCTAssertEqual(memory.candidateCaptures, 0)
                 XCTAssertEqual(memory.stringReads, 0)
+                XCTAssertTrue(memory.dataReads.isEmpty)
             } else {
                 try dispatch()
                 XCTAssertTrue(try scope.pollPreviewCopy())
                 try scope.observeCopy(context: check)
                 XCTAssertTrue(try scope.consumeCopy(expected: bytes.text))
-                try fixture.swapBlocks()
+                let captureCount = memory.candidateCaptures
+                let stringCount = memory.stringReads
+                let dataCount = memory.dataReads.count
+                XCTAssertGreaterThan(captureCount, 0)
+                XCTAssertEqual(stringCount, 2)
+                XCTAssertEqual(scope.stage, .consumeAfter)
+                try injectOrderDrift()
                 expect(.context, try scope.finish())
+                XCTAssertEqual(scope.stage, .restoreBefore)
+                XCTAssertEqual(memory.candidateCaptures, captureCount)
+                XCTAssertEqual(memory.stringReads, stringCount)
+                XCTAssertEqual(memory.dataReads.count, dataCount)
             }
+            XCTAssertTrue(injected)
+            XCTAssertEqual(postInjectionRejections, 1)
+            XCTAssertEqual(scope.firstFault, .context)
             XCTAssertEqual(memory.clears, 1)
             XCTAssertEqual(memory.writes, 1)
             XCTAssertFalse(scope.didRestore)
+            print("MD2_621_FACTORY stage=\(mode) pins=\(pins) rejectedAt=\(scope.stage.rawValue) "
+                + "captures=\(memory.candidateCaptures) strings=\(memory.stringReads) clears=\(memory.clears) "
+                + "writes=\(memory.writes) restored=\(scope.didRestore)")
             blocked += 1
         }
         XCTAssertEqual(blocked, 3)

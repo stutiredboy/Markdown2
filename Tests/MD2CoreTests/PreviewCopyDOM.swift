@@ -34,7 +34,7 @@ enum PreviewCopyDOM {
     const fragmentationEvidence = (computedValues, emitted) => {
         const scratch = document.createElement("span").style;
         const initial = document.createElement("span");
-        initial.style.setProperty("all", "initial", "important");
+        for (const key of fragmentKeys) initial.style.setProperty(key, "initial", "important");
         initial.style.setProperty("display", "none", "important");
         const hasDeclaration = (style, key) => style.cssText.split(";").some(part => {
             const colon = part.indexOf(":");
@@ -48,7 +48,7 @@ enum PreviewCopyDOM {
                 scratch.setProperty(key, "2");
                 const actual = fragmentValueShape(computedValues[i]);
                 const inline = fragmentValueShape(emitted.getPropertyValue(key));
-                const fresh = initial.style.getPropertyValue("all") === "initial"
+                const fresh = initial.style.getPropertyValue(key) === "initial"
                     ? fragmentValueShape(initialStyle.getPropertyValue(key)) : "unavailable";
                 const scratchValue = fragmentValueShape(scratch.getPropertyValue(key));
                 return key + "[computed=" + actual + ",inline=" + inline +
@@ -62,22 +62,30 @@ enum PreviewCopyDOM {
             initial.remove();
         }
     };
-    const fixtureMarkup = (html, {code, computed, inline, independent}) => {
-        if (computed.length !== 2 || inline.length !== 2 || independent.length !== 2 ||
-            !computed.every(value => value === "2")) return null;
+    const normalizeFixedFont = (html, code) => {
+        if (!code) return html;
         const styleStart = html.indexOf(' style="');
         const begin = styleStart + ' style="'.length;
         const end = html.indexOf('"', begin);
         if (styleStart < 0 || end < 0) return null;
-        let style = html.slice(begin, end);
-        if (code) {
-            const declaration = /(^|; )font-family: ((?:&quot;|&#39;|[^;])+);/.exec(style);
-            if (!declaration ||
-                !sameCodeFamily(declaration[2].replaceAll("&quot;", '"').replaceAll("&#39;", "'"))) return null;
-            const canonical = declaration[1] + "font-family: " + fixedCodeFamily + ";";
-            style = style.slice(0, declaration.index) + canonical + style.slice(declaration.index + declaration[0].length);
-        }
-        if (inline.every(value => value === "2")) return html.slice(0, begin) + style + html.slice(end);
+        const style = html.slice(begin, end);
+        const declaration = /(^|; )font-family: ((?:&quot;|&#39;|[^;])+);/.exec(style);
+        if (!declaration ||
+            !sameCodeFamily(declaration[2].replaceAll("&quot;", '"').replaceAll("&#39;", "'"))) return null;
+        const canonical = declaration[1] + "font-family: " + fixedCodeFamily + ";";
+        return html.slice(0, begin + declaration.index) + canonical + html.slice(begin + declaration.index + declaration[0].length);
+    };
+    const fixtureMarkup = (html, {code, computed, inline, independent}) => {
+        if (computed.length !== 2 || inline.length !== 2 || independent.length !== 2 ||
+            !computed.every(value => value === "2")) return null;
+        const normalized = normalizeFixedFont(html, code);
+        if (normalized === null) return null;
+        const styleStart = normalized.indexOf(' style="');
+        const begin = styleStart + ' style="'.length;
+        const end = normalized.indexOf('"', begin);
+        if (styleStart < 0 || end < 0) return null;
+        let style = normalized.slice(begin, end);
+        if (inline.every(value => value === "2")) return normalized;
         // The two fixed defaults can be serialized as absent only if a
         // separate CSS declaration also refuses each known valid value.
         if (!inline.every(value => value === "") || !independent.every(value => value === "") ||
@@ -90,14 +98,146 @@ enum PreviewCopyDOM {
             if (parts.length !== 2) return null;
             style = parts[0] + before + " " + property + ": 2; " + after + parts[1];
         }
-        return html.slice(0, begin) + style + html.slice(end);
+        return normalized.slice(0, begin) + style + normalized.slice(end);
+    };
+    const fragmentValues = style => fragmentKeys.map(key => style.getPropertyValue(key));
+    const fragmentPriorities = style => fragmentKeys.map(key => style.getPropertyPriority(key));
+    const fragmentWrite = value => {
+        const style = document.createElement("span").style;
+        for (const key of fragmentKeys) style.setProperty(key, value);
+        return style;
+    };
+    const writtenFragments = (style, value) => fragmentValues(style).every(item => item === value) &&
+        fragmentPriorities(style).every(priority => priority === "") &&
+        fragmentKeys.every(key => Array.from(style).includes(key) === (value !== ""));
+    const fixedTwoText = "orphans: 2; widows: 2;";
+
+    // Sources are already pinned separately. Also inspect their raw declarations:
+    // an unsupported value may disappear when WebKit parses a declaration.
+    const cleanFragmentSource = source => {
+        const code = source.replace(/\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'/g, " ");
+        return !/[\\]|@import\b|(?:^|[^-\w])(?:all|orphans|widows)\s*:/i.test(code);
+    };
+
+    // Test-only guard on this document's sheet and rule objects. DOM mutations
+    // are observed separately. Forward CSSOM edits so tests can exercise drift.
+    const watchFixtureCSSOM = (sheets, owners, rules, changed) => {
+        const descriptorOf = (object, name) => {
+            let owner = object;
+            while (owner && !Object.hasOwn(owner, name)) owner = Object.getPrototypeOf(owner);
+            return owner && Object.getOwnPropertyDescriptor(owner, name);
+        };
+        const watchMethods = (object, names) => {
+            for (const name of names) {
+                const method = object?.[name];
+                if (typeof method === "function") Object.defineProperty(object, name, {
+                    value: function (...args) { changed(); return Reflect.apply(method, this, args); }
+                });
+            }
+        };
+        const watchSetters = (object, names) => {
+            for (const name of names) {
+                const descriptor = descriptorOf(object, name);
+                if (descriptor?.set) Object.defineProperty(object, name, {
+                    get: descriptor.get,
+                    set(value) { changed(); Reflect.apply(descriptor.set, this, [value]); }
+                });
+            }
+        };
+        const watchMedia = media => {
+            if (!media) return;
+            watchMethods(media, ["appendMedium", "deleteMedium"]);
+            watchSetters(media, ["mediaText"]);
+        };
+        const watchRule = rule => {
+            if (rule.style) {
+                const style = rule.style;
+                const declaration = new Proxy(style, {
+                    get(target, key) {
+                        const value = Reflect.get(target, key, target);
+                        if (typeof value !== "function") return value;
+                        return (...args) => {
+                            if (key === "setProperty" || key === "removeProperty") changed();
+                            return Reflect.apply(value, target, args);
+                        };
+                    },
+                    set(target, key, value) { changed(); return Reflect.set(target, key, value, target); },
+                    defineProperty(target, key, value) { changed(); return Reflect.defineProperty(target, key, value); },
+                    deleteProperty(target, key) { changed(); return Reflect.deleteProperty(target, key); }
+                });
+                Object.defineProperty(rule, "style", {
+                    get: () => declaration,
+                    set(value) { changed(); style.cssText = value; }
+                });
+            }
+            watchMethods(rule.styleMap, ["append", "clear", "delete", "set"]);
+            watchMethods(rule, ["insertRule", "deleteRule", "appendRule"]);
+            watchSetters(rule, ["selectorText", "conditionText", "keyText", "name", "cssText"]);
+            watchMedia(rule.media);
+            if (rule.cssRules) Array.from(rule.cssRules).forEach(watchRule);
+        };
+        for (const sheet of sheets) {
+            watchMethods(sheet, ["insertRule", "deleteRule", "addRule", "removeRule", "replace", "replaceSync"]);
+            watchSetters(sheet, ["disabled"]);
+            watchMedia(sheet.media);
+        }
+        owners.forEach(owner => watchSetters(owner, ["disabled"]));
+        const adoption = descriptorOf(document, "adoptedStyleSheets");
+        const adopted = document.adoptedStyleSheets;
+        const monitored = new Proxy(adopted, {
+            set(target, key, value) { changed(); return Reflect.set(target, key, value, target); },
+            defineProperty(target, key, value) { changed(); return Reflect.defineProperty(target, key, value); },
+            deleteProperty(target, key) { changed(); return Reflect.deleteProperty(target, key); }
+        });
+        Object.defineProperty(document, "adoptedStyleSheets", {
+            get() {
+                const sheets = Reflect.apply(adoption.get, this, []);
+                return sheets === adopted ? monitored : sheets;
+            },
+            set(value) { changed(); Reflect.apply(adoption.set, this, [value]); }
+        });
+        rules.flat().forEach(watchRule);
+    };
+    """#
+
+    static let fragmentationEnvironment = fixtureSerialization + "\n" + #"""
+    if (window !== top || document.readyState !== "complete" || document.styleSheets.length ||
+        document.adoptedStyleSheets.length || document.body.children.length) return null;
+    const empty = document.createElement("div");
+    const parent = document.createElement("div");
+    const explicitInitial = document.createElement("div");
+    for (const key of fragmentKeys) {
+        parent.style.setProperty(key, "2");
+        explicitInitial.style.setProperty(key, "initial", "important");
+    }
+    parent.append(explicitInitial);
+    document.body.append(empty, parent);
+    const two = fragmentWrite("2"), auto = fragmentWrite("auto");
+    const supported = fragmentKeys.map(key => CSS.supports(key, "2"));
+    const initial = fragmentValues(getComputedStyle(empty));
+    const reset = fragmentValues(getComputedStyle(explicitInitial));
+    return {
+        initial, reset,
+        initialShape: initial.map(fragmentValueShape).join(","),
+        resetShape: reset.map(fragmentValueShape).join(","),
+        resetWritten: fragmentValues(explicitInitial.style).every(value => value === "initial") &&
+            fragmentPriorities(explicitInitial.style).every(value => value === "important") &&
+            Array.from(explicitInitial.style).join(",") === fragmentKeys.join(",") &&
+            explicitInitial.style.cssText === "orphans: initial !important; widows: initial !important;",
+        parentIsTwo: fragmentValues(getComputedStyle(parent)).every(value => value === "2"),
+        twoFull: supported.every(Boolean) && writtenFragments(two, "2") && two.cssText === fixedTwoText,
+        twoAbsent: supported[0] === supported[1] && writtenFragments(two, "") && two.cssText === "",
+        autoAbsent: writtenFragments(auto, "") && auto.cssText === ""
     };
     """#
 
     static let probe = fixtureSerialization + "\n" + #"""
     const detailed = typeof diagnoseDetails === "boolean" && diagnoseDetails;
     const fixture = typeof offscreenFixture === "boolean" && offscreenFixture;
+    const mode = typeof binding === "string" ? binding : "audit";
+    const modelReference = fixture && typeof fixtureReference === "string" ? fixtureReference : null;
     const failure = (phase, predicate, detail) => {
+        if (fixture && mode === "check") window.__md2InvalidateFixtureProof?.();
         if (typeof diagnose !== "boolean" || !diagnose) return null;
         if (!detailed || !predicate) return { failure: phase };
         return detail ? { failure: phase, predicate, detail } : { failure: phase, predicate };
@@ -165,16 +305,34 @@ enum PreviewCopyDOM {
     if (passGJ === passJG) return failure("sheetOrder");
     const cssOrder = passGJ ? "gj" : "jg";
     const cssSources = passGJ ? gj : jg;
+    const fixtureRules = [];
     try {
-        for (let i = 0; i < cssSources.length; i++) {
+        const compareSheet = (sheet, source) => {
             // A disconnected parser uses the same engine but takes only the
             // predeclared origin text, never a live sheet or copied markup.
             const reference = new CSSStyleSheet();
-            reference.replaceSync(cssSources[i]);
-            const actual = sheets[i + 1].cssRules, expectedRules = reference.cssRules;
+            reference.replaceSync(source);
+            const actual = Array.from(sheet.cssRules), expectedRules = reference.cssRules;
             if (actual.length !== expectedRules.length ||
-                Array.from(actual).some((rule, n) => rule.cssText !== expectedRules[n].cssText))
-                return failure("sheetRules");
+                actual.some((rule, n) => rule.cssText !== expectedRules[n].cssText)) return false;
+            if (fixture) fixtureRules.push(actual);
+            return true;
+        };
+        for (let i = 0; i < cssSources.length; i++) {
+            if (!compareSheet(sheets[i + 1], cssSources[i])) return failure("sheetRules");
+        }
+        if (fixture) {
+            if (typeof fixtureAssetCSS !== "string" || !fixtureAssetCSS ||
+                ![fixtureAssetCSS, ...cssSources].every(cleanFragmentSource) ||
+                ["crossorigin", "integrity", "title"].some(name => owners[0].hasAttribute(name)))
+                return failure("sheetRules", "fragmentationSource");
+            // The only external sheet is loaded through BundledWebAsset's
+            // exact content-addressed URL. Cross-origin CSSOM can be opaque.
+            try {
+                if (!compareSheet(sheets[0], fixtureAssetCSS)) return failure("sheetRules", "fragmentationAsset");
+            } catch (error) {
+                if (error.name !== "SecurityError") throw error;
+            }
         }
     } catch (_) { return failure("sheetRules"); }
     if (root.matches(".md2-line-numbers,.md2-col-resize-hovering,.md2-col-resizing") ||
@@ -254,42 +412,66 @@ enum PreviewCopyDOM {
         if (last.top !== lines.at(-1).top) return failure("wrap", "lastSelectionLine");
         if (first.top >= last.top) return failure("wrap", "endpointLineOrder");
     }
-    const out = document.createElement(isLink ? "a" : "span");
     if (isLink) {
-        out.setAttribute("href", target.href);
-        out.style.cssText = authorLink.cssText;
         const mismatch = keys.findIndex(key => tc.getPropertyValue(key) !== pc.getPropertyValue(key));
         if (mismatch >= 0) return failure("linkComputed", keys[mismatch]);
-    } else {
-        out.style.setProperty("caret-color", tc.caretColor);
-        out.style.setProperty("color", tc.color);
     }
     const computed = isLink ? pc : tc;
-    for (const key of keys) out.style.setProperty(key, computed.getPropertyValue(key));
-    out.style.setProperty("background-color", isCode ? tc.backgroundColor : bc.backgroundColor);
-    if (!isLink) {
-        out.style.setProperty("text-decoration", "none");
-        out.style.setProperty("display", "inline", "important");
-        out.style.setProperty("float", "none");
-    }
-    out.textContent = range.toString();
+    const makeOutput = (explicitTwo = false) => {
+        const element = document.createElement(isLink ? "a" : "span");
+        if (isLink) {
+            element.setAttribute("href", target.href);
+            element.style.cssText = authorLink.cssText;
+        } else {
+            element.style.setProperty("caret-color", tc.caretColor);
+            element.style.setProperty("color", tc.color);
+        }
+        for (const key of keys)
+            element.style.setProperty(key, explicitTwo && fragmentKeys.includes(key) ? "2" : computed.getPropertyValue(key));
+        element.style.setProperty("background-color", isCode ? tc.backgroundColor : bc.backgroundColor);
+        if (!isLink) {
+            element.style.setProperty("text-decoration", "none");
+            element.style.setProperty("display", "inline", "important");
+            element.style.setProperty("float", "none");
+        }
+        element.textContent = range.toString();
+        return element;
+    };
+    const out = makeOutput();
     let modelHTML = out.outerHTML;
+    let controlHTML;
+    const ancestors = [];
     if (fixture) {
-        const computedCounts = fragmentKeys.map(key => computed.getPropertyValue(key));
+        const computedCounts = fragmentValues(computed);
         const fragmentDetail = () => detailed ? fragmentationEvidence(computedCounts, out.style) : undefined;
-        if (!computedCounts.every(value => value === "2"))
+        if (!["two", "omittedTwo", "auto"].includes(modelReference))
+            return failure("computed", "fragmentationEnvironment", fragmentDetail());
+        const initial = modelReference === "auto" ? "auto" : "2";
+        for (let node = target; node; node = node.parentElement) ancestors.push(node);
+        if (!ancestors.includes(main) || !ancestors.includes(body) || ancestors.at(-1) !== root ||
+            ancestors.some(node => !cleanFragmentSource(node.getAttribute("style") ?? "")))
+            return failure("computed", "fragmentationSource", fragmentDetail());
+        if (ancestors.some(node => !fragmentValues(getComputedStyle(node)).every(value => value === initial)))
             return failure("computed", "fragmentationDefaults", fragmentDetail());
-        const reference = document.createElement("span").style;
-        fragmentKeys.forEach(key => reference.setProperty(key, "2"));
-        modelHTML = fixtureMarkup(modelHTML, {
-            code: isCode,
-            computed: computedCounts,
-            inline: fragmentKeys.map(key => out.style.getPropertyValue(key)),
-            independent: fragmentKeys.map(key => reference.getPropertyValue(key))
-        });
+        const two = fragmentWrite("2");
+        const written = modelReference === "two" ? "2" : "";
+        const independent = modelReference === "omittedTwo" ? "" : "2";
+        if (!writtenFragments(out.style, written) || !writtenFragments(two, independent) ||
+            two.cssText !== (independent === "2" ? fixedTwoText : ""))
+            return failure("html", "fixtureSerialization", fragmentDetail());
+        if (modelReference === "auto") {
+            const control = makeOutput(true);
+            if (!writtenFragments(control.style, "2")) return failure("html", "fixtureControl", fragmentDetail());
+            modelHTML = normalizeFixedFont(modelHTML, isCode);
+            controlHTML = normalizeFixedFont(control.outerHTML, isCode);
+            if (controlHTML === null) return failure("html", "fixtureControl", fragmentDetail());
+        } else {
+            modelHTML = fixtureMarkup(modelHTML, {
+                code: isCode, computed: computedCounts, inline: fragmentValues(out.style), independent: fragmentValues(two)
+            });
+        }
         if (modelHTML === null) return failure("html", "fixtureSerialization", fragmentDetail());
     }
-    const mode = typeof binding === "string" ? binding : "audit";
     if (mode === "pin") {
         if (window.__md2HostStyleProof || saved.range !== range) return failure("sheetIdentity");
         let dirty = false;
@@ -299,33 +481,52 @@ enum PreviewCopyDOM {
         const altersLinkParagraph = entry => isLink &&
             (p.contains(entry.target) || (entry.type === "childList" &&
              [...entry.addedNodes, ...entry.removedNodes].some(node => node.contains(p))));
+        const altersAncestry = entry => fixture && (
+            (entry.type === "attributes" && ancestors.includes(entry.target)) ||
+            (entry.type === "childList" && [...entry.addedNodes, ...entry.removedNodes].some(
+                node => ancestors.some(ancestor => node === ancestor || node.contains(ancestor)))));
         const inspectMutations = records => {
             if (records.some(entry =>
+                altersAncestry(entry) ||
                 altersLinkParagraph(entry) ||
                 owners.some(node => node === entry.target || node.contains(entry.target)) ||
                 (entry.type === "childList" &&
                  [...entry.addedNodes, ...entry.removedNodes].some(establishesSheet))))
                 dirty = true;
         };
+        if (fixture) {
+            const invalidate = () => { dirty = true; };
+            try { watchFixtureCSSOM(sheets, owners, fixtureRules, invalidate); }
+            catch (_) { return failure("sheetIdentity", "fixtureCSSOMWatch"); }
+            window.__md2InvalidateFixtureProof = invalidate;
+        }
         const observer = new MutationObserver(inspectMutations);
         observer.observe(document.documentElement, {subtree: true, childList: true, attributes: true, characterData: true});
         const originalDocument = document;
-        window.__md2HostStyleProof = (doc, selectionRecord, selectedRange, current, nodes, order, sampleName, darkMode) => {
+        window.__md2HostStyleProof = (doc, selectionRecord, selectedRange, current, nodes, order, sampleName, darkMode,
+                                       reference, lineage) => {
             inspectMutations(observer.takeRecords());
             if (doc !== originalDocument || selectionRecord !== saved || selectedRange !== range || cssOrder !== order ||
                 sampleName !== sample || darkMode !== dark || current.length !== sheets.length ||
+                (fixture && (reference !== modelReference || lineage.length !== ancestors.length ||
+                    lineage.some((node, i) => node !== ancestors[i]))) ||
                 current.some((sheet, i) => sheet !== sheets[i] || nodes[i] !== owners[i]))
                 dirty = true;
             return !dirty;
         };
     } else if (mode === "check") {
         if (typeof window.__md2HostStyleProof !== "function" ||
-            window.__md2HostStyleProof(document, saved, range, sheets, owners, cssOrder, sample, dark) !== true)
+            window.__md2HostStyleProof(document, saved, range, sheets, owners, cssOrder, sample, dark,
+                                      modelReference, ancestors) !== true)
             return failure("sheetIdentity");
     } else if (mode !== "audit") {
         return failure("sheetIdentity");
     }
     const proof = { theme: dark ? "dark" : "light", h: modelHTML, order: cssOrder };
+    if (fixture) {
+        proof.fixtureReference = modelReference;
+        if (modelReference === "auto") proof.fixtureControl = controlHTML;
+    }
     if (detailed) {
         proof.computedEmpty = keys.filter(key => computed.getPropertyValue(key) === "").join(",");
         proof.styleEmpty = keys.filter(key => out.style.getPropertyValue(key) === "").join(",");

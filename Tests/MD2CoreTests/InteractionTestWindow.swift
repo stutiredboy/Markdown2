@@ -15,6 +15,65 @@ enum PreviewFindRanges {
     static let currentIndex = "\(all).findIndex(range => CSS.highlights.get('md2-find-current')?.has(range))"
 }
 
+enum PageWaitObservation {
+    case narrow(PreviewCopySample)
+    case footnoteBottom
+    case footnoteAbove
+
+    var label: String {
+        switch self {
+        case .narrow(let sample): "narrow-\(sample.rawValue)"
+        case .footnoteBottom: "footnoteBottom"
+        case .footnoteAbove: "footnoteAbove"
+        }
+    }
+
+    var fields: [(name: String, expression: String)] {
+        switch self {
+        case .narrow(let sample):
+            [
+                ("width420", "innerWidth === 420"),
+                ("bodyFont16", "!!document.body && getComputedStyle(document.body).fontSize === '16px'"),
+                ("targetExists", "!!document.querySelector('\(sample.selector)')"),
+                ("singleRange", "getSelection()?.rangeCount === 1"),
+                ("contextSaved", "!!window.__md2TestCopy")
+            ]
+        case .footnoteBottom, .footnoteAbove:
+            [
+                ("typeset", "!!document.querySelector('section.footnotes .katex')"),
+                ("nearBottom", "referenceBox !== undefined && referenceBox.bottom > innerHeight - 20"),
+                ("referenceVisible", "referenceBox !== undefined && referenceBox.top >= 0 && referenceBox.bottom <= innerHeight"),
+                ("scrolled", "scrollY > 0"),
+                ("tooltipExists", "!!tooltip"),
+                ("aboveReference", "!!tooltip && referenceBox !== undefined && tooltip.getBoundingClientRect().bottom < referenceBox.top")
+            ]
+        }
+    }
+
+    func script(predicate: String) -> String {
+        let expressions = fields.map { "\($0.name): (\($0.expression))" }.joined(separator: ",")
+        return """
+            (() => {
+                const matches = (\(predicate)) === true;
+                const ready = document.readyState;
+                try {
+                    const referenceBox = document.querySelector('sup.footnote-ref a')?.getBoundingClientRect();
+                    const tooltip = document.querySelector('body > .md2-footnote-tooltip');
+                    return {matches, ready, \(expressions)};
+                } catch (_) { return {matches, ready}; }
+            })()
+            """
+    }
+
+    func summary(_ values: [String: Any]) -> String {
+        let knownStates = ["loading", "interactive", "complete"]
+        let ready = (values["ready"] as? String).flatMap { knownStates.contains($0) ? $0 : nil }
+        return "subject=\(label) ready=\(ready ?? "unknown") " + fields.map { field in
+            "\(field.name)=\((values[field.name] as? Bool).map(String.init) ?? "unavailable")"
+        }.joined(separator: " ")
+    }
+}
+
 @MainActor
 final class InteractionTestWindow {
     let store: DocumentStore
@@ -106,25 +165,46 @@ final class InteractionTestWindow {
     func waitForPage(_ predicate: String, in web: WKWebView, context: String,
                      requireLoaded: Bool = true, requireKeyWindow: Bool = false,
                      supervisedCheck: (() throws -> Void)? = nil,
+                     observation: PageWaitObservation? = nil,
                      file: StaticString = #filePath, line: UInt = #line) throws {
         var satisfied = false
         var lastError: Error?
         var stopped: Error?
+        let observationScript = observation?.script(predicate: predicate)
+        var attempts = 0
+        var lastObservation = ""
         spin(until: {
             do { try supervisedCheck?() } catch { stopped = error; return true }
             if requireKeyWindow { deliverTrackWindowEvents() }
+            attempts += 1
             do {
-                let matches = try js(predicate, web) as? Bool == true
+                let result = try js(observationScript ?? predicate, web)
+                let values = result as? [String: Any]
+                let matches = observation == nil ? result as? Bool == true : values?["matches"] as? Bool == true
                 let loaded = (web.navigationDelegate as? MarkdownPreviewView.Coordinator)?.isLoaded == true
-                satisfied = matches && (!requireLoaded || (loaded && !web.isLoading))
-                    && (!requireKeyWindow || (web.window === window && window.isKeyWindow))
-            } catch { lastError = error }
+                let loading = web.isLoading
+                let sameWindow = web.window === window
+                let keyWindow = window.isKeyWindow
+                satisfied = matches && (!requireLoaded || (loaded && !loading))
+                    && (!requireKeyWindow || (sameWindow && keyWindow))
+                if let observation {
+                    lastObservation = "\(observation.summary(values ?? [:])) matches=\(matches) loaded=\(loaded) "
+                        + "loading=\(loading) sameWindow=\(sameWindow) keyWindow=\(keyWindow)"
+                }
+            } catch {
+                lastError = error
+                if let observation { lastObservation = "subject=\(observation.label) javascriptFailed=true" }
+            }
             return satisfied
         })
         if let stopped { throw stopped }
         try supervisedCheck?()
         guard !satisfied else { return }
         if supervisedCheck != nil { throw ClipboardFault.context }
+        if observation != nil {
+            _ = try XCTUnwrap(nil as Bool?, "MD2_GUI_WAIT attempts=\(attempts) \(lastObservation)", file: file, line: line)
+            return
+        }
         let page = try? js("""
             JSON.stringify({url:location.href,ready:document.readyState,
               text:document.querySelector('main')?.textContent.slice(0,600),
