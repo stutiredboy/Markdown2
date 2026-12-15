@@ -6,7 +6,6 @@ import MD2Core
 import Testing
 @testable import MD2App
 
-@MainActor
 struct SelfContainedHTMLExportTests {
     /// A 1×1 PNG, used as a real on-disk image to inline.
     private static let pngBase64 =
@@ -222,7 +221,7 @@ struct SelfContainedHTMLExportTests {
         #expect(output.unembeddedLocalImages == ["disguised.png", "innocent.png"])
     }
 
-    @Test func exportOfSymlinkToTextShowsNoticeWithoutLeakingTarget() async throws {
+    @Test @MainActor func exportOfSymlinkToTextShowsNoticeWithoutLeakingTarget() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let secret = Data("dummy-private-text-for-test".utf8)
@@ -285,7 +284,7 @@ struct SelfContainedHTMLExportTests {
         #expect(output.html.contains("data:image/svg+xml;base64,"))
     }
 
-    @Test func rasterMIMEComesFromContentAndCommonFormatsStillEmbed() throws {
+    @Test @MainActor func rasterMIMEComesFromContentAndCommonFormatsStillEmbed() throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2,
@@ -308,7 +307,7 @@ struct SelfContainedHTMLExportTests {
         #expect(renamed.html.contains("data:image/jpeg;base64,"))
     }
 
-    @Test func enforcesFileTotalBytesDimensionsPixelsAndFrameLimits() throws {
+    @Test @MainActor func enforcesFileTotalBytesDimensionsPixelsAndFrameLimits() throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2,
@@ -460,22 +459,50 @@ struct SelfContainedHTMLExportTests {
 
     // MARK: - DocumentStore.exportHTML integration
 
-    private func thirdPartyNotice(for group: String, in html: String) throws -> Substring {
+    private static func thirdPartyNotice(for group: String, in html: String) throws -> Substring {
         let start = try #require(html.range(of: "<!--\nThird-party notices (\(group))\n")).upperBound
         let end = try #require(html.range(of: "\n-->", range: start..<html.endIndex)).lowerBound
         return html[start..<end]
     }
 
+    private func inspectExportedHTML(at url: URL, _ inspect: @escaping @Sendable (String) throws -> Void) async throws {
+        // Keep full-file inspection off the document's actor. A structured
+        // child also keeps Swift Testing's context for assertions in inspect.
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try inspect(String(contentsOf: url, encoding: .utf8))
+            }
+            try await group.waitForAll()
+        }
+    }
+
+    @Test @MainActor func exportedHTMLInspectionRunsOffMainAndRejectsAMissingFile() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("export.html")
+        try "<p>Exported</p>".write(to: url, atomically: true, encoding: .utf8)
+        try await inspectExportedHTML(at: url) { html in
+            #expect(!Thread.isMainThread)
+            #expect(html == "<p>Exported</p>")
+        }
+        try FileManager.default.removeItem(at: url)
+        await #expect(throws: CocoaError.self) {
+            try await inspectExportedHTML(at: url) { _ in
+                Issue.record("Inspection must not run after a failed read")
+            }
+        }
+    }
+
     @Test func plainHTMLCarriesAttributionForTheEmbeddedMathAssets() throws {
         let html = MarkdownRenderer().render("# Plain").html
-        #expect(try thirdPartyNotice(for: "math", in: html).contains("KaTeX"))
+        #expect(try Self.thirdPartyNotice(for: "math", in: html).contains("KaTeX"))
         let includesDiagramNotice = html.contains("<!--\nThird-party notices (diagrams)\n")
         let includesMermaidNotice = html.contains("<!--\nThird-party notices (Mermaid)\n")
         #expect(!includesDiagramNotice)
         #expect(!includesMermaidNotice)
     }
 
-    @Test func exportHTMLWritesSelfContainedFileAndPreservesDocumentState() async throws {
+    @Test @MainActor func exportHTMLWritesSelfContainedFileAndPreservesDocumentState() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         try writePNG(named: "pic.png", into: dir)
@@ -512,28 +539,29 @@ struct SelfContainedHTMLExportTests {
         #expect(store.alert?.message == "notes.html was exported as offline HTML.")
         #expect(store.alert?.detail == "Images generated inside diagrams are not embedded in offline HTML. Unsupported resource styles may be omitted; ordinary vector geometry is retained.")
 
-        let exported = try String(contentsOf: destination, encoding: .utf8)
-        // Image inlined; no remaining relative reference.
-        #expect(exported.contains("data:image/png;base64,"))
-        #expect(!exported.contains(#"src="pic.png""#))
-        // Math and diagram engines are embedded (so it renders offline).
-        #expect(exported.contains("__md2RenderMath"))
-        #expect(exported.contains("__md2RenderDiagrams"))
-        #expect(!exported.contains("md2-app://"))
-        #expect(!exported.contains("<script src="))
-        let mathNotice = try thirdPartyNotice(for: "math", in: exported)
-        #expect(mathNotice.contains("KaTeX"))
-        #expect(mathNotice.contains("Martin Hensel"))
-        #expect(mathNotice.contains("Apache License"))
-        let diagramNotice = try thirdPartyNotice(for: "diagrams", in: exported)
-        #expect(diagramNotice.contains("Brampton"))
-        let mermaidNotice = try thirdPartyNotice(for: "Mermaid", in: exported)
-        #expect(mermaidNotice.contains("Mermaid"))
-        #expect(mermaidNotice.contains("DOMPurify"))
-        #expect(mermaidNotice.contains("Eclipse Public License"))
+        try await inspectExportedHTML(at: destination) { exported in
+            // Image inlined; no remaining relative reference.
+            #expect(exported.contains("data:image/png;base64,"))
+            #expect(!exported.contains(#"src="pic.png""#))
+            // Math and diagram engines are embedded (so it renders offline).
+            #expect(exported.contains("__md2RenderMath"))
+            #expect(exported.contains("__md2RenderDiagrams"))
+            #expect(!exported.contains("md2-app://"))
+            #expect(!exported.contains("<script src="))
+            let mathNotice = try Self.thirdPartyNotice(for: "math", in: exported)
+            #expect(mathNotice.contains("KaTeX"))
+            #expect(mathNotice.contains("Martin Hensel"))
+            #expect(mathNotice.contains("Apache License"))
+            let diagramNotice = try Self.thirdPartyNotice(for: "diagrams", in: exported)
+            #expect(diagramNotice.contains("Brampton"))
+            let mermaidNotice = try Self.thirdPartyNotice(for: "Mermaid", in: exported)
+            #expect(mermaidNotice.contains("Mermaid"))
+            #expect(mermaidNotice.contains("DOMPurify"))
+            #expect(mermaidNotice.contains("Eclipse Public License"))
+        }
     }
 
-    @Test func exportHTMLNamesRemoteAndMissingImagesAfterWritingTheFile() async throws {
+    @Test @MainActor func exportHTMLNamesRemoteAndMissingImagesAfterWritingTheFile() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let sourceURL = dir.appendingPathComponent("notes.md")
@@ -561,7 +589,7 @@ struct SelfContainedHTMLExportTests {
         #expect(alert.detail == expected)
     }
 
-    @Test func exportHTMLNoticeOmitsAGroupWithNoImages() async throws {
+    @Test @MainActor func exportHTMLNoticeOmitsAGroupWithNoImages() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let destination = dir.appendingPathComponent("remote.html")
@@ -578,7 +606,7 @@ struct SelfContainedHTMLExportTests {
         #expect(alert.detail == expected)
     }
 
-    @Test func exportHTMLShowsNoNoticeWhenEveryImageIsEmbedded() async throws {
+    @Test @MainActor func exportHTMLShowsNoNoticeWhenEveryImageIsEmbedded() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         try writePNG(named: "pic.png", into: dir)
@@ -602,7 +630,7 @@ struct SelfContainedHTMLExportTests {
     }
 
     @Test(arguments: ["# Plain", "# Plain\n\n$x^2$", "```text\n<div class=\"diagram diagram-mermaid diagram-pending\">A-->B</div>\n```"])
-    func exportHTMLShowsNoNoticeForADocumentWithNoImagesOrDiagrams(source: String) async throws {
+    @MainActor func exportHTMLShowsNoNoticeForADocumentWithNoImagesOrDiagrams(source: String) async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let destination = dir.appendingPathComponent("plain.html")
@@ -615,7 +643,7 @@ struct SelfContainedHTMLExportTests {
     }
 
     @Test(arguments: [false, true])
-    func exportHTMLExplainsDiagramBoundaryWithoutClaimingAnObservedOmission(chinese: Bool) async throws {
+    @MainActor func exportHTMLExplainsDiagramBoundaryWithoutClaimingAnObservedOmission(chinese: Bool) async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let destination = dir.appendingPathComponent("diagram.html")
@@ -633,15 +661,16 @@ struct SelfContainedHTMLExportTests {
             : "Images generated inside diagrams are not embedded in offline HTML. Unsupported resource styles may be omitted; ordinary vector geometry is retained."))
         // The worker detects a diagram, but does not claim to enumerate its future images.
         #expect(!alert.detail.contains("diagram.png"))
-        let exported = try String(contentsOf: destination, encoding: .utf8)
-        #expect(exported.contains("img-src data:;"))
-        #expect(!exported.contains("img-src data: http:"))
-        #expect(exported.contains("__md2RenderDiagrams"))
-        #expect(exported.contains("md2OfflineDiagram"))
-        #expect(!exported.contains("<img src='https://example.invalid/diagram.png'>"))
+        try await inspectExportedHTML(at: destination) { exported in
+            #expect(exported.contains("img-src data:;"))
+            #expect(!exported.contains("img-src data: http:"))
+            #expect(exported.contains("__md2RenderDiagrams"))
+            #expect(exported.contains("md2OfflineDiagram"))
+            #expect(!exported.contains("<img src='https://example.invalid/diagram.png'>"))
+        }
     }
 
-    @Test func exportHTMLAddsDiagramBoundaryToKnownImageOmissionsDespiteSessionGrant() async throws {
+    @Test @MainActor func exportHTMLAddsDiagramBoundaryToKnownImageOmissionsDespiteSessionGrant() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let destination = dir.appendingPathComponent("mixed.html")
@@ -651,12 +680,13 @@ struct SelfContainedHTMLExportTests {
         store.setRemoteImagesAllowed(true)
         await store.exportHTML()
 
-        let exported = try String(contentsOf: destination, encoding: .utf8)
-        #expect(exported.contains("img-src data:;"))
-        #expect(!exported.contains("img-src data: http:"))
-        #expect(exported.contains("md2-export-image-placeholder"))
-        #expect(exported.contains("Remote image omitted from offline HTML"))
-        #expect(!exported.contains(#"src="https://example.invalid/image.png""#))
+        try await inspectExportedHTML(at: destination) { exported in
+            #expect(exported.contains("img-src data:;"))
+            #expect(!exported.contains("img-src data: http:"))
+            #expect(exported.contains("md2-export-image-placeholder"))
+            #expect(exported.contains("Remote image omitted from offline HTML"))
+            #expect(!exported.contains(#"src="https://example.invalid/image.png""#))
+        }
         let alert = try #require(store.alert)
         #expect(alert.message == "mixed.html was exported as offline HTML with some images omitted.")
         #expect(alert.detail == """
@@ -667,7 +697,7 @@ struct SelfContainedHTMLExportTests {
         """)
     }
 
-    @Test func exportHTMLCapsEachGroupOfTheNotice() async throws {
+    @Test @MainActor func exportHTMLCapsEachGroupOfTheNotice() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let destination = dir.appendingPathComponent("many.html")
@@ -693,7 +723,7 @@ struct SelfContainedHTMLExportTests {
         #expect(alert.detail == expected)
     }
 
-    @Test func exportHTMLListsExactlyTheCapWithNoSummaryLine() async throws {
+    @Test @MainActor func exportHTMLListsExactlyTheCapWithNoSummaryLine() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let destination = dir.appendingPathComponent("five.html")
@@ -707,7 +737,7 @@ struct SelfContainedHTMLExportTests {
         #expect(!alert.detail.contains("more"))
     }
 
-    @Test func exportHTMLNoticeFollowsTheAppLanguage() async throws {
+    @Test @MainActor func exportHTMLNoticeFollowsTheAppLanguage() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let destination = dir.appendingPathComponent("notes.html")
@@ -727,7 +757,7 @@ struct SelfContainedHTMLExportTests {
         #expect(alert.detail.hasSuffix("以下本地图片无法嵌入，已替换为不可加载的占位提示：\nmissing.png"))
     }
 
-    @Test func exportHTMLFailureReportsTheFailureInsteadOfTheNotice() async throws {
+    @Test @MainActor func exportHTMLFailureReportsTheFailureInsteadOfTheNotice() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let destination = dir.appendingPathComponent("no-such-folder/notes.html")
@@ -742,7 +772,7 @@ struct SelfContainedHTMLExportTests {
         #expect(!FileManager.default.fileExists(atPath: destination.path))
     }
 
-    @Test func exportHTMLOnUntitledDocumentSucceedsWithoutInliningImages() async throws {
+    @Test @MainActor func exportHTMLOnUntitledDocumentSucceedsWithoutInliningImages() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let destination = dir.appendingPathComponent("untitled.html")

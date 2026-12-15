@@ -10,6 +10,7 @@ struct DeepEditorScrollTests {
     @Test func restoredWrappedPositionKeepsSelectionWithoutLayingOutTheTail() async throws {
         let fixture = try await EditorFixture.prepare()
         let original = try fixture.host(width: 640)
+        await Task.yield()
         fixture.layout.ensureLayout(for: fixture.container)
         let paragraph = MarkdownEditorView.Coordinator.characterRange(
             ofLine: 1_203, in: fixture.storage.string as NSString
@@ -22,6 +23,7 @@ struct DeepEditorScrollTests {
         let anchor = try #require(MarkdownEditorView.Coordinator.viewportAnchor(in: original.scrollView))
         let position = try #require(anchor.editorPosition)
         #expect(position.characterIndex > 50_000)
+        await Task.yield()
         let targetWidth: CGFloat = 470
         let target = try fixture.host(width: targetWidth)
         fixture.invalidateLayout()
@@ -38,6 +40,9 @@ struct DeepEditorScrollTests {
         #expect(fixture.layout.firstUnlaidCharacterIndex() < fixture.storage.length,
                 "the first paint with line numbers must not lay out the tail")
 
+        // The scoped paint has already been checked. The full-layout oracle
+        // is a separate operation and can start on a fresh main-actor turn.
+        await Task.yield()
         fixture.layout.ensureLayout(for: fixture.container)
         let exactY = fixture.rowTop(at: position.characterIndex) + CGFloat(position.verticalOffset)
         #expect(abs(restoredY - exactY) < 1)
@@ -56,12 +61,14 @@ struct DeepEditorScrollTests {
         #expect(fixture.layout.firstUnlaidCharacterIndex() < fixture.storage.length)
         let outlineY = host.scrollView.contentView.bounds.minY
 
+        await Task.yield()
         fixture.invalidateLayout()
         let followY = try #require(MarkdownEditorView.Coordinator.clipTargetY(
             forFractionalLine: Double(line) + 0.375, in: host.scrollView
         ))
         #expect(fixture.layout.firstUnlaidCharacterIndex() < fixture.storage.length)
 
+        await Task.yield()
         fixture.layout.ensureLayout(for: fixture.container)
         let glyphs = fixture.layout.glyphRange(
             forCharacterRange: NSRange(location: location, length: 0), actualCharacterRange: nil
@@ -70,6 +77,28 @@ struct DeepEditorScrollTests {
         #expect(abs(outlineY - exactOutlineY) < 1)
         let lineRect = try #require(MarkdownEditorView.Coordinator.lineBoundingRect(line: line, in: fixture.editor))
         #expect(abs(followY - (lineRect.minY + 0.375 * lineRect.height)) < 1)
+    }
+
+    @Test func rehostingRetainsStyledTextAndClearsTemporaryHighlights() async throws {
+        let fixture = try await EditorFixture.prepare(sectionCount: 2)
+        let original = try fixture.host(width: 640)
+        let range = (fixture.storage.string as NSString).range(of: "edits")
+        try #require(range.location != NSNotFound)
+        let font = try #require(fixture.storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont)
+        #expect(NSFontManager.shared.traits(of: font).contains(.boldFontMask))
+        let styled = NSAttributedString(attributedString: fixture.storage)
+        fixture.editor.setSelectedRange(range)
+        fixture.layout.addTemporaryAttribute(.backgroundColor, value: NSColor.yellow, forCharacterRange: range)
+        #expect(fixture.layout.temporaryAttribute(.backgroundColor, atCharacterIndex: range.location,
+                                                  effectiveRange: nil) != nil)
+
+        let target = try fixture.host(width: 470)
+        #expect(original.scrollView.documentView == nil)
+        #expect(target.scrollView.documentView === fixture.editor)
+        #expect(fixture.editor.selectedRange() == range)
+        #expect(fixture.storage.isEqual(to: styled))
+        #expect(fixture.layout.temporaryAttribute(.backgroundColor, atCharacterIndex: range.location,
+                                                  effectiveRange: nil) == nil)
     }
 
     @Test func aProvisionalClipViewCannotConsumeTheRestoredAnchor() async throws {
@@ -126,6 +155,7 @@ struct DeepEditorScrollTests {
         #expect(fixture.layout.firstUnlaidCharacterIndex() == fixture.storage.length)
         #expect(abs(host.scrollView.contentView.bounds.minY - fixture.exactBottom(in: host)) < 1)
 
+        await Task.yield()
         host.scrollView.setFrameSize(NSSize(width: 680, height: 420))
         host.scrollView.tile()
         fixture.invalidateLayout()
@@ -134,6 +164,7 @@ struct DeepEditorScrollTests {
         #expect(abs(host.scrollView.contentView.bounds.minY - 0.42 * fixture.exactBottom(in: host)) < 1)
         #expect(fixture.editor.selectedRange() == selection)
 
+        await Task.yield()
         #expect(fixture.session.resetText(to: "Short line\nLast line\n"))
         let selectionAfterShrink = fixture.editor.selectedRange()
         fixture.invalidateLayout()
@@ -168,6 +199,7 @@ private final class EditorFixture {
     let storage: NSTextStorage
     let view: MarkdownEditorView
     private let style: MarkdownStylePlan
+    private var hasAppliedStyle = false
 
     static func prepare(sectionCount: Int = 1_100) async throws -> EditorFixture {
         let style = await Task.detached {
@@ -198,9 +230,14 @@ private final class EditorFixture {
         if let clipView { scrollView.contentView = clipView }
         let coordinator = view.makeCoordinator()
         session.host(in: scrollView, coordinator: coordinator)
-        // Apply distinct glyph metrics for headers and inline emphasis, as a
-        // live editor does, before explicitly invalidating the layout cache.
-        MarkdownTextStyler.apply(style, range: NSRange(location: 0, length: storage.length), to: editor)
+        if hasAppliedStyle {
+            // Rehosting this unchanged text changes layout width, not glyph
+            // attributes. The retained storage still has its original style.
+            MarkdownTextStyler.synchronizeTypingAttributes(in: editor)
+        } else {
+            MarkdownTextStyler.apply(style, range: NSRange(location: 0, length: storage.length), to: editor)
+            hasAppliedStyle = true
+        }
         return (scrollView, coordinator)
     }
 
