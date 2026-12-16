@@ -7,6 +7,11 @@ final class NativeReadinessTests: XCTestCase {
         close.add(.dispatch, true)
         close.add(.menuClosed, false)
         XCTAssertEqual(close.firstFailure(requiring: [.dispatch, .menuClosed]), .menuClosed)
+        var query = NativeFindQuery<Int>()
+        XCTAssertEqual(query.sample([1], host: true, closed: false, pressed: true, matches: ==, focused: { _ in true }), .waiting)
+        XCTAssertEqual(query.sample([1], host: true, closed: true, pressed: true, matches: ==, focused: { _ in false }), .waiting)
+        XCTAssertEqual(query.sample([1], host: false, closed: true, pressed: true, matches: ==, focused: { _ in true }), .wrongHost)
+        XCTAssertEqual(query.sample([1], host: true, closed: true, pressed: false, matches: ==, focused: { _ in true }), .waiting)
         var preview = NativeReadiness(phase: .preview)
         preview.add(.dispatch, true)
         preview.add(.modeCommand, .unknown)
@@ -67,6 +72,20 @@ final class NativeReadinessTests: XCTestCase {
         XCTAssertEqual(deliveryFailed.press(ready, { .cannotComplete }), .cannotComplete)
         XCTAssertNil(deliveryFailed.press(ready, press))
         XCTAssertEqual(deliveryFailed.attempts, 1)
+
+        var query = NativeFindQuery<Int>()
+        var writes = 0
+        var presses = 0
+        for (fields, focused, expected): ([Int], Bool, NativeFindQuery<Int>.State) in [
+            ([1, 2], true, .duplicate), ([], false, .waiting), ([1], false, .waiting),
+            ([1], true, .ready), ([2], true, .replaced), ([], false, .replaced)
+        ] {
+            let state = query.sample(fields, host: true, closed: true, pressed: true, matches: ==, focused: { _ in focused })
+            if state == .ready { writes += 1; presses += 1 }
+            XCTAssertEqual(state, expected)
+        }
+        XCTAssertEqual(writes, 1)
+        XCTAssertEqual(presses, 1)
     }
 
     func testSheetReadinessNeverAccumulatesAcrossSamples() {

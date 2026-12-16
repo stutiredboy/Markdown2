@@ -9,6 +9,7 @@ struct NativeReadiness {
         case cancelPrompt, confirmPrompt, reloadPrompt
         case formulaBefore, formulaAfter, favoriteBefore, favoriteAfter
         case pasteSelection, pasteMenu, pasteResult
+        case findFocus, findPaste
     }
 
     enum Fact: String {
@@ -16,6 +17,7 @@ struct NativeReadiness {
         case focusedWindow, focusRead, focus, identity, modeCommand, menuClosed, menuItem, dispatch
         case sheet, cancel, confirm, cancelEnabled, confirmEnabled, sameSheet, keyboard, keyboardArgument, delivered
         case inputSource, selection, keyView, modifiers, sourceValue, notification
+        case query
     }
 
     enum Status: String {
@@ -48,6 +50,21 @@ struct NativeReadiness {
         let failure = firstFailure(requiring: required)?.rawValue ?? "none"
         let flags = facts.map { "\($0.0.rawValue)=\($0.1.rawValue)" }.joined(separator: " ")
         print("MD2_NATIVE phase=\(phase.rawValue) first=\(failure) \(flags)")
+    }
+}
+
+struct NativeFindQuery<Field> {
+    enum State: String { case waiting, ready, wrongHost, duplicate, replaced }
+    private(set) var field: Field?
+
+    mutating func sample(_ fields: [Field], host: Bool, closed: Bool, pressed: Bool,
+                         matches: (Field, Field) -> Bool, focused: (Field) -> Bool) -> State {
+        guard host else { return .wrongHost }
+        guard fields.count < 2 else { return .duplicate }
+        guard let current = fields.first else { return field == nil ? .waiting : .replaced }
+        if let field, !matches(field, current) { return .replaced }
+        field = current
+        return closed && pressed && focused(current) ? .ready : .waiting
     }
 }
 

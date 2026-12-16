@@ -45,6 +45,8 @@ final class NativeWritingPolishGUITests: XCTestCase {
                 try preview?.requireReady(.find)
                 try harness.enterQuery("needle")
                 let query = try XCTUnwrap(harness.queryField)
+                let findOwner = try XCTUnwrap(harness.findOwner(of: query))
+                let findRoot = try XCTUnwrap(harness.window.contentView)
                 let fields: [(NSTextField, String)]
                 if mode == .read {
                     let read = try XCTUnwrap(preview)
@@ -114,7 +116,8 @@ final class NativeWritingPolishGUITests: XCTestCase {
                     }
                 }
                 try preview?.requireReady(.find)
-                try harness.press(.closeFind)
+                try harness.closeNarrowFind(query: query, lastField: try XCTUnwrap(fields.last?.0), owner: findOwner,
+                                            root: findRoot, pane: pane, mode: mode, language: language)
             }
         }
     }

@@ -382,6 +382,64 @@ final class PreviewGUIDiagnosticTests: XCTestCase {
         XCTAssertNotEqual(original, page(replacedWindow, navigation))
         var ready = true
         XCTAssertFalse(PreviewInteraction.afterWindowEvents({ ready = false }, sample: { ready }))
+        XCTAssertTrue(NarrowFindClose.sameOwner(ObjectIdentifier(window),
+                                               [ObjectIdentifier(window), ObjectIdentifier(window)]))
+        XCTAssertFalse(NarrowFindClose.sameOwner(ObjectIdentifier(window),
+                                                [ObjectIdentifier(window), ObjectIdentifier(replacedWindow)]))
+        XCTAssertEqual(NarrowFindClose.removal(sourceVisible: true, originalAttached: false, allQueries: 0), .sourceVisible)
+        XCTAssertEqual(NarrowFindClose.removal(sourceVisible: false, originalAttached: true, allQueries: 0), .originalAttached)
+        // A hidden or rebuilt same-name field is included by the all-tree query.
+        XCTAssertEqual(NarrowFindClose.removal(sourceVisible: false, originalAttached: false, allQueries: 1), .remainingFields)
+        XCTAssertNil(NarrowFindClose.removal(sourceVisible: false, originalAttached: false, allQueries: 0))
+        XCTAssertNil(NarrowFindClose.removal(sourceVisible: nil, originalAttached: false, allQueries: 0))
+
+        func state(_ page: PreviewInteractionIdentity = original, key: PreviewMenuWindowState.Key = .original,
+                   active: Bool = true, hidden: Bool = false) -> PreviewMenuWindowState {
+            PreviewMenuWindowState(samePage: page == original, mounted: page.window == original.window,
+                                   active: active, visible: true, hidden: hidden, loaded: true, key: key)
+        }
+        var tracking = BoundPreviewMenu()
+        XCTAssertFalse(tracking.observe(state(), evaluation: .awaiting))
+        XCTAssertFalse(tracking.observe(state(key: .none), evaluation: .awaiting))
+        XCTAssertTrue(tracking.pendingKey)
+        XCTAssertFalse(tracking.observe(state(key: .none), evaluation: .pending))
+        XCTAssertTrue(tracking.bound)
+        XCTAssertTrue(tracking.sawUnboundKeyGap)
+        XCTAssertTrue(tracking.sawBoundKeyGap)
+        XCTAssertTrue(tracking.observe(state(key: .none), evaluation: .completed))
+        tracking.end()
+        XCTAssertFalse(tracking.restore(state(key: .none), expired: false))
+        XCTAssertTrue(tracking.restore(state(), expired: false))
+        XCTAssertNil(tracking.failure)
+
+        var unbound = BoundPreviewMenu()
+        XCTAssertFalse(unbound.observe(state(key: .none), evaluation: .awaiting))
+        XCTAssertFalse(unbound.observe(state(), evaluation: .awaiting))
+        XCTAssertEqual(unbound.failure, .unproved)
+        XCTAssertFalse(unbound.observe(state(), evaluation: .completed))
+        for (sample, result, error): (PreviewMenuWindowState, BoundPreviewMenu.Evaluation, BoundPreviewMenu.Failure) in [
+            (state(key: .none), .noMatch, .differentMenu),
+            (state(key: .none), .failed, .evaluation),
+            (state(page(window, replacedNavigation), key: .none), .completed, .page),
+            (state(page(replacedWindow, navigation), key: .none), .completed, .page),
+            (state(key: .other), .completed, .key),
+            (state(key: .none, active: false), .completed, .foreground),
+            (state(key: .none, hidden: true), .completed, .foreground)
+        ] {
+            var rejected = BoundPreviewMenu()
+            XCTAssertFalse(rejected.observe(sample, evaluation: result))
+            rejected.end()
+            XCTAssertFalse(rejected.restore(state(), expired: false))
+            XCTAssertEqual(rejected.failure, error)
+            XCTAssertEqual(rejected.failedWindow?.active, sample.active)
+            XCTAssertEqual(rejected.failedWindow?.key, sample.key)
+        }
+        var lostKey = BoundPreviewMenu()
+        XCTAssertTrue(lostKey.observe(state(key: .none), evaluation: .completed))
+        lostKey.end()
+        XCTAssertFalse(lostKey.restore(state(key: .none), expired: true))
+        XCTAssertEqual(lostKey.failure, .notRestored)
+        XCTAssertFalse(lostKey.restore(state(), expired: false))
     }
 
     @MainActor func testReviewedNativeInventoryHasExactWireBytesIndependentOfJSONFormatting() throws {

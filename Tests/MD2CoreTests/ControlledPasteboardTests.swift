@@ -103,6 +103,24 @@ final class ControlledPasteboardTests: XCTestCase {
         try scope.verifyTeardown()
         XCTAssertEqual(board.clears, 0)
         XCTAssertEqual(board.writes, 0)
+
+        enum FocusFailure: Error { case didNotFocus }
+        for drifted in [false, true] {
+            let original = example("initial")
+            let untouched = MemoryClipboard(original)
+            let scope = try ControlledPasteboard(board: untouched, initial: untouched.recipe(original))
+            XCTAssertThrowsError(try {
+                if drifted { untouched.generation += 1 }
+                do { throw FocusFailure.didNotFocus } catch {
+                    XCTAssertEqual(scope.recordFailure(), !drifted)
+                    throw error
+                }
+            }()) { XCTAssertEqual($0 as? FocusFailure, .didNotFocus) }
+            XCTAssertEqual(scope.cleanupFault, drifted ? .ownership : nil)
+            XCTAssertEqual(untouched.clears, 0)
+            XCTAssertEqual(untouched.writes, 0)
+            XCTAssertFalse(scope.didRestore)
+        }
     }
 
     @MainActor
@@ -279,7 +297,7 @@ final class ControlledPasteboardTests: XCTestCase {
             throw primary
         }) { XCTAssertEqual($0 as? BusinessError, primary) }
         let readsBeforeCleanup = board.captures
-        scope.recordFailure()
+        XCTAssertFalse(scope.recordFailure())
         XCTAssertEqual(scope.firstFault, .consumer)
         XCTAssertEqual(scope.cleanupFault, .cleanup)
         XCTAssertEqual(trace.map { $0.0 }, [.consumeAfter, .teardown])
