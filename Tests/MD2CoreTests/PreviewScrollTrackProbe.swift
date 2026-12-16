@@ -348,6 +348,15 @@ final class PreviewScrollTrackProbe {
         throw fail(.click, .trackUnproven)
     }
 
+    static func matchesHoverPosition(_ position: Double, expected: Double) -> Bool {
+        abs(position - expected) <= 1
+    }
+
+    static func witnessFailure(before: [String: Int]?, after: [String: Int]?) -> Cause? {
+        guard let before, let after else { return .trackUnproven }
+        return after == before ? nil : .bodyPointerDown
+    }
+
     private func waitForHover(initial: Geometry, expected: Double,
                               input: PreviewScrollTrackGroup.Input?) throws -> HoverEvidence {
         guard var hovered = try candidate(for: initial) else { throw fail(.hover, .hitChanged) }
@@ -382,12 +391,13 @@ final class PreviewScrollTrackProbe {
             let webAdvanced = sample.frames > latestWebFrame
             if webAdvanced { lastWebAdvanceAtDisplay = sample.display }
             latestWebFrame = sample.frames
-            self.hoverObservation = "routeMatches=true starts=\(starts) atExpectedPosition=\(abs(sample.geometry.y - expected) <= 1) "
+            let atExpectedPosition = Self.matchesHoverPosition(sample.geometry.y, expected: expected)
+            self.hoverObservation = "routeMatches=true starts=\(starts) atExpectedPosition=\(atExpectedPosition) "
                 + "nativeTrack=\(current.hasNativeTrack) nativeIncrementPage=\(current.part == .incrementPage) "
                 + "webAdvanced=\(webAdvanced) webFrames=\(sample.frames - beforeHover.frames) webStable=\(sample.stable) "
                 + "frameGeometryMatches=\(sample.frameGeometry == sample.geometry.dom) "
                 + "displaySinceWebAdvance=\(sample.display - lastWebAdvanceAtDisplay) displayStable=\(stability.comparisons)"
-            guard abs(sample.geometry.y - expected) <= 1 else { return false }
+            guard atExpectedPosition else { return false }
             if current.hasNativeTrack {
                 if current.part == .incrementPage { clock = .nativeScroller }
             } else if input != .stopped && input != .geometryChange,
@@ -588,11 +598,10 @@ final class PreviewScrollTrackProbe {
                 guard events.prefix(4).elementsEqual([1, 1, 1, 1]) else { return false }
             }
             if role == .witness {
-                guard let writes = proof["writes"] as? [String: Int],
-                      let oldWrites = baseline["writes"] as? [String: Int] else { throw self.fail(.click, .trackUnproven) }
-                if writes != oldWrites {
-                    self.clickObservation += " witnessUnchanged=false"
-                    throw self.fail(.click, .bodyPointerDown)
+                if let cause = Self.witnessFailure(before: baseline["writes"] as? [String: Int],
+                                                   after: proof["writes"] as? [String: Int]) {
+                    self.clickObservation += " witness=\(cause.rawValue)"
+                    throw self.fail(.click, cause)
                 }
             }
             if sample.display > lastTick { samples += 1; lastTick = sample.display }

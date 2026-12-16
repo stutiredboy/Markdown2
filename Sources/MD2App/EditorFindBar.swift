@@ -97,6 +97,7 @@ struct EditorFindBar: View {
                             .contentShape(Rectangle())
                     }
                     .accessibilityLabel(settings.text(.closeFind))
+                    .accessibilityIdentifier("findClose")
                     .help(settings.text(.closeFind))
                 }
                 if let findSession {

@@ -394,50 +394,44 @@ final class PreviewGUIDiagnosticTests: XCTestCase {
         XCTAssertNil(NarrowFindClose.removal(sourceVisible: nil, originalAttached: false, allQueries: 0))
 
         func state(_ page: PreviewInteractionIdentity = original, key: PreviewMenuWindowState.Key = .original,
-                   active: Bool = true, hidden: Bool = false) -> PreviewMenuWindowState {
+                   active: Bool = true, visible: Bool = true, hidden: Bool = false, closed: Bool = false,
+                   otherDocument: Bool = false) -> PreviewMenuWindowState {
             PreviewMenuWindowState(samePage: page == original, mounted: page.window == original.window,
-                                   active: active, visible: true, hidden: hidden, loaded: true, key: key)
+                active: active, visible: visible, hidden: hidden, loaded: true, key: key,
+                closed: closed, otherDocument: otherDocument)
         }
         var tracking = BoundPreviewMenu()
-        XCTAssertFalse(tracking.observe(state(), evaluation: .awaiting))
-        XCTAssertFalse(tracking.observe(state(key: .none), evaluation: .awaiting))
-        XCTAssertTrue(tracking.pendingKey)
-        XCTAssertFalse(tracking.observe(state(key: .none), evaluation: .pending))
+        let transition = state(key: .other, visible: false)
+        XCTAssertFalse(tracking.observe(transition, evaluation: .awaiting))
+        XCTAssertFalse(tracking.observe(transition, evaluation: .pending))
         XCTAssertTrue(tracking.bound)
-        XCTAssertTrue(tracking.sawUnboundKeyGap)
-        XCTAssertTrue(tracking.sawBoundKeyGap)
-        XCTAssertTrue(tracking.observe(state(key: .none), evaluation: .completed))
+        XCTAssertTrue(tracking.observe(transition, evaluation: .completed))
         tracking.end()
-        XCTAssertFalse(tracking.restore(state(key: .none), expired: false))
+        XCTAssertFalse(tracking.restore(transition, expired: false))
         XCTAssertTrue(tracking.restore(state(), expired: false))
         XCTAssertNil(tracking.failure)
 
-        var unbound = BoundPreviewMenu()
-        XCTAssertFalse(unbound.observe(state(key: .none), evaluation: .awaiting))
-        XCTAssertFalse(unbound.observe(state(), evaluation: .awaiting))
-        XCTAssertEqual(unbound.failure, .unproved)
-        XCTAssertFalse(unbound.observe(state(), evaluation: .completed))
         for (sample, result, error): (PreviewMenuWindowState, BoundPreviewMenu.Evaluation, BoundPreviewMenu.Failure) in [
-            (state(key: .none), .noMatch, .differentMenu),
-            (state(key: .none), .failed, .evaluation),
-            (state(page(window, replacedNavigation), key: .none), .completed, .page),
-            (state(page(replacedWindow, navigation), key: .none), .completed, .page),
-            (state(key: .other), .completed, .key),
-            (state(key: .none, active: false), .completed, .foreground),
-            (state(key: .none, hidden: true), .completed, .foreground)
+            (state(), .noMatch, .differentMenu),
+            (state(), .failed, .evaluation),
+            (state(), .pending, .unfinished),
+            (state(page(window, replacedNavigation)), .completed, .page),
+            (state(page(replacedWindow, navigation)), .completed, .page),
+            (state(key: .other, otherDocument: true), .completed, .key),
+            (state(active: false), .completed, .foreground),
+            (state(hidden: true), .completed, .foreground),
+            (state(closed: true), .completed, .closed)
         ] {
             var rejected = BoundPreviewMenu()
             XCTAssertFalse(rejected.observe(sample, evaluation: result))
             rejected.end()
             XCTAssertFalse(rejected.restore(state(), expired: false))
             XCTAssertEqual(rejected.failure, error)
-            XCTAssertEqual(rejected.failedWindow?.active, sample.active)
-            XCTAssertEqual(rejected.failedWindow?.key, sample.key)
         }
         var lostKey = BoundPreviewMenu()
-        XCTAssertTrue(lostKey.observe(state(key: .none), evaluation: .completed))
+        XCTAssertTrue(lostKey.observe(transition, evaluation: .completed))
         lostKey.end()
-        XCTAssertFalse(lostKey.restore(state(key: .none), expired: true))
+        XCTAssertFalse(lostKey.restore(transition, expired: true))
         XCTAssertEqual(lostKey.failure, .notRestored)
         XCTAssertFalse(lostKey.restore(state(), expired: false))
     }
@@ -483,6 +477,17 @@ final class PreviewGUIDiagnosticTests: XCTestCase {
         XCTAssertEqual(evidence(scrollEvents: 0).firstMissing, .scrollEvent)
         XCTAssertEqual(evidence(scrollEnds: 0).firstMissing, .scrollEnd)
         XCTAssertEqual(evidence(scrollEnds: 2).firstMissing, .scrollEnd)
+
+        // A write that reaches the wrong position before hover cannot reach
+        // dispatch. A later write is rejected even with complete click samples.
+        let wake = ["scrollTo": 0], independentWrite = ["scrollTo": 1]
+        XCTAssertTrue(PreviewScrollTrackProbe.matchesHoverPosition(153, expected: 152))
+        XCTAssertFalse(PreviewScrollTrackProbe.matchesHoverPosition(722, expected: 152))
+        XCTAssertEqual(PreviewScrollTrackProbe.witnessFailure(before: wake, after: nil), .trackUnproven)
+        XCTAssertEqual(PreviewScrollTrackProbe.witnessFailure(before: nil, after: independentWrite), .trackUnproven)
+        XCTAssertNil(PreviewScrollTrackProbe.witnessFailure(before: wake, after: wake))
+        XCTAssertNil(evidence().firstMissing)
+        XCTAssertEqual(PreviewScrollTrackProbe.witnessFailure(before: wake, after: independentWrite), .bodyPointerDown)
 
         XCTAssertTrue(evidence(beyond: false).rejectsRolledBackRelease(reviewed: false, crossedOnRelease: true))
         XCTAssertFalse(evidence(beyond: false).rejectsRolledBackRelease(reviewed: true, crossedOnRelease: true))

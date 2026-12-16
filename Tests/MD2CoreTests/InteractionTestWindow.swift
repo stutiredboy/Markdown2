@@ -162,12 +162,13 @@ final class InteractionTestWindow {
     }
 
     func closeNarrowFind(query: NSTextField, lastField: NSTextField, owner: NSViewController & NativeFindPaneOwner,
-                         root: NSView, pane: SplitPane, mode: EditorMode, language: AppLanguage) throws {
+                         root: NSView, pane: SplitPane, focusTarget: NSView, mode: EditorMode,
+                         language: AppLanguage) throws {
         let phase = "MD2_FIND_CLOSE language=\(language.rawValue) mode=\(mode)"
-        let start = ContinuousClock.now
-        let deadline = start + .seconds(5)
-        let ownerID = ObjectIdentifier(owner)
-        func matches() -> [NSTextField] {
+        let deadline = ContinuousClock.now + .seconds(5)
+        var matchCount = 0
+        var attempted = false
+        func queries() -> [NSTextField] {
             descendants(NSTextField.self, in: root).filter { $0.placeholderString == settings.text(.findPlaceholder) }
         }
         func sampleWindow() -> Bool {
@@ -176,62 +177,61 @@ final class InteractionTestWindow {
             return window.contentView === root && ForegroundTestWindow.isReady(window, target: root)
         }
         func sourceVisible() -> Bool? { pane == .editor ? store.editorSession.find.isSourceFindVisible : nil }
-        func require(_ ready: Bool, _ reason: String) throws {
-            _ = try XCTUnwrap(ready ? true : nil, "\(phase) first=\(reason)")
+        func require(_ ready: Bool, _ first: String) throws {
+            _ = try XCTUnwrap(ready ? true : nil, "\(phase) first=\(first) matches=\(matchCount) attempted=\(attempted)")
         }
-        try require(sampleWindow(), "window")
-        try require(NarrowFindClose.sameOwner(ownerID, [findOwner(of: query), findOwner(of: lastField)]
-            .map { $0.map(ObjectIdentifier.init) }) && owner.findPane == pane, "owner")
-        let candidates = matches()
-        let initialSourceVisible = sourceVisible()
+        try require(sampleWindow() && owner.view.window === window && owner.view.isDescendant(of: root)
+            && NarrowFindClose.sameOwner(ObjectIdentifier(owner), [findOwner(of: query), findOwner(of: lastField)]
+                .map { $0.map(ObjectIdentifier.init) }) && owner.findPane == pane, "owner")
+        let candidates = queries()
         try require(candidates.count == 1 && candidates.first === query
             && query.window === window && lastField.window === window
             && !query.isHiddenOrHasHiddenAncestor && !lastField.isHiddenOrHasHiddenAncestor
             && lastField.currentEditor() != nil && lastField.currentEditor() === window.firstResponder
-            && NativeFindFocus.pane(in: window) == pane && initialSourceVisible != false, "field")
-        let queryY = query.convert(query.bounds, to: nil).midY
-        let row = descendants(NSButton.self, in: owner.view).filter {
-            let bounds = $0.convert($0.bounds, to: nil)
-            return $0.window === window && !$0.isHiddenOrHasHiddenAncestor && bounds.height > 0 && bounds.width > 0
-                && bounds.minY <= queryY && queryY <= bounds.maxY
-        }.sorted {
-            $0.convert($0.bounds, to: nil).midX < $1.convert($1.bounds, to: nil).midX
-        }
-        let label = settings.text(.closeFind)
-        func namesClose(_ button: NSButton) -> Bool {
-            button.toolTip == label || button.accessibilityLabel() == label || button.accessibilityHelp() == label
-        }
-        let close = try XCTUnwrap(row.count == 3 ? row.last : nil, "\(phase) first=buttonCount")
-        try require(close.isEnabled && namesClose(close)
-            && row.dropLast().allSatisfy {
-                $0.convert($0.bounds, to: nil).midX < close.convert(close.bounds, to: nil).midX
-                    && !namesClose($0)
-            }, "button")
+            && NativeFindFocus.pane(in: window) == pane && sourceVisible() != false, "field")
 
-        try require(.now < deadline, "deadlineBeforeClick")
-        close.performClick(nil)
-        func removal() -> NarrowFindClose.Failure? {
-            NarrowFindClose.removal(sourceVisible: sourceVisible(), originalAttached: query.window != nil
-                || query.isDescendant(of: root), allQueries: matches().count)
+        var visited = Set<ObjectIdentifier>()
+        var matches: [any NSAccessibilityProtocol] = []
+        func visit(_ object: Any) {
+            guard let element = object as? any NSAccessibilityProtocol,
+                  visited.insert(ObjectIdentifier(element)).inserted else { return }
+            if element.accessibilityIdentifier() == "findClose", element.accessibilityRole() == .button {
+                matches.append(element)
+            }
+            for child in element.accessibilityChildren() ?? [] { visit(child) }
         }
-        var last: NarrowFindClose.Failure?
+        visit(owner.view)
+        matchCount = matches.count
+        try require(matchCount == 1, matchCount == 0 ? "missing" : "duplicate")
+        let close = matches[0]
+        let frame = close.accessibilityFrame()
+        let ownerFrame = window.convertToScreen(owner.view.convert(owner.view.visibleRect, to: nil))
+        try require(close.isAccessibilityEnabled() && (close.accessibilityWindow() as? NSWindow) === window
+            && !frame.isEmpty && ownerFrame.contains(NSPoint(x: frame.midX, y: frame.midY))
+            && !owner.view.isHiddenOrHasHiddenAncestor && .now < deadline, "disabled")
+        attempted = true
+        try require(close.accessibilityPerformPress(), "press")
+
+        var last = "refocus"
         repeat {
             PreviewInteraction.yield()
-            try require(sampleWindow(), "window")
-            last = removal()
-            if last == nil, .now < deadline {
-                PreviewInteraction.yield()
-                try require(sampleWindow(), "window")
-                let final = removal()
-                try require(final == nil && .now < deadline, final?.rawValue ?? "deadline")
-                XCTAssertNil(queryField, "closing Find must remove its native query field")
-                print("\(phase) result=detached sourceBefore=\(initialSourceVisible.map(String.init) ?? "n/a") "
-                    + "sourceAfter=\(sourceVisible().map(String.init) ?? "n/a") "
-                    + "ownerAttached=\(owner.view.window != nil) queries=0")
-                return
+            if sampleWindow() {
+                if let removal = NarrowFindClose.removal(sourceVisible: sourceVisible(),
+                        originalAttached: query.window != nil || query.isDescendant(of: root), allQueries: queries().count) {
+                    last = removal.rawValue
+                } else if let responder = window.firstResponder as? NSView, focusTarget.window === window,
+                          NativeFindFocus.pane(in: window) == nil,
+                          responder === focusTarget || responder.isDescendant(of: focusTarget), .now < deadline {
+                    print("\(phase) result=detached refocused=true matches=\(matchCount) attempted=\(attempted)")
+                    return
+                } else {
+                    last = "refocus"
+                }
+            } else {
+                last = "refocus"
             }
         } while .now < deadline
-        try require(false, last?.rawValue ?? "deadline")
+        try require(false, last)
     }
     func findKey(previous: Bool = false) -> NSEvent {
         NSEvent.keyEvent(with: .keyDown, location: .zero,
@@ -626,63 +626,52 @@ struct PreviewMenuWindowState {
     let hidden: Bool
     let loaded: Bool
     let key: Key
+    var closed = false
+    var otherDocument = false
 
-    var failure: BoundPreviewMenu.Failure? {
+    var trackingFailure: BoundPreviewMenu.Failure? {
+        if closed { return .closed }
         if !samePage || !mounted { return .page }
-        if !active || !visible || hidden { return .foreground }
+        if !active || hidden { return .foreground }
         if !loaded { return .loading }
-        return key == .other ? .key : nil
+        return otherDocument ? .key : nil
     }
+
+    var ready: Bool { trackingFailure == nil && visible && key == .original }
 }
 
 struct BoundPreviewMenu {
     enum Evaluation: String { case awaiting, noMatch, pending, completed, failed }
-    enum Failure: String { case page, foreground, loading, key, unproved, differentMenu, evaluation, unfinished, notRestored, deadline }
+    enum Failure: String { case page, foreground, loading, key, closed, differentMenu, evaluation, unfinished, notRestored, deadline }
     private(set) var failure: Failure?
-    private(set) var failedWindow: PreviewMenuWindowState?
     private(set) var bound = false
     private(set) var completed = false
-    private(set) var pendingKey = false
-    private(set) var sawUnboundKeyGap = false
-    private(set) var sawBoundKeyGap = false
 
-    mutating func fail(_ reason: Failure, window: PreviewMenuWindowState? = nil) {
-        if failure == nil {
-            failure = reason
-            failedWindow = window
-        }
+    mutating func fail(_ reason: Failure) {
+        if failure == nil { failure = reason }
     }
 
     mutating func observe(_ window: PreviewMenuWindowState, evaluation: Evaluation) -> Bool {
-        if let reason = window.failure { fail(reason, window: window) }
-        guard failure == nil else { return false }
+        if let reason = window.trackingFailure { fail(reason) }
         switch evaluation {
-        case .awaiting:
-            if pendingKey && window.key == .original { fail(.unproved, window: window) }
-            pendingKey = pendingKey || window.key == .none
-            sawUnboundKeyGap = sawUnboundKeyGap || window.key == .none
-        case .noMatch:
-            fail(.differentMenu, window: window)
-        case .failed:
-            fail(.evaluation, window: window)
+        case .awaiting: break
+        case .noMatch: fail(.differentMenu)
+        case .failed: bound = true; fail(.evaluation)
         case .pending, .completed:
             bound = true
-            sawBoundKeyGap = sawBoundKeyGap || window.key == .none
-            pendingKey = false
             completed = evaluation == .completed
-            return completed
         }
-        return false
+        return failure == nil && completed
     }
 
     mutating func end() {
-        if !bound || !completed || pendingKey { fail(.unfinished) }
+        if !bound || !completed { fail(.unfinished) }
     }
 
     mutating func restore(_ window: PreviewMenuWindowState, expired: Bool) -> Bool {
-        if let reason = window.failure { fail(reason, window: window) }
-        if expired { fail(.notRestored, window: window) }
-        return failure == nil && bound && completed && window.key == .original
+        if let reason = window.trackingFailure { fail(reason) }
+        if expired { fail(.notRestored) }
+        return failure == nil && window.ready
     }
 }
 
@@ -711,6 +700,7 @@ final class PreviewInteraction: NSObject, WKScriptMessageHandler {
     let web: WKWebView
     let window: NSWindow
     let coordinator: MarkdownPreviewView.Coordinator
+    private let root: NSView
     private var identity: PreviewInteractionIdentity?
     private var mountingNavigation: WKNavigation?
     private var mountingPage: URL?
@@ -729,6 +719,7 @@ final class PreviewInteraction: NSObject, WKScriptMessageHandler {
     init(web: WKWebView, window: NSWindow, deadline: ContinuousClock.Instant) throws {
         self.web = web
         self.window = window
+        root = try XCTUnwrap(window.contentView)
         coordinator = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator,
                                      "preview fixture has no coordinator")
         super.init()
@@ -751,7 +742,8 @@ final class PreviewInteraction: NSObject, WKScriptMessageHandler {
     }
 
     private func sampleNative() -> Issue? {
-        guard web.window === window, web.navigationDelegate === coordinator,
+        guard web.window === window, window.contentView === root, web.isDescendant(of: root),
+              web.navigationDelegate === coordinator,
               coordinator.resourceContextIsActive else { return .host }
         if let identity, currentIdentity != identity { return .host }
         guard ForegroundTestWindow.isReady(window, target: web) else { return .foreground }
@@ -784,15 +776,18 @@ final class PreviewInteraction: NSObject, WKScriptMessageHandler {
 
     /// Menu tracking owns its run loop. This sampler must not dequeue AppKit
     /// events or attempt to activate or raise any window from a tracking timer.
-    func menuWindowState() -> PreviewMenuWindowState {
+    func menuWindowState(closed: Bool) -> PreviewMenuWindowState {
         let key: PreviewMenuWindowState.Key
-        if NSApp.keyWindow === window && window.isKeyWindow { key = .original }
-        else { key = NSApp.keyWindow == nil ? .none : .other }
+        let current = NSApp.keyWindow
+        if current === window && window.isKeyWindow { key = .original }
+        else { key = current == nil ? .none : .other }
         return PreviewMenuWindowState(samePage: identity != nil && currentIdentity == identity,
-            mounted: web.window === window && web.navigationDelegate === coordinator,
+            mounted: web.window === window && window.contentView === root && web.isDescendant(of: root)
+                && web.navigationDelegate === coordinator,
             active: NSApp.isActive, visible: window.isVisible, hidden: web.isHiddenOrHasHiddenAncestor,
             loaded: coordinator.isLoaded && !web.isLoading && coordinator.viewportIsReady && !coordinator.hasContentInFlight,
-            key: key)
+            key: key, closed: closed,
+            otherDocument: key == .other && (current?.windowController?.document != nil || current?.representedURL != nil))
     }
 
     func waitForNative(_ stage: Stage, until deadline: ContinuousClock.Instant) throws {

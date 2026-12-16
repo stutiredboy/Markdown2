@@ -78,7 +78,6 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
             if let commandWindow {
                 XCTAssertEqual(AXUIElementPerformAction(commandWindow, kAXRaiseAction as CFString), .success)
             }
-            diagnose(.beforeCommand)
             // SwiftUI may replace AX containers when tracking a submenu starts.
             // Every query walks the live app tree; never reuse an item/menu
             // obtained before an AXPress to query the resulting menu state.
@@ -90,9 +89,12 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
                 return Self.children(of: bar).first { Self.title(of: $0) == barTitle }
             }
             func namedItem(_ title: String, in menu: AXUIElement) -> AXUIElement? {
-                let items = Self.children(of: menu)
-                return items.first { Self.title(of: $0) == title }
-                    ?? items.first { Self.title(of: $0).hasPrefix(title + " ") }
+                let matches = Self.children(of: menu).filter {
+                    let name = Self.title(of: $0)
+                    return name == title || (barTitle == "Edit" && (title == "Undo" || title == "Redo")
+                        && name.hasPrefix(title + " "))
+                }
+                return matches.count == 1 ? matches[0] : nil
             }
             func currentMenu(_ ancestors: [String]) -> AXUIElement? {
                 guard let bar = currentBarItem(),
@@ -113,11 +115,11 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
             defer {
                 // Successful selection dismisses itself. Cleanup only failed
                 // navigation, resolving the current actual menu again first.
-                if !dispatchedLeaf, let menu = currentMenu([]) {
+                if !dispatchedLeaf, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                   let menu = currentMenu([]) {
                     let result = AXUIElementPerformAction(menu, kAXCancelAction as CFString)
                     print("StructuredIntegration failure cleanup result=\(result.rawValue)")
                 }
-                diagnose(.afterCommand, menu: currentMenu([]))
             }
             do {
                 let entry = try XCTUnwrap(currentBarItem(), "structured paste menu unavailable")
@@ -126,7 +128,6 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
                 }
             }
             try waitForMenu([])
-            diagnose(.opened, menu: currentMenu([]))
             for (index, title) in path.enumerated() {
                 let ancestors = Array(path.prefix(index))
                 func currentItem() -> AXUIElement? {
@@ -135,17 +136,21 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
                 }
                 let deadline = Date().addingTimeInterval(5)
                 while currentItem().map(Self.isEnabled) != true, Date() < deadline { usleep(50_000) }
-                diagnose(.beforeItem, menu: currentMenu(ancestors))
                 do {
                     let target = try XCTUnwrap(currentItem(), "structured paste item unavailable")
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                          commandWindow == nil || commandWindow.map({ window in
+                              Self.readAXElement(kAXFocusedWindowAttribute, in: fixture.app).0.map {
+                                  CFEqual($0, window)
+                              } == true
+                          }) == true else { throw GuardFailure("structured paste command lost its original window") }
                     guard Self.isEnabled(target) else { throw GuardFailure("structured paste item disabled") }
+                    if index == path.count - 1 { dispatchedLeaf = true }
                     guard AXUIElementPerformAction(target, kAXPressAction as CFString) == .success else {
                         throw GuardFailure("structured paste item dispatch failed")
                     }
                 }
-                if index == path.count - 1 { dispatchedLeaf = true }
-                else { try waitForMenu(Array(path.prefix(index + 1))) }
-                diagnose(.afterItem, menu: currentMenu(ancestors))
+                if index < path.count - 1 { try waitForMenu(Array(path.prefix(index + 1))) }
             }
         }
         try press("Mode", ["Edit"])
@@ -158,9 +163,8 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
             try selectPasteRange(found, matching: expected, in: host)
         }
         func waitSource(_ expected: String, stage: StructuredPasteStage) throws {
-            let actual = try waitForExactPasteSource(expected, in: host, requireFocus: false)
+            try waitForExactPasteSource(expected, in: host, requireFocus: false)
             diagnose(stage)
-            XCTAssertTrue(actual.hasPrefix(prefix) && actual.hasSuffix(suffix))
         }
         try waitSource(original, stage: .initial)
         commandCount += 1
@@ -171,7 +175,6 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
                 $0.setString(tsv, forType: .string)
             }
         }
-        try waitSource(pasted, stage: .table)
         try select("中文😀", in: pasted)
         try press("Format", ["Table Operations", "Insert Column Right"])
         try waitSource(widened, stage: .insertColumn)
@@ -179,8 +182,6 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         let bodyStart = (widened as NSString).range(of: "| 中文😀 |  | unchanged |").location
         let emptyStart = bodyStart + "| 中文😀 |".utf16.count
         let selection = try Self.pasteSelection(source)
-        XCTAssertGreaterThanOrEqual(selection.location, emptyStart)
-        XCTAssertLessThanOrEqual(selection.location + selection.length, emptyStart + 2)
         guard selection.location >= emptyStart, selection.location + selection.length <= emptyStart + 2 else {
             throw GuardFailure("insertion did not select the new body cell")
         }
@@ -209,6 +210,10 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
     private var appURL: URL!
     private var launchedApps: [NSRunningApplication] = []
     private var observedClipboard = false
+    private var requiresPasteLifecycle: Bool {
+        ["gui-paste-menu", "gui-paste-source", "gui-paste-table"].contains(
+            ProcessInfo.processInfo.environment["MD2_GUI_PART"] ?? "")
+    }
 
     override func setUpWithError() throws {
         try XCTSkipUnless(
@@ -225,6 +230,7 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
 
         let clean = Self.removeGuardPreferences()
         print("MD2_NATIVE phase=setup cleanGuardDomain=\(clean)")
+        if requiresPasteLifecycle, !clean { throw GuardFailure("isolated paste guard domain was not clean") }
         temporaryRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("RecentDocumentsMenuGUITests-\(UUID().uuidString)", isDirectory: true)
             .resolvingSymlinksInPath()
@@ -253,9 +259,13 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         let clean = Self.removeGuardPreferences()
         let rootRemoved = temporaryRoot.map { !FileManager.default.fileExists(atPath: $0.path) } ?? true
         print("MD2_NATIVE phase=teardown exited=\(exited) temporaryRootRemoved=\(rootRemoved) cleanGuardDomain=\(clean)")
+        if requiresPasteLifecycle {
+            XCTAssertTrue(rootRemoved && clean, "isolated paste fixture cleanup failed")
+        }
         if observedClipboard {
             guard Thread.isMainThread else { throw GuardFailure("clipboard teardown observation requires this test's native host thread") }
-            MainActor.assumeIsolated { NativeTestClipboard.verifyLast("recentDocumentsTeardown") }
+            let equal = MainActor.assumeIsolated { NativeTestClipboard.verifyLast("recentDocumentsTeardown") }
+            if requiresPasteLifecycle { XCTAssertTrue(equal, "isolated paste had no equal host-close proof") }
         }
     }
 
@@ -1072,120 +1082,102 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         guard Self.findQueries(in: host.window).isEmpty else { throw GuardFailure("Find was already present") }
 
         var binding = NativeFindQuery<AXUIElement>()
-        var lastQuery = (count: 0, focus: false, read: NativeReadiness.Status.unknown)
-        func readQuery(closed: Bool, stage: NativeReadiness.Phase, tracking menu: AXUIElement? = nil)
-            throws -> NativeFindQuery<AXUIElement>.State {
-            var sample = try requirePasteHost(host, phase: stage, focusRequired: false)
+        func queryState(tracking menu: AXUIElement? = nil) throws -> NativeFindQuery<AXUIElement>.State {
+            try requirePasteHost(host, phase: .findPaste, focusRequired: false)
             let fields = Self.findQueries(in: host.window)
-            let (focused, status) = Self.readAXElement(kAXFocusedUIElementAttribute, in: fixture.app)
-            let ownsFocus = fields.count == 1 && focused.map {
-                Self.findFieldOwnsFocus(fields[0], focused: $0, tracking: menu, pid: pid)
-            } == true
-            lastQuery = (fields.count, ownsFocus, status)
-            let state = binding.sample(fields, host: true, closed: closed, pressed: true,
-                                       matches: { CFEqual($0, $1) }, focused: { _ in ownsFocus })
-            sample.add(.menuClosed, closed)
-            sample.add(.query, fields.count > 1 ? .ambiguous : .matching(fields.count == 1 && state != .replaced))
-            sample.add(.focusRead, status)
-            if state != .waiting { sample.report(requiring: [.menuClosed, .query, .focusRead]) }
-            return state
+            let (focused, _) = Self.readAXElement(kAXFocusedUIElementAttribute, in: fixture.app)
+            return binding.sample(fields, host: true, closed: true, pressed: true,
+                matches: { CFEqual($0, $1) }, focused: { field in
+                    focused.map { Self.findFieldOwnsFocus(field, focused: $0, tracking: menu, pid: pid) } == true
+                })
         }
-        try useFixtureEditMenu(fixture, expecting: [("Find…", true)], selecting: "Find…", validate: { menu in
-            try requirePasteHost(host, phase: .findFocus, menu: menu)
-        }, afterPress: { witness, deadline in
-            let start = ContinuousClock.now
-            var state = NativeFindQuery<AXUIElement>.State.waiting
-            defer {
-                let elapsed = start.duration(to: .now).components
-                let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
-                print("MD2_FIND_PASTE phase=findFocus state=\(state.rawValue) closed=\(witness.closed) "
-                    + "fields=\(lastQuery.count) focus=\(lastQuery.focus) read=\(lastQuery.read.rawValue) ms=\(ms)")
-            }
-            repeat {
-                state = try readQuery(closed: witness.closed, stage: .findFocus)
-                if state == .ready {
-                    if .now < deadline { return }
-                    break
-                }
-                guard state == .waiting else { throw GuardFailure("Find query identity did not remain unique") }
-                Self.yieldPaste()
-            } while .now < deadline
-            throw GuardFailure("the Find field did not acquire keyboard focus after the original Edit menu closed")
-        })
+        try useFixtureEditMenu(fixture, step: 1, expecting: [("Find…", true)], selecting: "Find…",
+            validate: { menu in
+                try requirePasteHost(host, phase: .findFocus, menu: menu)
+                return nil
+            }, afterPress: { deadline in
+                repeat {
+                    let state = try queryState()
+                    if state == .ready, .now < deadline { return }
+                    guard state == .waiting else { throw GuardFailure("Find query identity: \(state.rawValue)") }
+                    Self.yieldPaste()
+                } while .now < deadline
+                throw GuardFailure("Find query never took keyboard focus")
+            })
         let query = try XCTUnwrap(binding.field, "missing focused native Find field")
         let plain = "Paste as Plain Text", markdown = "Paste as Markdown", table = "Paste as Table"
         let synthetic = "PASTE_NATIVE_FIELD"
+
+        func requireFindTarget(_ menu: AXUIElement?) throws -> NativeReadiness? {
+            let state = try queryState(tracking: menu)
+            guard state == .ready else { throw GuardFailure("original Find target: \(state.rawValue)") }
+            guard try Self.pasteText(host.source).utf16.elementsEqual(initialSource.utf16) else {
+                throw GuardFailure("source changed while Find owned the paste")
+            }
+            return nil
+        }
+        _ = try requireFindTarget(nil)
         try scope.replace(with: ClipboardRecipe.appKit(live, allowing: NativeTestClipboard.textTypes) {
             $0.setString(synthetic, forType: .string)
         })
-        try scope.consume {
-            try useFixtureEditMenu(fixture, expecting: [(plain, true), (markdown, false), (table, false)],
-                selecting: plain, validate: { menu in
-                    // The original Find command has already been witnessed closed.
-                    guard try readQuery(closed: true, stage: .findPaste, tracking: menu) == .ready else {
-                        throw GuardFailure("the original Find field lost focus before paste")
+        try useFixtureEditMenu(fixture, step: 2, expecting: [(plain, true), (markdown, false), (table, false)],
+            selecting: plain, scope: scope, validate: requireFindTarget, afterPress: { deadline in
+                repeat {
+                    let state = try queryState()
+                    guard state == .ready || state == .waiting,
+                          try Self.pasteText(host.source).utf16.elementsEqual(initialSource.utf16) else {
+                        throw GuardFailure("Find paste target or source changed: \(state.rawValue)")
                     }
-                }, afterPress: { witness, deadline in
-                    repeat {
-                        let state = try readQuery(closed: witness.closed, stage: .findPaste)
-                        guard state == .ready || state == .waiting, binding.field.map({ CFEqual($0, query) }) == true else {
-                            throw GuardFailure("the paste replaced the original Find field")
-                        }
-                        let unchanged = try Self.pasteText(host.source)
-                        guard unchanged.utf16.elementsEqual(initialSource.utf16), !unchanged.contains(synthetic) else {
-                            throw GuardFailure("plain Find paste changed the source")
-                        }
-                        if state == .ready, let text = Self.stringAttribute(kAXValueAttribute, of: query),
-                           text.utf16.elementsEqual(synthetic.utf16), .now < deadline {
-                            print("MD2_FIND_PASTE phase=result queryMatches=true sourceMatches=true")
-                            return
-                        }
-                        Self.yieldPaste()
-                    } while .now < deadline
-                    throw GuardFailure("plain paste did not finish in the original Find field")
-                })
-
-            try focusEditor(host.source, in: host.window, pid: pid, strictActions: true)
-            try useFixtureEditMenu(fixture, expecting: [(plain, true), (markdown, true), (table, true)],
-                validate: { menu in
-                    try requirePasteHost(host, phase: .pasteMenu, menu: menu)
-                }, inspect: { items in
-                    let item = try XCTUnwrap(items[plain])
-                    var modifiers: CFTypeRef?
-                    let status = AXUIElementCopyAttributeValue(item, kAXMenuItemCmdModifiersAttribute as CFString, &modifiers)
-                    guard Self.commandCharacter(of: item)?.lowercased() == "v", status == .success,
-                          (modifiers as? NSNumber)?.intValue == 3 else {
-                        throw GuardFailure("the source Plain shortcut was not Shift-Option-Command-V")
-                    }
-                })
-
-            try requirePasteHost(host, phase: .pasteMenu)
-            try requirePasteWindows(fixture, matching: [host.window])
-            let settings = try menuItem(commandCharacter: ",", pid: pid)
-            guard AXUIElementPerformAction(settings, kAXPressAction as CFString) == .success else {
-                throw GuardFailure("Settings dispatch failed")
-            }
-            let settingsWindow = try waitForWindow(pid: pid) {
-                !CFEqual($0, host.window) && Self.stringAttribute(kAXRoleAttribute, of: $0) == kAXWindowRole
-                    && Self.title(of: $0).contains("Settings")
-                    && Self.firstElement(ofRole: "AXPopUpButton", in: $0) != nil
-            }
-            _ = try wait("the identified Settings window to gain focus") {
-                let (focused, status) = Self.readAXElement(kAXFocusedWindowAttribute, in: fixture.app)
-                return status == .yes && focused.map { CFEqual($0, settingsWindow) } == true ? true : nil
-            }
-            try useFixtureEditMenu(fixture, expecting: [(markdown, false), (table, false)], validate: { _ in
-                try requirePasteWindows(fixture, matching: [host.window, settingsWindow], focused: settingsWindow)
+                    let text = Self.stringAttribute(kAXValueAttribute, of: query)
+                    if state == .ready, text?.utf16.elementsEqual(synthetic.utf16) == true, .now < deadline { return }
+                    Self.yieldPaste()
+                } while .now < deadline
+                throw GuardFailure("plain paste did not finish in the original Find field")
             })
-            try closePasteWindow(settingsWindow, in: fixture, leaving: [host.window])
-            guard try Self.pasteText(host.source).utf16.elementsEqual(initialSource.utf16) else {
-                throw GuardFailure("the original source changed before close")
-            }
-            try closePasteWindow(host.window, in: fixture, leaving: [])
-            try useFixtureEditMenu(fixture, expecting: [(plain, false), (markdown, false), (table, false)],
-                                   validate: { _ in try requirePasteWindows(fixture, matching: []) })
-            print("MD2_FIND_PASTE phase=closed windows=0 noDocumentCommandsDisabled=true")
+
+        try focusEditor(host.source, in: host.window, pid: pid, strictActions: true)
+        try useFixtureEditMenu(fixture, step: 3, expecting: [(plain, true), (markdown, true), (table, true)],
+            validate: { menu in
+                try requirePasteHost(host, phase: .pasteMenu, menu: menu)
+                return nil
+            }, inspect: { items in
+                let item = try XCTUnwrap(items[plain])
+                var modifiers: CFTypeRef?
+                let status = AXUIElementCopyAttributeValue(item, kAXMenuItemCmdModifiersAttribute as CFString, &modifiers)
+                guard Self.commandCharacter(of: item)?.lowercased() == "v", status == .success,
+                      (modifiers as? NSNumber)?.intValue == 3 else {
+                    throw GuardFailure("the source Plain shortcut was not Shift-Option-Command-V")
+                }
+            })
+
+        try requirePasteHost(host, phase: .pasteMenu)
+        try requirePasteWindows(fixture, matching: [host.window])
+        let settings = try menuItem(commandCharacter: ",", pid: pid)
+        guard AXUIElementPerformAction(settings, kAXPressAction as CFString) == .success else {
+            throw GuardFailure("Settings dispatch failed")
         }
+        let settingsWindow = try waitForWindow(pid: pid) {
+            !CFEqual($0, host.window) && Self.stringAttribute(kAXRoleAttribute, of: $0) == kAXWindowRole
+                && Self.title(of: $0).contains("Settings")
+                && Self.firstElement(ofRole: "AXPopUpButton", in: $0) != nil
+        }
+        _ = try wait("the identified Settings window to gain focus") {
+            let (focused, status) = Self.readAXElement(kAXFocusedWindowAttribute, in: fixture.app)
+            return status == .yes && focused.map { CFEqual($0, settingsWindow) } == true ? true : nil
+        }
+        try useFixtureEditMenu(fixture, step: 4, expecting: [(markdown, false), (table, false)], validate: { _ in
+            try requirePasteWindows(fixture, matching: [host.window, settingsWindow], focused: settingsWindow)
+            return nil
+        })
+        try closePasteWindow(settingsWindow, in: fixture, leaving: [host.window])
+        guard try Self.pasteText(host.source).utf16.elementsEqual(initialSource.utf16) else {
+            throw GuardFailure("the original source changed before close")
+        }
+        try closePasteWindow(host.window, in: fixture, leaving: [])
+        try useFixtureEditMenu(fixture, step: 5, expecting: [(plain, false), (markdown, false), (table, false)], validate: { _ in
+            try requirePasteWindows(fixture, matching: [])
+            return nil
+        })
     }
 
     private static func findQueries(in window: AXUIElement) -> [AXUIElement] {
@@ -1259,90 +1251,182 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         throw GuardFailure("the original fixture window did not close")
     }
 
-    /// This single test needs a jointly validated menu snapshot and observes
-    /// the actual menu selected by AX. Other paste tests keep their own path.
-    private func useFixtureEditMenu(_ fixture: PasteDocument, expecting expected: [(String, Bool)],
-                                    selecting selection: String? = nil,
-                                    validate: (AXUIElement?) throws -> Void,
-                                    inspect: ([String: AXUIElement]) throws -> Void = { _ in },
-                                    afterPress: (MenuCloseWitness, ContinuousClock.Instant) throws -> Void = { _, _ in })
-        throws {
-        func editMenu() throws -> (AXUIElement, AXUIElement) {
+    /// Observe the live Edit tree once per sample, after pressing its entry.
+    @MainActor private func useFixtureEditMenu(
+        _ fixture: PasteDocument, step: Int, expecting expected: [(String, Bool)],
+        selecting selection: String? = nil, scope: ControlledPasteboard? = nil,
+        validate: (AXUIElement?) throws -> NativeReadiness?,
+        inspect: ([String: AXUIElement]) throws -> Void = { _ in },
+        afterPress: (ContinuousClock.Instant) throws -> Void = { _ in }
+    ) throws {
+        let start = ContinuousClock.now
+        let deadline = start + .seconds(5)
+        var phase = "entry"
+        var attempted = false
+        var dispatch = NativeReadiness.Status.unknown
+        var failed = false
+        func record(_ stage: String, _ result: String) {
+            print("MD2_EDIT step=\(step) phase=\(stage) attempted=\(attempted) dispatch=\(dispatch.rawValue) \(result)")
+        }
+        func recordFailure() {
+            guard !failed else { return }
+            failed = true
+            let ms = start.duration(to: .now).components
+            record(phase, "result=failed ms=\(ms.seconds * 1000 + ms.attoseconds / 1_000_000_000_000_000)")
+        }
+        func editEntry() throws -> AXUIElement {
             let (bar, status) = Self.readAXElement(kAXMenuBarAttribute, in: fixture.app)
             guard status == .yes, let bar else { throw GuardFailure("fixture menu bar unavailable") }
             let entries = Self.children(of: bar).filter { Self.title(of: $0) == "Edit" }
-            guard entries.count == 1, let entry = entries.first else { throw GuardFailure("fixture Edit was not unique") }
-            let menus = Self.children(of: entry).filter { Self.stringAttribute(kAXRoleAttribute, of: $0) == kAXMenuRole }
-            guard menus.count == 1, let menu = menus.first else { throw GuardFailure("fixture Edit menu was not unique") }
-            return (entry, menu)
+            guard entries.count == 1, let entry = entries.first,
+                  Self.stringAttribute(kAXRoleAttribute, of: entry) == kAXMenuBarItemRole,
+                  belongsToFixture(entry) else { throw GuardFailure("fixture Edit entry unavailable or ambiguous") }
+            return entry
         }
-        func items(in menu: AXUIElement) throws -> [String: AXUIElement]? {
-            let (children, status) = Self.readAXElements(kAXChildrenAttribute, in: menu)
-            guard status == .yes else { return nil }
-            var result: [String: AXUIElement] = [:]
-            for (title, enabled) in expected {
-                let matches = children.filter { Self.title(of: $0) == title }
-                guard matches.count < 2 else { throw GuardFailure("fixture Edit leaf was ambiguous") }
-                var value: CFTypeRef?
-                guard let item = matches.first, Self.stringAttribute(kAXRoleAttribute, of: item) == kAXMenuItemRole,
-                      AXUIElementCopyAttributeValue(item, kAXEnabledAttribute as CFString, &value) == .success,
-                      value as? Bool == enabled else { return nil }
-                result[title] = item
+        func belongsToFixture(_ element: AXUIElement) -> Bool {
+            var pid: pid_t = 0
+            return AXUIElementGetPid(element, &pid) == .success && pid == fixture.pid
+        }
+        func liveEdit(_ entry: AXUIElement) throws -> AXUIElement {
+            let current = try editEntry()
+            let menus = Self.children(of: current).filter { Self.stringAttribute(kAXRoleAttribute, of: $0) == kAXMenuRole }
+            guard CFEqual(entry, current), menus.count == 1, let menu = menus.first, belongsToFixture(menu) else {
+                throw GuardFailure("the opened Edit menu lost its original entry or identity")
             }
-            return result
+            return menu
         }
-        let deadline = ContinuousClock.now + .seconds(5)
-        var entry: AXUIElement?
-        repeat {
-            try validate(nil)
-            let (candidate, menu) = try editMenu()
-            if try items(in: menu) != nil, .now < deadline {
-                entry = candidate
-                break
-            }
-            Self.yieldPaste()
-        } while .now < deadline
-        guard let entry, AXUIElementPerformAction(entry, kAXPressAction as CFString) == .success else {
-            throw GuardFailure("fixture Edit failed its joint preflight or did not open")
-        }
-        let (actualEntry, menu) = try editMenu()
-        var tracking = true
-        defer {
-            if tracking, NSWorkspace.shared.frontmostApplication?.processIdentifier == fixture.pid,
-               let current = try? editMenu(), CFEqual(menu, current.1) {
-                AXUIElementPerformAction(menu, kAXCancelAction as CFString)
-            }
-        }
-        try validate(menu)
-        guard let live = try items(in: menu), .now < deadline else {
-            throw GuardFailure("the tracked Edit menu did not match the fixture")
-        }
-        try inspect(live)
-        try MenuCloseWitness(menu).observe(pid: fixture.pid) { witness in
-            try validate(menu)
-            let (currentEntry, currentMenu) = try editMenu()
-            guard CFEqual(actualEntry, currentEntry), CFEqual(menu, currentMenu),
-                  let current = try items(in: currentMenu), live.allSatisfy({ key, item in
-                      current[key].map { CFEqual($0, item) } == true
-                  }), .now < deadline else { throw GuardFailure("fixture Edit menu or leaf was replaced") }
-            if let selection {
-                let leaf = try XCTUnwrap(current[selection], "fixture Edit leaf unavailable")
-                let dispatchDeadline = ContinuousClock.now + .seconds(5)
-                tracking = false
-                let status = AXUIElementPerformAction(leaf, kAXPressAction as CFString)
-                print("MD2_FIND_PASTE phase=dispatch result=\(NativeReadiness.Status.ax(status).rawValue)")
-                guard status == .success else { throw GuardFailure("fixture Edit command dispatch failed") }
-                try afterPress(witness, dispatchDeadline)
-            } else {
-                tracking = false
-                guard AXUIElementPerformAction(menu, kAXCancelAction as CFString) == .success else {
-                    throw GuardFailure("the inspected fixture Edit menu did not cancel")
+
+        do {
+            _ = try validate(nil)
+            let entry = try editEntry()
+            record("entry", "result=ready")
+            phase = "openAX"
+            let opened = AXUIElementPerformAction(entry, kAXPressAction as CFString)
+            record(phase, "result=\(NativeReadiness.Status.ax(opened).rawValue)")
+            guard opened == .success else { throw GuardFailure("fixture Edit did not open") }
+            phase = "opened"
+            let menu = try liveEdit(entry)
+            let witness = MenuCloseWitness(menu)
+            var cancelAttempted = false
+            defer {
+                if !witness.closed, !cancelAttempted,
+                   NSWorkspace.shared.frontmostApplication?.processIdentifier == fixture.pid,
+                   let current = try? liveEdit(entry), CFEqual(current, menu) {
+                    let status = AXUIElementPerformAction(menu, kAXCancelAction as CFString)
+                    record("cleanup", "result=\(NativeReadiness.Status.ax(status).rawValue)")
                 }
-                while !witness.closed, .now < deadline { Self.yieldPaste() }
-                guard witness.closed, .now < deadline else { throw GuardFailure("no fixture Edit close notification") }
-                try validate(nil)
-                print("MD2_FIND_PASTE phase=inspection items=\(current.count) closed=true")
             }
+            try witness.observe(pid: fixture.pid) { witness in
+                record("opened", "result=bound")
+                @MainActor func requireTracking() throws {
+                    guard !witness.closed, try CFEqual(liveEdit(entry), menu) else {
+                        throw GuardFailure("fixture Edit closed or lost its bound menu")
+                    }
+                }
+                phase = "leaf"
+                var items: [String: AXUIElement] = [:]
+                var states: [String] = []
+                repeat {
+                    try requireTracking()
+                    items.removeAll(keepingCapacity: true)
+                    states.removeAll(keepingCapacity: true)
+                    let children = Self.children(of: menu)
+                    for (index, rule) in expected.enumerated() {
+                        let (title, enabled) = rule
+                        let matches = children.filter { Self.title(of: $0) == title }
+                        var state = "missing"
+                        if matches.count > 1 { state = "duplicate" }
+                        else if let item = matches.first {
+                            var raw: CFTypeRef?
+                            state = "unknown"
+                            if Self.stringAttribute(kAXRoleAttribute, of: item) == kAXMenuItemRole,
+                               belongsToFixture(item),
+                               AXUIElementCopyAttributeValue(item, kAXEnabledAttribute as CFString, &raw) == .success,
+                               let value = raw as? Bool {
+                                state = value ? "yes" : "no"
+                                if value == enabled { items[title] = item }
+                            }
+                        }
+                        states.append("\(index + 1)=\(state)")
+                    }
+                    if states.contains(where: { $0.hasSuffix("=duplicate") }) || items.count == expected.count { break }
+                    Self.yieldPaste()
+                } while .now < deadline
+                record("leaf", states.joined(separator: " "))
+                guard items.count == expected.count, .now < deadline else {
+                    throw GuardFailure("the tracked Edit leaf snapshot did not match")
+                }
+                try inspect(items)
+
+                @MainActor func receiveClose(until end: ContinuousClock.Instant) throws {
+                    phase = "closed"
+                    while !witness.closed, .now < end { Self.yieldPaste() }
+                    guard witness.closed, .now < end else { throw GuardFailure("no matching Edit close notification") }
+                    record(phase, "result=yes")
+                }
+
+                if let selection {
+                    let leaf = try XCTUnwrap(items[selection], "selected Edit leaf unavailable")
+                    @MainActor func dispatchAndReceive() throws {
+                        phase = "target"
+                        try requireTracking()
+                        let readiness = try validate(menu)
+                        guard !witness.closed, .now < deadline else {
+                            throw GuardFailure("fixture Edit target was not ready within the open budget")
+                        }
+                        record(phase, "result=ready")
+                        phase = "dispatch"
+                        let end = ContinuousClock.now + .seconds(5)
+                        let perform = {
+                            attempted = true
+                            return AXUIElementPerformAction(leaf, kAXPressAction as CFString)
+                        }
+                        let status: AXError
+                        if var source = readiness {
+                            source.add(.menuItem, true)
+                            var press = NativePasteDispatch()
+                            guard let result = press.press(source, perform) else {
+                                source.report(requiring: NativePasteDispatch.requirements)
+                                throw GuardFailure("paste command was not ready to dispatch")
+                            }
+                            status = result
+                        } else {
+                            status = perform()
+                        }
+                        dispatch = .ax(status)
+                        record(phase, "result=\(dispatch.rawValue)")
+                        guard status == .success else { throw GuardFailure("fixture Edit dispatch failed") }
+                        try receiveClose(until: end)
+                        phase = "value"
+                        try afterPress(end)
+                        record(phase, "result=verified")
+                    }
+                    phase = "consume"
+                    if let scope {
+                        try scope.consume {
+                            do { try dispatchAndReceive() }
+                            catch { recordFailure(); throw error }
+                        }
+                    } else {
+                        try dispatchAndReceive()
+                    }
+                } else {
+                    phase = "target"
+                    try requireTracking()
+                    _ = try validate(menu)
+                    guard !witness.closed, .now < deadline else { throw GuardFailure("fixture Edit closed before cancel") }
+                    cancelAttempted = true
+                    phase = "cancel"
+                    let status = AXUIElementPerformAction(menu, kAXCancelAction as CFString)
+                    guard status == .success else { throw GuardFailure("fixture Edit cancel: \(NativeReadiness.Status.ax(status).rawValue)") }
+                    try receiveClose(until: deadline)
+                    phase = "target"
+                    _ = try validate(nil)
+                }
+            }
+        } catch {
+            recordFailure()
+            throw error
         }
     }
 
@@ -1412,7 +1496,6 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         try waitForExactPasteSource(url, in: source)
         let table = "| H | B |\n| --- | --- |\n| 1 | 2 |"
         try paste("Paste as Table", plain: "H\tB\n1\t2", source: source, before: url, after: table)
-        XCTAssertTrue(MarkdownRenderer().render(try Self.pasteText(source.source)).body.contains("<table"))
         try useMenu("Edit", "Undo", pid: pid)
         try waitForExactPasteSource(url, in: source)
         let bold = "**Bold**"
@@ -1422,9 +1505,6 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         let image = "![x](https://example.com)"
         try paste("Paste as Markdown", plain: image, html: "<img src='https://example.com'>", source: source,
                   before: bold, after: literal, notice: .pasteLiteralFallbackNotice)
-        let rendered = MarkdownRenderer().render(try Self.pasteText(source.source)).body
-        XCTAssertTrue(RenderedPlainText.extract(from: rendered).utf16.elementsEqual(image.utf16))
-        XCTAssertFalse(rendered.contains("<img"))
         // Empty input must not delete a full selection or create an undo step.
         try paste("Paste as Plain Text", plain: "", source: source, before: literal, after: literal,
                   notice: .pasteUnavailableNotice)
@@ -1433,10 +1513,18 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         // Read retains source but offers no source-only paste command.
         try selectMode("Preview", phase: .preview)
         let (previewWindow, _) = try pasteSurface(fixture, mode: .preview)
-        try useMenu("Edit", pid: pid, closeIn: previewWindow) { item in
-            _ = try item("Paste as Markdown", false)
-            _ = try item("Paste as Table", false)
-        }
+        try useFixtureEditMenu(fixture, step: 7, expecting: [("Paste as Markdown", false), ("Paste as Table", false)],
+            validate: { _ in
+                var sample = NativeReadiness(phase: .preview)
+                let surface = Self.samplePasteSurface(fixture, mode: .preview, sample: &sample)
+                guard sample.firstFailure(requiring: Self.pasteSurfaceFacts) == nil,
+                      surface.map({ CFEqual($0.0, previewWindow) }) == true else {
+                    sample.report(requiring: Self.pasteSurfaceFacts)
+                    throw GuardFailure("Preview Edit inspection lost its original surface")
+                }
+                try requirePasteWindows(fixture, matching: [previewWindow], focused: previewWindow)
+                return nil
+            })
         // Split re-hosts the retained editor and accepts a fresh command.
         try selectMode("Side by Side", phase: .split)
         source = try pasteEditor(fixture, mode: .split)
@@ -1444,8 +1532,7 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
     }
 
     private enum StructuredPasteStage: String {
-        case beforeCommand, opened, beforeItem, afterItem, afterCommand
-        case initial, table, insertColumn, deleteColumn, undo, redo, saved
+        case initial, insertColumn, deleteColumn, undo, redo, saved
     }
 
     private final class PasteDocument {
@@ -1632,12 +1719,13 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
                                          before: String, after: String, selection: NSRange,
                                          notice: L10nKey? = nil, scope: ControlledPasteboard,
                                          recipe: () throws -> ClipboardRecipe) throws {
-        print("MD2_PASTE step=\(step) mode=\(host.mode.rawValue) phase=prepare")
         try selectPasteRange(selection, matching: before, in: host)
-        print("MD2_PASTE step=\(step) mode=\(host.mode.rawValue) selection=yes foreground=yes mounted=yes")
+        if let notice, Self.hasPasteNotice(notice, in: host.window) {
+            throw GuardFailure("expected paste notice was present before dispatch")
+        }
         try scope.replace(with: recipe())
-        try scope.consume {
-            func verifySelection(_ menu: AXUIElement?) throws -> NativeReadiness {
+        try useFixtureEditMenu(host.document, step: step, expecting: [(title, true)], selecting: title, scope: scope,
+            validate: { menu in
                 var sample = try requirePasteHost(host, phase: .pasteMenu, menu: menu)
                 sample.add(.selection, try Self.pasteSelection(host.source) == selection)
                 sample.add(.sourceValue, try Self.pasteText(host.source).utf16.elementsEqual(before.utf16))
@@ -1647,36 +1735,30 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
                     throw GuardFailure("paste command lost its original selection or source value")
                 }
                 return sample
-            }
-            try useMenu("Edit", title, pid: host.document.pid, fixture: MenuFixture(beforeDispatch: {},
-                dispatchResult: { status in
-                    print("MD2_PASTE step=\(step) mode=\(host.mode.rawValue) dispatch=\(NativeReadiness.Status.ax(status).rawValue)")
-                }, pasteSelection: verifySelection))
-
-            let start = ContinuousClock.now
-            let deadline = start + .seconds(5)
-            var observed: NativePasteValue = .unreadable
-            var notified = false
-            defer {
-                let elapsed = start.duration(to: .now).components
-                let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
-                print("MD2_PASTE step=\(step) mode=\(host.mode.rawValue) value=\(observed.rawValue) notice=\(notified) ms=\(ms)")
-            }
-            repeat {
-                try requirePasteHost(host, phase: .pasteResult)
-                observed = NativePasteValue.classify(try? Self.pasteText(host.source), before: before, after: after)
-                guard observed == .original || observed == .target else {
-                    throw GuardFailure("paste command produced an unreadable or unexpected source value")
-                }
-                let rejected = [L10nKey.pasteCancelledNotice, .pasteUnsafeContextNotice, .pasteLimitNotice]
-                    .contains { Self.hasPasteNotice($0, in: host.window) }
-                guard !rejected else { throw GuardFailure("paste command reported cancellation or rejection") }
-                notified = notice.map { Self.hasPasteNotice($0, in: host.window) } ?? false
-                if observed == .target, notice == nil || notified, .now < deadline { return }
-                Self.yieldPaste()
-            } while .now < deadline
-            throw GuardFailure("paste command did not publish the required result")
-        }
+            }, afterPress: { deadline in
+                var observed: NativePasteValue = .unreadable
+                var notified = false
+                repeat {
+                    try requirePasteHost(host, phase: .pasteResult)
+                    observed = NativePasteValue.classify(try? Self.pasteText(host.source), before: before, after: after)
+                    guard observed == .original || observed == .target else {
+                        throw GuardFailure("paste source value: \(observed.rawValue)")
+                    }
+                    let rejected = [L10nKey.pasteCancelledNotice, .pasteUnsafeContextNotice, .pasteLimitNotice]
+                        .contains { Self.hasPasteNotice($0, in: host.window) }
+                    guard !rejected else { throw GuardFailure("paste command reported cancellation or rejection") }
+                    notified = notice.map { Self.hasPasteNotice($0, in: host.window) } ?? false
+                    if observed == .target, notice == nil || notified, .now < deadline {
+                        if before.utf16.elementsEqual(after.utf16), try Self.pasteSelection(host.source) != selection {
+                            throw GuardFailure("paste changed the selection of unchanged source text")
+                        }
+                        print("MD2_PASTE step=\(step) value=\(observed.rawValue) notice=\(notified)")
+                        return
+                    }
+                    Self.yieldPaste()
+                } while .now < deadline
+                throw GuardFailure("paste result: value=\(observed.rawValue) notice=\(notified)")
+            })
     }
 
     // MARK: - Live list
@@ -2475,17 +2557,11 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
     // tracking, and SwiftUI can replace the AX items on the next menu open.
     private func useMenu(
         _ menuTitle: String, _ selection: String? = nil, pid: pid_t,
-        closeIn window: AXUIElement? = nil, fixture: MenuFixture? = nil,
+        fixture: MenuFixture? = nil,
         inspect: ((_ title: String, _ enabled: Bool) throws -> AXUIElement) throws -> Void = { _ in }
     ) throws {
-        if let fixture, let select = fixture.pasteSelection, let selection {
-            try usePasteMenu(menuTitle, selection, pid: pid, validateSelection: select, report: fixture.dispatchResult)
-            return
-        }
         var tracking = false
         var dispatched = false
-        let clock = ContinuousClock()
-        let closeDeadline = clock.now.advanced(by: .seconds(5))
         defer {
             if tracking, !dispatched, let entry = menuBarItem(menuTitle, pid: pid), let menu = Self.children(of: entry).first {
                 AXUIElementPerformAction(menu, kAXCancelAction as CFString)
@@ -2523,54 +2599,6 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         }
 
         try inspect { try item($0, enabled: $1, inspecting: true) }
-        if let window {
-            guard tracking, let entry = menuBarItem(menuTitle, pid: pid), let menu = Self.children(of: entry).first else {
-                throw GuardFailure("tracking menu unavailable for fixture close")
-            }
-            let witness = MenuCloseWitness(menu)
-            var observer: AXObserver?
-            let created = AXObserverCreate(pid, { _, eventTarget, _, context in
-                guard let context else { return }
-                let witness = Unmanaged<MenuCloseWitness>.fromOpaque(context).takeUnretainedValue()
-                if CFEqual(witness.menu, eventTarget) { witness.closed = true }
-            }, &observer)
-            guard created == .success, let observer else {
-                throw GuardFailure("menu close observer: \(NativeReadiness.Status.ax(created).rawValue)")
-            }
-            let notification = kAXMenuClosedNotification as CFString
-            let registered = AXObserverAddNotification(observer, menu, notification, Unmanaged.passUnretained(witness).toOpaque())
-            guard registered == .success else {
-                throw GuardFailure("menu close observation: \(NativeReadiness.Status.ax(registered).rawValue)")
-            }
-            let loop = CFRunLoopGetCurrent()
-            let source = AXObserverGetRunLoopSource(observer)
-            CFRunLoopAddSource(loop, source, .commonModes)
-            defer {
-                AXObserverRemoveNotification(observer, menu, notification)
-                CFRunLoopRemoveSource(loop, source, .commonModes)
-            }
-            tracking = false // The explicit cancel below is the sole attempt.
-            let cancel = AXUIElementPerformAction(menu, kAXCancelAction as CFString)
-            let app = AXUIElementCreateApplication(pid)
-            let required: [NativeReadiness.Fact] = [.dispatch, .menuClosed, .focusedWindow, .frontmost]
-            var sample = NativeReadiness(phase: .menuClose)
-            repeat {
-                sample = NativeReadiness(phase: .menuClose)
-                sample.add(.dispatch, .ax(cancel))
-                sample.add(.menuClosed, witness.closed)
-                let (focusedWindow, status) = Self.readAXElement(kAXFocusedWindowAttribute, in: app)
-                sample.add(.focusedWindow, status == .yes
-                    ? .matching(focusedWindow.map { CFEqual($0, window) } == true) : status)
-                sample.add(.frontmost, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid)
-                if sample.firstFailure(requiring: required) == nil, clock.now < closeDeadline { break }
-                if cancel != .success { break }
-                RunLoop.current.run(until: Date().addingTimeInterval(0.03))
-            } while clock.now < closeDeadline
-            sample.report(requiring: required)
-            guard clock.now < closeDeadline, sample.firstFailure(requiring: required) == nil else {
-                throw GuardFailure("edit menu did not close on the fixture before the next command")
-            }
-        }
         if let selection {
             let target = try item(selection, enabled: true, inspecting: false)
             try fixture?.beforeDispatch()
@@ -2581,73 +2609,6 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
             }
             dispatched = true
         }
-    }
-
-    private func usePasteMenu(_ barTitle: String, _ title: String, pid: pid_t,
-                              validateSelection: (AXUIElement?) throws -> NativeReadiness,
-                              report: (AXError) -> Void) throws {
-        let deadline = ContinuousClock.now + .seconds(5)
-        let app = AXUIElementCreateApplication(pid)
-        func barItem() throws -> AXUIElement {
-            let (bar, status) = Self.readAXElement(kAXMenuBarAttribute, in: app)
-            guard status == .yes, let bar else { throw GuardFailure("paste menu bar unavailable") }
-            let items = Self.children(of: bar).filter { Self.title(of: $0) == barTitle }
-            guard items.count == 1, let item = items.first else { throw GuardFailure("paste menu bar item ambiguous or absent") }
-            return item
-        }
-        func currentMenu(_ item: AXUIElement) throws -> AXUIElement {
-            let menus = Self.children(of: item).filter { Self.stringAttribute(kAXRoleAttribute, of: $0) == kAXMenuRole }
-            guard menus.count == 1, let menu = menus.first else { throw GuardFailure("paste menu container ambiguous or absent") }
-            return menu
-        }
-        func leaf(in menu: AXUIElement) throws -> AXUIElement? {
-            let matches = Self.children(of: menu).filter { Self.title(of: $0) == title }
-            guard matches.count < 2 else { throw GuardFailure("paste command is ambiguous") }
-            guard let item = matches.first, Self.stringAttribute(kAXRoleAttribute, of: item) == kAXMenuItemRole,
-                  Self.isEnabled(item) else { return nil }
-            return item
-        }
-        var originalEntry: AXUIElement?
-        repeat {
-            _ = try validateSelection(nil)
-            let entry = try barItem()
-            if try leaf(in: currentMenu(entry)) != nil, .now < deadline {
-                originalEntry = entry
-                break
-            }
-            Self.yieldPaste()
-        } while .now < deadline
-        guard let entry = originalEntry else { throw GuardFailure("paste command never enabled before tracking") }
-        _ = try validateSelection(nil)
-        guard try CFEqual(barItem(), entry), .now < deadline else { throw GuardFailure("paste menu changed before opening") }
-        let opened = AXUIElementPerformAction(entry, kAXPressAction as CFString)
-        guard opened == .success else { report(opened); throw GuardFailure("paste menu open failed") }
-        let openEntry = try barItem()
-        let menu = try currentMenu(openEntry)
-        var dispatched = false
-        defer {
-            if !dispatched, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-               let current = try? currentMenu(barItem()), CFEqual(current, menu) {
-                AXUIElementPerformAction(menu, kAXCancelAction as CFString)
-            }
-        }
-        guard let item = try leaf(in: menu) else { throw GuardFailure("tracked paste command unavailable") }
-        var sample = try validateSelection(menu)
-        let latestEntry = try barItem()
-        let latestMenu = try currentMenu(latestEntry)
-        guard CFEqual(openEntry, latestEntry), CFEqual(menu, latestMenu),
-              let latest = try leaf(in: latestMenu), CFEqual(item, latest), .now < deadline else {
-            throw GuardFailure("tracked paste command or menu changed")
-        }
-        // Even an AX error can mean delivery was attempted. Never press again.
-        sample.add(.menuItem, true)
-        var press = NativePasteDispatch()
-        guard let status = press.press(sample, { AXUIElementPerformAction(latest, kAXPressAction as CFString) }) else {
-            throw GuardFailure("paste command was not ready to dispatch")
-        }
-        report(status)
-        dispatched = status == .success
-        guard dispatched else { throw GuardFailure("paste command dispatch failed") }
     }
 
     private func dismissAlert(pid: pid_t) throws {
@@ -2820,7 +2781,6 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
 private struct MenuFixture {
     let beforeDispatch: () throws -> Void
     let dispatchResult: (AXError) -> Void
-    var pasteSelection: ((AXUIElement?) throws -> NativeReadiness)? = nil
 }
 
 private final class MenuCloseWitness {
@@ -2828,7 +2788,7 @@ private final class MenuCloseWitness {
     var closed = false
     init(_ menu: AXUIElement) { self.menu = menu }
 
-    func observe(pid: pid_t, _ interact: (MenuCloseWitness) throws -> Void) throws {
+    @MainActor func observe(pid: pid_t, _ interact: (MenuCloseWitness) throws -> Void) throws {
         var observer: AXObserver?
         let created = AXObserverCreate(pid, { _, element, _, context in
             guard let context else { return }

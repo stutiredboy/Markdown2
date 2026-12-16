@@ -169,8 +169,8 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
                 return fixture.point;
                 """)
             let point = try XCTUnwrap(first as? [Double])
-            let events = try checkedClickEvents(at: point, in: web, window: window, controlClick: false)
             try page.requireReady(.suppressed)
+            let events = try checkedClickEvents(at: point, in: web, window: window, controlClick: false)
             do {
                 let unexpectedMenu = NativeMenuSession(action: .cancel, copyIdentifiers: [], webView: web)
                 unexpectedMenu.start()
@@ -182,10 +182,10 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
                     return await observe(() => fixture.suppressed === true ? fixture.events.length === 1 &&
                         fixture.events[0] === true : null);
                     """)
-                XCTAssertTrue(suppressed as? Bool == true, "the first real context event was not suppressed on the link")
-                XCTAssertFalse(unexpectedMenu.began, "preventDefault unexpectedly displayed a native menu")
+                _ = try XCTUnwrap(suppressed as? Bool == true && !unexpectedMenu.began ? true : nil,
+                                  "the first trusted context event must be suppressed without a native menu")
             }
-            XCTAssertTrue(opened.isEmpty)
+            _ = try XCTUnwrap(opened.isEmpty ? true : nil, "the suppressed context event invoked Open")
 
             let iframeDeadline = ContinuousClock.now + .seconds(5)
             // This insertion can briefly set WKWebView.isLoading. The original
@@ -242,18 +242,17 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
                 return true;
                 """)
             _ = try XCTUnwrap(covered as? Bool == true ? true : nil)
-            let iframeEvents = try checkedClickEvents(at: point, in: web, window: window, controlClick: false)
             try useNativeMenu(on: "", in: web, action: .rejectOpen,
                               copyIdentifiers: ["WKMenuItemIdentifierCopyLink"], holdRightClick: true,
-                              preparedEvents: iframeEvents, boundPage: (page, .iframeReject))
+                              boundPage: (page, .iframeReject, point))
             let rejected = try page.request(.iframeReject, until: .now + .seconds(5), script: """
                 const fixture = window.__md2InteractionPage;
                 return fixture.frame.contentDocument === fixture.child && fixture.childLink.isConnected &&
                     fixture.iframeClicks === 1 && fixture.iframeHit === true && fixture.events.length === 1 &&
                     fixture.events[0] === true;
                 """)
-            XCTAssertTrue(rejected as? Bool == true, "the real iframe context click missed or changed its page")
-            XCTAssertTrue(opened.isEmpty, "an iframe menu reused the suppressed main-frame target")
+            _ = try XCTUnwrap(rejected as? Bool == true ? true : nil, "the real iframe context click missed or changed its page")
+            _ = try XCTUnwrap(opened.isEmpty ? true : nil, "an iframe menu reused the suppressed main-frame target")
             try page.requireReady(.iframeReject)
 
             let positiveDeadline = ContinuousClock.now + .seconds(5)
@@ -266,10 +265,9 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
                 return true;
                 """)
             _ = try XCTUnwrap(uncovered as? Bool == true ? true : nil)
-            let positiveEvents = try checkedClickEvents(at: point, in: web, window: window, controlClick: false)
             try useNativeMenu(on: "", in: web, action: .openLink,
                               copyIdentifiers: ["WKMenuItemIdentifierCopyLink"], holdRightClick: true,
-                              preparedEvents: positiveEvents, boundPage: (page, .mainPositive))
+                              boundPage: (page, .mainPositive, point))
             let checked = try page.request(.mainPositive, until: .now + .seconds(5), script: """
                 const events = window.__md2InteractionPage.events;
                 return events.length === 2 && events.every(hit => hit === true);
@@ -569,8 +567,7 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
                                          action: NativeMenuSession.Action, copyIdentifiers: Set<String>,
                                          controlClick: Bool = false, holdRightClick: Bool = false,
                                          waitForTarget: Bool = false, sameCenterAs: String? = nil,
-                                         preparedEvents: (down: NSEvent, up: NSEvent)? = nil,
-                                         boundPage: (page: PreviewInteraction, stage: PreviewInteraction.Stage)? = nil,
+                                         boundPage: (page: PreviewInteraction, stage: PreviewInteraction.Stage, point: [Double])? = nil,
                                          file: StaticString = #filePath, line: UInt = #line) throws {
         let window = try XCTUnwrap(webView.window)
         let origin = window.frame.origin
@@ -580,27 +577,36 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             window.makeKeyAndOrderFront(nil)
         }
         defer { if !holdPress { window.setFrameOrigin(origin) } }
-        let events = try preparedEvents ?? (holdPress ? trackedClickEvents(on: element, in: webView, window: window,
-            controlClick: controlClick, waitForTarget: waitForTarget, sameCenterAs: sameCenterAs) : nil)
+        let events: (down: NSEvent, up: NSEvent)?
+        if let boundPage {
+            try boundPage.page.requireReady(boundPage.stage)
+            events = try checkedClickEvents(at: boundPage.point, in: webView, window: window, controlClick: controlClick)
+        } else {
+            events = try holdPress ? trackedClickEvents(on: element, in: webView, window: window,
+                controlClick: controlClick, waitForTarget: waitForTarget, sameCenterAs: sameCenterAs) : nil
+        }
         var pressed = false
+        var released = false
         var stopped = false
         let session = NativeMenuSession(action: action, copyIdentifiers: copyIdentifiers, webView: webView,
-                                        waitsForEvaluation: holdPress, boundPage: boundPage)
-        func cleanup() {
+                                        waitsForEvaluation: holdPress, boundPage: boundPage.map { ($0.page, $0.stage) })
+        func stop() {
             if !stopped {
                 stopped = true
                 session.stop()
             }
+        }
+        func release() {
             if pressed, let events {
                 pressed = false
                 if controlClick { webView.mouseUp(with: events.up) }
                 else { webView.rightMouseUp(with: events.up) }
+                released = true
             }
         }
-        if let boundPage { try boundPage.page.requireReady(boundPage.stage) }
         let outerDeadline = ContinuousClock.now + .seconds(8)
         session.start()
-        defer { cleanup() }
+        defer { stop(); release() }
         if let events {
             pressed = true
             if controlClick { webView.mouseDown(with: events.down) }
@@ -612,8 +618,10 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             while !session.finished && !session.interactionFailed && .now < outerDeadline {
                 PreviewInteraction.yield()
             }
-            cleanup()
-            try session.verifyBoundEnd(until: outerDeadline, file: file, line: line)
+            release()
+            try session.verifyBoundEnd(until: outerDeadline, released: released, file: file, line: line)
+            stop()
+            return
         } else {
             XCTAssertTrue(spin(8) { session.finished },
                           "the native menu did not finish: \(session.diagnostics)", file: file, line: line)
@@ -794,6 +802,7 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
     private let boundPage: (page: PreviewInteraction, stage: PreviewInteraction.Stage)?
     private var interaction = BoundPreviewMenu()
     private var evaluationState: BoundPreviewMenu.Evaluation = .awaiting
+    private var hostClosed = false
     var interactionFailed: Bool { interaction.failure != nil }
     private var menu: NSMenu?
     private var timer: Timer?
@@ -802,6 +811,7 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
     private(set) var began = false
     private(set) var finished = false
     private(set) var performed = false
+    private var dispatched = false
     private(set) var rejectedOpenItems = false
     private(set) var preservedCopyIdentifiers: Set<String> = []
     private(set) var diagnostics = "no native menu notification"
@@ -821,6 +831,10 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
                                                 name: NSMenu.didBeginTrackingNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(didEnd(_:)),
                                                 name: NSMenu.didEndTrackingNotification, object: nil)
+        if let boundPage {
+            NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose(_:)),
+                                                    name: NSWindow.willCloseNotification, object: boundPage.page.window)
+        }
         deadline = Date().addingTimeInterval(6)
         let timer = Timer(timeInterval: 0.02, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
         self.timer = timer
@@ -834,6 +848,11 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         if boundPage == nil || (interaction.bound && !finished) { menu?.cancelTracking() }
     }
 
+    @objc private func windowWillClose(_ notification: Notification) {
+        hostClosed = true
+        interaction.fail(.closed)
+    }
+
     @objc private func didBegin(_ notification: Notification) {
         guard let shown = notification.object as? NSMenu else { return }
         if let menu {
@@ -845,23 +864,29 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         }
         menu = shown
         began = true
+        if let boundPage {
+            let sample = boundPage.page.menuWindowState(closed: hostClosed)
+            _ = interaction.observe(sample, evaluation: .awaiting)
+            print("MD2_PREVIEW_MENU phase=\(boundPage.stage.rawValue) event=begin visible=\(sample.visible) key=\(sample.key.rawValue)")
+        }
     }
 
     @objc private func didEnd(_ notification: Notification) {
         guard let ended = notification.object as? NSMenu, ended === menu else { return }
         finished = true
         if let boundPage {
-            let window = boundPage.page.menuWindowState()
-            if let failure = window.failure { interaction.fail(failure, window: window) }
+            let sample = boundPage.page.menuWindowState(closed: hostClosed)
+            _ = interaction.observe(sample, evaluation: evaluationState)
             interaction.end()
+            print("MD2_PREVIEW_MENU phase=\(boundPage.stage.rawValue) event=end visible=\(sample.visible) key=\(sample.key.rawValue)")
         }
     }
 
     @objc private func tick() {
-        guard !finished, !interactionFailed else { return }
+        guard !finished else { return }
         guard let menu else {
             if let boundPage {
-                _ = interaction.observe(boundPage.page.menuWindowState(), evaluation: .awaiting)
+                _ = interaction.observe(boundPage.page.menuWindowState(closed: hostClosed), evaluation: .awaiting)
                 if Date() >= deadline { interaction.fail(.deadline) }
             }
             return
@@ -890,11 +915,17 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             return identifier
         })
         if let boundPage {
+            let previous = evaluationState
             evaluationState = BoundPreviewMenu.Evaluation(rawValue: evaluation.rawValue) ?? .failed
-            let allowed = interaction.observe(boundPage.page.menuWindowState(), evaluation: evaluationState)
+            let sample = boundPage.page.menuWindowState(closed: hostClosed)
+            let allowed = interaction.observe(sample, evaluation: evaluationState)
+            if previous != evaluationState {
+                print("MD2_PREVIEW_MENU phase=\(boundPage.stage.rawValue) evaluation=\(evaluationState.rawValue) "
+                    + "visible=\(sample.visible) key=\(sample.key.rawValue)")
+            }
             if Date() >= deadline { interaction.fail(.deadline) }
             if interactionFailed {
-                if interaction.bound || evaluation != .noMatch { menu.cancelTracking() }
+                if interaction.bound { menu.cancelTracking() }
                 return
             }
             guard allowed else { return }
@@ -925,33 +956,32 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
               item.isEnabled, item.action == NSSelectorFromString("openMenuTarget:"), item.target != nil else { return }
         performed = true
         if action != .cancel {
+            dispatched = true
             menu.performActionForItem(at: menu.index(of: item))
         }
         menu.cancelTracking()
     }
 
-    func verifyBoundEnd(until deadline: ContinuousClock.Instant, file: StaticString, line: UInt) throws {
+    func verifyBoundEnd(until deadline: ContinuousClock.Instant, released: Bool, file: StaticString, line: UInt) throws {
         guard let boundPage else { return }
-        if !finished { interaction.fail(.unfinished) }
+        if !finished || !released || !performed { interaction.fail(.unfinished) }
         var snapshot: PreviewMenuWindowState
         var restored = false
         repeat {
             InteractionTestWindow.deliverWindowEvents()
-            snapshot = boundPage.page.menuWindowState()
-            let expired = ContinuousClock.now >= deadline
-            restored = snapshot.failure == nil && snapshot.key == .original && !expired
-            _ = interaction.restore(snapshot, expired: expired)
-            if restored || expired || snapshot.failure != nil { break }
+            snapshot = boundPage.page.menuWindowState(closed: hostClosed)
+            restored = interaction.restore(snapshot, expired: .now >= deadline)
+            if restored || interactionFailed { break }
             PreviewInteraction.yield()
         } while true
-        let reported = interaction.failedWindow ?? snapshot
-        print("MD2_PREVIEW_MENU phase=\(boundPage.stage.rawValue) begin=\(began) end=\(finished) "
-            + "bound=\(interaction.bound) evaluation=\(evaluationState.rawValue) pendingKey=\(interaction.pendingKey) "
-            + "unboundKeyGap=\(interaction.sawUnboundKeyGap) boundKeyGap=\(interaction.sawBoundKeyGap) "
-            + "active=\(reported.active) visible=\(reported.visible) key=\(reported.key.rawValue) "
-            + "hidden=\(reported.hidden) restored=\(restored) first=\(interaction.failure?.rawValue ?? "none")")
-        _ = try XCTUnwrap(finished && restored && !interactionFailed ? true : nil,
-                          "the bound preview menu did not complete on its original window", file: file, line: line)
+        let validItems = preservedCopyIdentifiers == copyIdentifiers
+            && (action == .rejectOpen ? rejectedOpenItems && !dispatched : dispatched)
+        let first = interaction.failure?.rawValue ?? (validItems ? "none" : "items")
+        print("MD2_PREVIEW_MENU phase=\(boundPage.stage.rawValue) first=\(first) began=\(began) "
+            + "evaluation=\(evaluationState.rawValue) performed=\(performed) dispatched=\(dispatched) ended=\(finished) released=\(released) "
+            + "finalVisible=\(snapshot.visible) finalKey=\(snapshot.key.rawValue) restored=\(restored)")
+        _ = try XCTUnwrap(began && restored && validItems ? true : nil,
+                          "bound preview menu \(first): \(diagnostics)", file: file, line: line)
     }
 }
 

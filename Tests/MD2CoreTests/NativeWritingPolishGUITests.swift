@@ -116,8 +116,10 @@ final class NativeWritingPolishGUITests: XCTestCase {
                     }
                 }
                 try preview?.requireReady(.find)
+                let focusTarget = try XCTUnwrap(pane == .editor ? editor as NSView? : preview?.web as NSView?)
                 try harness.closeNarrowFind(query: query, lastField: try XCTUnwrap(fields.last?.0), owner: findOwner,
-                                            root: findRoot, pane: pane, mode: mode, language: language)
+                                            root: findRoot, pane: pane, focusTarget: focusTarget,
+                                            mode: mode, language: language)
             }
         }
     }

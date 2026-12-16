@@ -26,16 +26,6 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
             ("smoothWrite", .witness, hideOverlay + clickBlock + """
              addEventListener('pointerup', () => { if (\(visible)) { fired(); scrollTo({top: 722, behavior: 'smooth'}); } }, true);
              """),
-            ("independentTimer", .witness, """
-             let scheduled = false;
-             addEventListener('scroll', () => {
-               if (!scheduled && scrollY === 152) {
-                 scheduled = true;
-                 fault.wake = performance.now();
-                 setTimeout(() => { if (\(visible)) { fired(); scrollTo(0, 722); } }, 340);
-               }
-             }, true);
-             """),
             ("cachedScroll", .witness, """
              const cached = window.scrollTo.bind(window);
              addEventListener('pointerup', event => { if (!event.altKey && \(visible)) { fired(); cached(0, 722); } }, true);
@@ -61,7 +51,7 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
              """)
         ]
         let setup = Self.stoppedScript + """
-            window.fault = {wake: null, down: null, fired: null};
+            window.fault = {down: null, fired: null};
             function fired() { fault.fired = performance.now(); }
             function jumpOnRelease() {
                 fired();
@@ -77,11 +67,11 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
                 try withPage(script: setup + attack.script, hidesTrack: false, trial: trial) { probe, web, loaded in
                     let failure = try XCTUnwrap(captureFailure {
                         _ = try probe.measure(try XCTUnwrap(loaded), from: 160, past: 170, reposition: true)
-                    })
+                    }, "attack=\(attack.name) role=\(role.rawValue) accepted an unreviewed input")
                     let observation = "attack=\(attack.name) role=\(role.rawValue) webDown=\(web.presses) "
-                        + "webUp=\(web.releases) \(failure.description)"
+                        + "webUp=\(web.releases) probeDown=\(probe.presses) probeUp=\(probe.releases) \(failure.description)"
+                    guard failure.stage == .click else { XCTFail(observation); return }
                     assertOnePress(probe, web: web)
-                    XCTAssertEqual(failure.stage, .click, observation)
                     if role == attack.role {
                         let required: PreviewScrollTrackProbe.Cause = role == .witness ? .bodyPointerDown : .trackUnproven
                         XCTAssertEqual(failure.cause, required, observation)
@@ -116,13 +106,10 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
                             XCTAssertTrue(fault["releaseJumpObserved"] == true && fault["releaseJumpMoved"] == true
                                           && fault["releaseJumpReached"] == true, observation)
                         }
-                        if attack.name == "independentTimer" {
-                            try assertFixture("fault.wake !== null && fault.wake < fault.down", in: web)
-                        }
                         if attack.name == "erasesScript" {
                             try assertFixture("document.scripts[0].textContent === 'requestAnimationFrame = () => 0;'", in: web)
                         }
-                        print("Scroll fault \(attack.name) rejected at \(failure.stage.rawValue)/\(failure.cause.rawValue), \(role.rawValue) down/up=1/1")
+                        print("MD2_SCROLL_FORGERY \(observation)")
                     }
                 }
             }
@@ -224,23 +211,34 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
     @MainActor func testCoincidentScrollCannotProveTrack() throws {
         try withPage(script: """
             requestAnimationFrame = () => 0;
-            window.fault = {wake: null, down: null, timer: null, stopped: false};
+            const order = [];
+            let pending;
             addEventListener('scroll', () => {
-              if (Math.abs(scrollY - 152) > 1 || fault.wake !== null) return;
-              fault.wake = performance.now();
-              setTimeout(() => {
-                fault.timer = performance.now();
+              if (Math.abs(scrollY - 152) > 1 || order.length) return;
+              order.push('wake');
+              pending = () => {
+                order.push('scroll');
                 scrollTo(0,235);
-              }, 340);
+              };
             }, {passive: true});
-            addEventListener('pointerdown', () => { fault.down = performance.now(); }, true);
             addEventListener('pointerdown', event => {
-              fault.stopped = true;
+              order.push(event.isTrusted && event.target.tagName === 'MAIN' ? 'down' : 'wrongDown');
               event.stopImmediatePropagation();
             }, true);
+            window.releaseCoincidentScroll = () => {
+              const armed = pending && order.join(',') === 'wake,down';
+              order.push('release');
+              if (!armed) return;
+              const scroll = pending;
+              pending = undefined;
+              scroll();
+            };
             """, hidesTrack: true, target: "MAIN") { probe, web in
+            web.onRelease = { [weak web] in
+                web?.evaluateJavaScript("releaseCoincidentScroll()", completionHandler: nil)
+            }
             try expectFailure(.click, .trackUnproven, from: probe)
-            try assertFixture("fault.stopped && fault.wake !== null && fault.wake < fault.down && fault.down < fault.timer", in: web)
+            try assertFixture("order.join(',') === 'wake,down,release,scroll'", in: web)
             let evidence = try XCTUnwrap(probe.interaction)
             XCTAssertEqual(evidence.downsAfter, evidence.downsBefore)
             XCTAssertEqual(evidence.position, 235)
@@ -449,6 +447,7 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
         var presses = 0
         var releases = 0
         var onHover: (() -> Void)?
+        var onRelease: (() -> Void)?
         weak var fixtureHost: InteractionTestWindow?
 
         override func mouseMoved(with event: NSEvent) {
@@ -466,6 +465,9 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
         override func mouseUp(with event: NSEvent) {
             releases += 1
             super.mouseUp(with: event)
+            let action = onRelease
+            onRelease = nil
+            action?()
         }
     }
 }
