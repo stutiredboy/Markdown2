@@ -3,6 +3,36 @@ import AppKit
 /// Validates self-generated Services references before any import.
 /// The pasteboard policy compares actual item bytes directly.
 enum PreviewRTFReference {
+    @MainActor static func hosted(_ fixture: HostedRTFFixture,
+                                  importHTML: (String) throws -> NSAttributedString?) throws -> Data {
+        func build() throws -> Data {
+            guard let full = try importHTML(fixture.html),
+                  Data(full.string.utf8) == Data(fixture.paragraph.utf8)
+                    || Data(full.string.utf8) == Data((fixture.paragraph + "\n").utf8),
+                  NSMaxRange(fixture.selection) <= full.length else { throw ClipboardFault.preparation }
+            let selected = full.attributedSubstring(from: fixture.selection)
+            let whole = NSRange(location: 0, length: selected.length)
+            guard Data(selected.string.utf8) == Data(fixture.text.utf8) else { throw ClipboardFault.preparation }
+            var valid = true
+            selected.enumerateAttributes(in: whole) { attrs, range, stop in
+                let value = attrs[.link]
+                let target = (value as? URL)?.absoluteString ?? value as? String
+                valid = attrs[.attachment] == nil && target == fixture.href
+                    && (fixture.href != nil ? range == whole : value == nil)
+                stop.pointee = ObjCBool(!valid)
+            }
+            guard valid, let data = selected.rtf(from: whole),
+                  matches(data, text: fixture.text, href: fixture.href) else { throw ClipboardFault.preparation }
+            return data
+        }
+        let first = try build()
+        guard try build() == first else { throw ClipboardFault.preparation }
+        guard let href = fixture.href else { return first }
+        guard let native = nativeAutolink(from: first, link: href), matches(native, text: fixture.text, href: nil)
+        else { throw ClipboardFault.preparation }
+        return native
+    }
+
     /// Derive the unadjusted native selection's sole reference from the validated Services field.
     static func nativeAutolink(from service: Data, link: String) -> Data? {
         let service = Data(service)

@@ -31,6 +31,7 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         let destination = URL(string: "https://example.com/control-click-menu#target")!
         var opened: [URL] = []
         try withPage("[**Control-click menu**](\(destination.absoluteString))", on: .preview,
+                     requiresForegroundWindow: true,
                      onOpenWithSystem: { opened.append($0) }) { webView in
             let page = webView.url
             try recordInput(in: webView, observeControlClick: true)
@@ -473,13 +474,24 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
                                          file: StaticString = #filePath, line: UInt = #line) throws {
         let window = try XCTUnwrap(webView.window)
         let origin = window.frame.origin
-        window.setFrameOrigin(NSPoint(x: 80, y: 80))
-        window.makeKeyAndOrderFront(nil)
-        defer { window.setFrameOrigin(origin) }
-        let session = NativeMenuSession(action: action, copyIdentifiers: copyIdentifiers, webView: webView)
+        if !controlClick {
+            window.setFrameOrigin(NSPoint(x: 80, y: 80))
+            window.makeKeyAndOrderFront(nil)
+        }
+        defer { if !controlClick { window.setFrameOrigin(origin) } }
+        let controlEvents = controlClick ? try controlClickEvents(on: element, in: webView, window: window) : nil
+        var pressed = false
+        defer { if pressed, let controlEvents { webView.mouseUp(with: controlEvents.up) } }
+        let session = NativeMenuSession(action: action, copyIdentifiers: copyIdentifiers, webView: webView,
+                                        waitsForEvaluation: controlClick)
         session.start()
         defer { session.stop() }
-        try sendContextClick(on: element, in: webView, controlClick: controlClick)
+        if let controlEvents {
+            pressed = true
+            webView.mouseDown(with: controlEvents.down)
+        } else {
+            try sendContextClick(on: element, in: webView)
+        }
         XCTAssertTrue(spin(8) { session.finished }, "the native menu did not finish: \(session.diagnostics)",
                       file: file, line: line)
         if controlClick && !session.performed {
@@ -506,6 +518,36 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         }
     }
 
+    @MainActor private func controlClickEvents(on element: String, in webView: WKWebView, window: NSWindow)
+        throws -> (down: NSEvent, up: NSEvent) {
+        let preview = try XCTUnwrap(webView.navigationDelegate as? MarkdownPreviewView.Coordinator)
+        let page = try XCTUnwrap(preview.documentLoader.documentPageURL)
+        let navigation = try XCTUnwrap(preview.documentLoader.currentNavigation)
+        let center = try XCTUnwrap(try evaluate("""
+            (() => {
+                const target = (\(element)), bounds = target?.getBoundingClientRect();
+                if (!bounds || !target.isConnected || document.visibilityState !== 'visible') return null;
+                const x = bounds.left + bounds.width / 2, y = bounds.top + bounds.height / 2;
+                return target.contains(document.elementFromPoint(x, y)) ? [x, y] : null;
+            })()
+            """, in: webView) as? [Double])
+        InteractionTestWindow.deliverWindowEvents()
+        _ = try XCTUnwrap(ForegroundTestWindow.isReady(window, target: webView) && webView.url == page
+            && webView.navigationDelegate === preview && preview.documentLoader.currentNavigation === navigation
+            && preview.resourceContextIsActive && preview.viewportIsReady && !preview.hasContentInFlight
+            ? webView : nil, "Control-click lost the original foreground page")
+        let point = webView.convert(NSPoint(x: center[0], y: center[1]), to: nil)
+        let root = try XCTUnwrap(window.contentView)
+        let hit = try XCTUnwrap(root.hitTest(root.convert(point, from: nil)))
+        _ = try XCTUnwrap(hit === webView || hit.isDescendant(of: webView) ? hit : nil)
+        func event(_ type: NSEvent.EventType, pressure: Float) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: .control,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: pressure))
+        }
+        return try (event(.leftMouseDown, pressure: 1), event(.leftMouseUp, pressure: 0))
+    }
+
     @MainActor private func windowPoint(on element: String, in webView: WKWebView) throws -> NSPoint {
         let point = try XCTUnwrap(try evaluate("""
             (() => { const r = (\(element)).getBoundingClientRect();
@@ -514,22 +556,16 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         return webView.convert(NSPoint(x: point[0], y: point[1]), to: nil)
     }
 
-    @MainActor private func sendContextClick(on element: String, in webView: WKWebView,
-                                            controlClick: Bool = false) throws {
+    @MainActor private func sendContextClick(on element: String, in webView: WKWebView) throws {
         let window = try XCTUnwrap(webView.window)
         let location = try windowPoint(on: element, in: webView)
         func event(_ type: NSEvent.EventType) throws -> NSEvent {
-            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location, modifierFlags: controlClick ? .control : [],
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                 context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
         }
-        if controlClick {
-            webView.mouseDown(with: try event(.leftMouseDown))
-            webView.mouseUp(with: try event(.leftMouseUp))
-        } else {
-            webView.rightMouseDown(with: try event(.rightMouseDown))
-            webView.rightMouseUp(with: try event(.rightMouseUp))
-        }
+        webView.rightMouseDown(with: try event(.rightMouseDown))
+        webView.rightMouseUp(with: try event(.rightMouseUp))
     }
 }
 
@@ -539,6 +575,7 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
     enum Action: Equatable { case openLink, openImage, cancel, rejectOpen, editParagraph(String) }
     private let action: Action
     private let copyIdentifiers: Set<String>
+    private let waitsForEvaluation: Bool
     private var menu: NSMenu?
     private var timer: Timer?
     private var deadline = Date.distantPast
@@ -551,10 +588,11 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
     private(set) var diagnostics = "no native menu notification"
     private var usableMatchesSeen = 0
 
-    init(action: Action, copyIdentifiers: Set<String>, webView: WKWebView) {
+    init(action: Action, copyIdentifiers: Set<String>, webView: WKWebView, waitsForEvaluation: Bool = false) {
         self.action = action
         self.copyIdentifiers = copyIdentifiers
         self.webView = webView
+        self.waitsForEvaluation = waitsForEvaluation
     }
 
     func start() {
@@ -631,6 +669,7 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             return
         }
         guard let item = first,
+              !waitsForEvaluation || evaluation == .completed,
               item.isEnabled, item.action == NSSelectorFromString("openMenuTarget:"), item.target != nil else { return }
         performed = true
         if action != .cancel {

@@ -161,12 +161,15 @@ final class NativeWritingPolishGUITests: XCTestCase {
 
     @MainActor
     func testModesKeepWorkingSelectionAndDoNotRevealHiddenFindUntilExplicitNavigation() throws {
+        let foreground = try ForegroundTestWindow()
+        defer { foreground.restore() }
         let harness = InteractionTestWindow()
         defer { harness.close() }
         harness.settings.usesTypewriterScrolling = true
         harness.store.text = Self.markdown
-        harness.host(ContentView(document: harness.store, settings: harness.settings, onOpen: {}))
+        harness.host(ContentView(document: harness.store, settings: harness.settings, onOpen: {}), orderKey: false)
         let editor = try XCTUnwrap(harness.store.editorSession.textView)
+        try foreground.prepare(harness.window, target: editor)
         let nativeSource = editor.string as NSString
         let workingSelection = nativeSource.range(of: "🧭 修订位置")
         let firstMatch = nativeSource.range(of: "needle")
@@ -218,9 +221,18 @@ final class NativeWritingPolishGUITests: XCTestCase {
         }
 
         try switchMode(to: .read, in: harness)
-        try waitForHiddenPreviewQuery(in: harness)
+        try waitForHiddenPreviewQuery(in: harness, requiresForeground: true)
         let web = try XCTUnwrap(activePreview(in: harness))
         let preview = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator)
+        let destination = nativeSource.range(of: "Ordinary draft paragraph 72.")
+        XCTAssertNotEqual(destination.location, NSNotFound)
+        let targetLine = try XCTUnwrap(destination.location == NSNotFound ? nil
+            : nativeSource.substring(to: destination.location).components(separatedBy: "\n").count)
+        var route: [(line: Int?, editorPosition: Bool)] = []
+        let readObservation = harness.store.$editorJumpAnchor.dropFirst().compactMap { $0 }.sink {
+            route.append(($0.targetSourceLine, $0.editorPosition != nil))
+        }
+        defer { readObservation.cancel() }
         let scrollDetails = try harness.js("""
             (() => {
                 const target = Array.from(document.querySelectorAll('main > p')).find(
@@ -236,25 +248,21 @@ final class NativeWritingPolishGUITests: XCTestCase {
                     capturedTarget: anchor?.line === Number(target.getAttribute('data-md2-source-line'))};
             })()
             """, web) as? [String: Any]
+        // Request the mode change before a debounced scroll report can replace
+        // the live capture. The observed page anchor is only test evidence.
+        try switchMode(to: .write, in: harness)
         let previewScroll = scrollDetails?["positions"] as? [Double]
         let scrollWitness = previewScroll?.count == 3 ? previewScroll : nil
         XCTAssertTrue(scrollWitness.map { $0[2] > $0[0] + 300 } == true)
-        // Request the switch straight away, before a debounced scroll report
-        // can substitute for the fresh position of the live page.
-        var route: [(line: Int?, editorPosition: Bool)] = []
-        let readObservation = harness.store.$editorJumpAnchor.dropFirst().compactMap { $0 }.sink {
-            route.append(($0.targetSourceLine, $0.editorPosition != nil))
-        }
-        defer { readObservation.cancel() }
-        try switchMode(to: .write, in: harness)
-        let destination = nativeSource.range(of: "Ordinary draft paragraph 72.")
+        XCTAssertEqual(scrollDetails?["capturedTarget"] as? Bool, true)
+        XCTAssertEqual(scrollDetails?["movedFromAnchor"] as? Bool, true)
+        XCTAssertEqual(preview.modeCaptureOutcome, .moved)
+        XCTAssertTrue(route.contains { $0.line == targetLine }, "Read mode must publish the captured target line")
         do {
             try harness.waitForTarget(destination, in: editor,
                                       context: "Read navigation must take precedence over the passive source bookmark")
         } catch {
-            let targetLine = destination.location == NSNotFound ? nil
-                : nativeSource.substring(to: destination.location).components(separatedBy: "\n").count
-            print("MD2_READ_NAVIGATION observations=\(route.count) matchedTarget=\(targetLine != nil && route.contains { $0.line == targetLine }) "
+            print("MD2_READ_NAVIGATION observations=\(route.count) matchedTarget=\(route.contains { $0.line == targetLine }) "
                   + "anchorLines=\(route.map { $0.line ?? -1 }) nativePositions=\(route.map { $0.editorPosition }) "
                   + "previewScrollBeforeRequestedObserved=\(scrollWitness ?? []) "
                   + "anchorAvailable=\(scrollDetails?["anchorAvailable"] as? Bool == true) "
@@ -341,9 +349,20 @@ final class NativeWritingPolishGUITests: XCTestCase {
     }
 
     @MainActor
-    private func waitForHiddenPreviewQuery(in harness: InteractionTestWindow) throws {
+    private func waitForHiddenPreviewQuery(in harness: InteractionTestWindow, requiresForeground: Bool = false) throws {
         let web = try XCTUnwrap(activePreview(in: harness))
         let coordinator = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator)
+        let navigation = coordinator.documentLoader.currentNavigation
+        let page = coordinator.documentLoader.documentPageURL
+        let foregroundReady: (() throws -> Bool)? = requiresForeground ? {
+            InteractionTestWindow.deliverWindowEvents()
+            _ = try XCTUnwrap(self.activePreview(in: harness) === web && web.navigationDelegate === coordinator
+                && navigation != nil && coordinator.documentLoader.currentNavigation === navigation
+                && page != nil && coordinator.documentLoader.documentPageURL == page ? web : nil,
+                "The hidden Find query lost its original Read page")
+            return ForegroundTestWindow.isReady(harness.window, target: web) && web.url == page
+                && coordinator.viewportIsReady && !coordinator.hasContentInFlight
+        } : nil
         XCTAssertNil(coordinator.onOutlineMarginChange, "a document without headings does not measure room for an outline")
         try harness.waitForPage(
             """
@@ -356,7 +375,8 @@ final class NativeWritingPolishGUITests: XCTestCase {
                     && scrollY > 500 && rect.bottom > 0 && rect.top < innerHeight;
             })()
             """,
-            in: web, context: "a hidden Find query must build its matches without displacing the preview anchor"
+            in: web, context: "a hidden Find query must build its matches without displacing the preview anchor",
+            fixtureReady: foregroundReady
         )
     }
 

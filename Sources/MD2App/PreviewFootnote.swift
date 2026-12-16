@@ -74,7 +74,7 @@ enum PreviewFootnote {
             const width = document.documentElement.clientWidth, height = document.documentElement.clientHeight;
             if (rect.right <= 0 || rect.left >= width || rect.bottom <= 0 || rect.top >= height) return close();
             tip.setAttribute('aria-label', label);
-            document.body.appendChild(tip);
+            document.body.prepend(tip);
             const above = rect.top, below = height - rect.bottom;
             const inset = 12, gap = 12; // allow for the superscript's raised baseline
             const room = Math.max(above, below) - inset - gap;

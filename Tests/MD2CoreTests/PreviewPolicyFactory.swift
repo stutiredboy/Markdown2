@@ -3,6 +3,99 @@ import Foundation
 /// The same policy factory is used by the live closure and the no-board tests.
 @MainActor
 enum PreviewPolicyFactory {
+    static func makeHosted(
+        sample: PreviewCopySample, text: String, href: String?, page: URL,
+        check: @escaping () throws -> Void, context: @escaping () throws -> Bool,
+        plan: @escaping () throws -> DedicatedContentPlan,
+        reference: (DedicatedContentPlan, () throws -> Void) throws -> Data,
+        install: () throws -> Bool
+    ) throws -> PreviewCopyRepresentations {
+        try check()
+        guard try context(), PreviewCopyRepresentations.isPreviewPage(page) else { throw ClipboardFault.context }
+        let content = try plan()
+        guard content.sample == sample, content.evidenceMatches(text: text, href: href, page: page)
+        else { throw ClipboardFault.preparation }
+        let fixture = HostedRTFFixture(sample: sample, theme: content.theme)
+        guard fixture.text == text, fixture.href == href else { throw ClipboardFault.preparation }
+
+        // Exercise the read barriers on known bytes before calling the
+        // platform importer. The actual finite reference gets the same check.
+        let archives = try HostedPreviewArchive.references(for: content)
+        let hosted = PreviewCopyRepresentations.HostedContent(plan: content, archives: archives)
+        func policy(_ rtf: Data) -> PreviewCopyRepresentations {
+            .init(text: text, href: href, page: page, styles: [:], rtf: rtf, hosted: hosted)
+        }
+        try exerciseHostedPolicy(policy(Data([0x41])), check: check)
+        func validateBinding() throws {
+            try check()
+            guard try context(), try plan() == content else { throw ClipboardFault.context }
+        }
+        try validateBinding()
+        let bytes = try reference(content, validateBinding)
+        try validateBinding()
+        guard (1...65_536).contains(bytes.count),
+              PreviewRTFReference.matches(bytes, text: text, href: nil)
+        else { throw ClipboardFault.preparation }
+        let result = policy(bytes)
+        try exerciseHostedPolicy(result, check: check)
+        try validateBinding()
+        guard try install() else { throw ClipboardFault.context }
+        try check()
+        return result
+    }
+
+    static func exerciseHostedPolicy(_ policy: PreviewCopyRepresentations, check: () throws -> Void) throws {
+        typealias Type = PreviewCopyRepresentations.PasteType
+        let row = PreviewCopyRepresentations.row166
+        let top = PreviewCopyRepresentations.board166
+        let clear = 10
+        guard let hosted = policy.hosted, let rtf = policy.rtf,
+              let archive = hosted.archives.min(by: { $0.lexicographicallyPrecedes($1) }),
+              let alternate = hosted.archives.first(where: { $0 != archive }),
+              let custom = PreviewCopyRepresentations.customVectors.first else { throw ClipboardFault.preparation }
+        let original = [archive, rtf, hosted.plan.h, Data(policy.text.utf8), custom,
+                        Data([0xff, 0xfe]) + Data(policy.text.utf16.flatMap {
+                            [UInt8(truncatingIfNeeded: $0), UInt8(truncatingIfNeeded: $0 >> 8)]
+                        })]
+        var reads: [Type] = []
+        func capture(_ payloads: [Data], order: [Type] = row, generation: Int = clear + 2,
+                     reference: ClipboardSample? = nil) throws -> ClipboardSample {
+            reads.removeAll()
+            try check()
+            return try policy.capture(reference: reference, generation: { generation },
+                metadata: { (top, [order]) }, types: { $0 }, data: { _, type in
+                    reads.append(type)
+                    return row.firstIndex(of: type).map { payloads[$0] }
+                }, check: check, clearedGeneration: clear, diagnose: false)
+        }
+        func rejecting(_ expected: ClipboardFault, reads expectedReads: [Type],
+                       _ attempt: () throws -> ClipboardSample) throws {
+            let outcome = Result(catching: attempt)
+            guard case let .failure(error) = outcome else { throw ClipboardFault.preparation }
+            guard error as? ClipboardFault == expected, reads == expectedReads else {
+                throw error
+            }
+        }
+        let frozen = try capture(original)
+        guard reads == row, try capture(original, reference: frozen) == frozen, reads == row
+        else { throw ClipboardFault.preparation }
+        try rejecting(.unapproved, reads: []) { try capture(original, order: Array(row.reversed())) }
+        try rejecting(.ownership, reads: []) { try capture(original, generation: clear + 3) }
+        for index in original.indices {
+            var changed = original
+            changed[index][changed[index].startIndex] ^= 1
+            let prefix = Array(row.prefix(index + 1))
+            try rejecting(.incomplete, reads: prefix) { try capture(changed) }
+            try rejecting(.representationBytes, reads: prefix) { try capture(changed, reference: frozen) }
+        }
+        var equivalentArchive = original
+        equivalentArchive[0] = alternate
+        guard try capture(equivalentArchive).contents != frozen.contents else { throw ClipboardFault.preparation }
+        try rejecting(.representationBytes, reads: [row[0]]) {
+            try capture(equivalentArchive, reference: frozen)
+        }
+    }
+
     static func make(
         supervised: Bool, sample: PreviewCopySample, text: String, href: String?, page: URL,
         styles: () throws -> [String: Set<String>],

@@ -12,6 +12,8 @@ final class HalfScreenWindowGUITests: XCTestCase {
     }
 
     @MainActor private func checkHalfScreen(_ trial: PreviewScrollTrackGroup.Trial) throws -> PreviewScrollTrackGroup.Sample {
+        let foreground = try ForegroundTestWindow()
+        defer { foreground.restore() }
         let h = InteractionTestWindow()
         defer { h.close() }
         h.settings.language = PreviewScrollTrackGroup.reviewedPreviewLanguage
@@ -23,7 +25,7 @@ final class HalfScreenWindowGUITests: XCTestCase {
         // constraints can actually clamp the requested window size.
         let root = NSHostingView(rootView: ContentView(document: h.store, settings: h.settings, onOpen: {}))
         h.window.contentView = root
-        h.window.makeKeyAndOrderFront(nil)
+        try foreground.prepare(h.window, target: root)
         h.spin(until: { !h.descendants(NSTableView.self).isEmpty })
         XCTAssertFalse(h.descendants(NSTableView.self).isEmpty, "the outline starts open")
 
@@ -50,13 +52,21 @@ final class HalfScreenWindowGUITests: XCTestCase {
         h.store.requestMode(.read)
         h.spin(until: { !h.descendants(WKWebView.self).isEmpty })
         let web = try XCTUnwrap(h.descendants(WKWebView.self).first)
+        let preview = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator)
         try h.waitForPage("""
             document.querySelector('main h1')?.textContent === 'Edited Document'
               && document.querySelectorAll('main p').length === 120
               && document.documentElement.scrollHeight > innerHeight
               && innerWidth > 700
-            """, in: web,
-                          context: "edited text in half-screen Read")
+            """, in: web, context: "edited text in half-screen Read", fixtureReady: {
+            InteractionTestWindow.deliverWindowEvents()
+            _ = try XCTUnwrap(web.window === h.window && web.navigationDelegate === preview ? web : nil,
+                              "The half-screen preview lost its original host")
+            guard let page = preview.documentLoader.documentPageURL else { return false }
+            return ForegroundTestWindow.isReady(h.window, target: web) && preview.resourceContextIsActive
+                && preview.viewportIsReady && !preview.hasContentInFlight
+                && preview.documentLoader.currentNavigation != nil && web.url == page
+        })
         XCTAssertEqual(h.window.frame.width, 720, accuracy: 1)
         let viewport = web.convert(web.bounds, to: nil)
         XCTAssertGreaterThan(viewport.width, 700)

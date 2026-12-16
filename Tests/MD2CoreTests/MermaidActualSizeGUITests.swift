@@ -22,6 +22,8 @@ final class MermaidActualSizeGUITests: XCTestCase, RenderedPageTesting {
 
     @MainActor
     func testEightNodesAtActualSizeAndEscapeRestoresReader() throws {
+        let foreground = try ForegroundTestWindow()
+        defer { foreground.restore() }
         let h = InteractionTestWindow()
         defer { h.close() }
         let filler = String(repeating: "This paragraph wraps across several lines before the diagram in the narrow reading column.\n\n", count: 40)
@@ -32,8 +34,9 @@ final class MermaidActualSizeGUITests: XCTestCase, RenderedPageTesting {
             onEscape: { findDismissals += 1; return true },
             findQuery: .constant(""), findNavigation: .constant(nil), focusToken: nil,
             typography: TypographySettings(fontSize: 32))
-        h.host(preview, width: 420, height: 440)
+        h.host(preview, width: 420, height: 440, orderKey: false)
         let web = try XCTUnwrap(h.descendants(WKWebView.self).first)
+        try foreground.prepare(h.window, target: web)
         try h.waitForPage("innerWidth === 420 && \(openButton)?.hidden === false", in: web,
                           context: "wide diagram in a 420 CSS px preview")
         let coordinator = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator)
@@ -58,16 +61,19 @@ final class MermaidActualSizeGUITests: XCTestCase, RenderedPageTesting {
             return responder === web || responder.isDescendant(of: web)
         }
         if !ownsNativeFocus() { XCTAssertTrue(h.window.makeFirstResponder(web)) }
-        try h.waitForPage("\(canvas)?.contains(window.originalDiagram) === true && document.activeElement === \(canvas)",
+        try h.waitForPage("""
+            \(canvas)?.contains(window.originalDiagram) === true && document.activeElement === \(canvas)
+              && \(canvas).scrollWidth > \(canvas).clientWidth
+            """,
                           in: web, context: "the original SVG opened in the keyboard scroll area", requireKeyWindow: true,
-                          activateOrdinaryWindow: {
-            NSApp.activate(ignoringOtherApps: true)
-            h.window.makeKeyAndOrderFront(nil)
-        }, observation: .mermaidKeyboardPan)
+                          observation: .mermaidKeyboardPan, fixtureReady: {
+            ForegroundTestWindow.isReady(h.window, target: web) && ownsNativeFocus()
+        })
 
         let width = try XCTUnwrap(try h.js("window.originalDiagram.getBoundingClientRect().width", web) as? Double)
         XCTAssertEqual(width, initial[2], accuracy: 1)
-        _ = try XCTUnwrap(h.window.isKeyWindow && ownsNativeFocus() ? web : nil, "Keyboard input lost its native target")
+        _ = try XCTUnwrap(ForegroundTestWindow.isReady(h.window, target: web) && ownsNativeFocus() ? web : nil,
+                          "Keyboard input lost its native target")
         h.window.sendEvent(try key("\u{f703}", code: 124, in: web))
         try h.waitForPage("\(canvas)?.scrollLeft > 0", in: web, context: "right arrow pans the diagram",
                           observation: .mermaidKeyboardPan)

@@ -66,7 +66,6 @@ final class PreviewFootnoteGUITests: XCTestCase {
         let after = try h.js("""
             (() => {
                 const previous = window.__md2FootnoteDiagnostic;
-                delete window.__md2FootnoteDiagnostic;
                 const main = document.querySelector('main');
                 const blocks = Array.from(main?.children ?? []);
                 const definitions = [...document.querySelectorAll('section.footnotes li')];
@@ -100,19 +99,26 @@ final class PreviewFootnoteGUITests: XCTestCase {
                           "blockIsFootnotes", "blockLayoutMatches", "blockHasNewTrailingBreak", "tooltipOutsideMain"].map { key in
             "\(key)=\((after?[key] as? Bool).map(String.init) ?? "unavailable")"
         }.joined(separator: " ")
-        XCTAssertTrue(visibleBody == before,
+        XCTAssertTrue(before?.isEmpty == false && visibleBody == before,
                       "MD2_FOOTNOTE_TEXT \(FootnoteTextObservation.difference(before: before, after: visibleBody)) "
                       + "\(comparison) definitionCount=\(after?["definitionCount"] as? Int ?? 0) "
                       + "firstBlockDiff=\(after?["firstBlockDiff"] as? Int ?? -1) "
                       + "blockLengthDelta=\(after?["blockLengthDelta"] as? Int ?? 0)")
+        for key in ["rawBodyMatches", "mainMatches", "rawMainMatches", "sameBlocks", "definitionsMatch", "tooltipOutsideMain"] {
+            XCTAssertEqual(after?[key] as? Bool, true, key)
+        }
         XCTAssertEqual(try h.js("scrollY", web) as? Double, 0)
         XCTAssertEqual(try h.js("document.elementFromPoint(\(point.x), \(point.y)) === \(second)", web) as? Bool, true)
 
         try capture("footnote-bilingual", web)
         try h.dragMouse(to: NSPoint(x: 15, y: 15), in: web)
         try h.waitForPage("!\(tip)", in: web, context: "pointer leaves the reference")
+        XCTAssertEqual(try h.js("document.body.innerText", web) as? String, before)
+        XCTAssertEqual(try h.js("document.querySelector('main').innerText === window.__md2FootnoteDiagnostic.main", web) as? Bool, true)
         try h.dragMouse(to: point, in: web)
         try h.waitForPage("!!\(tip)", in: web, context: "reopened on hover")
+        XCTAssertEqual(try h.js("document.body.innerText", web) as? String, before)
+        XCTAssertEqual(try h.js("document.querySelector('main').innerText === window.__md2FootnoteDiagnostic.main", web) as? Bool, true)
         try h.click(at: point, in: web)
         try h.waitForPage("!\(tip) && scrollY > 500 && document.getElementById('fn-note').getBoundingClientRect().top < innerHeight",
                           in: web, context: "click still follows the definition link")

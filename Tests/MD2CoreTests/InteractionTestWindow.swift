@@ -104,7 +104,7 @@ final class InteractionTestWindow {
         self.window.isReleasedWhenClosed = false
         self.window.animationBehavior = .none
     }
-    func host<V: View>(_ root: V, width: CGFloat = 900, height: CGFloat = 650) {
+    func host<V: View>(_ root: V, width: CGFloat = 900, height: CGFloat = 650, orderKey: Bool = true) {
         window.title = store.displayTitle
         window.representedURL = store.fileURL
         window.setContentSize(NSSize(width: width, height: height))
@@ -114,7 +114,11 @@ final class InteractionTestWindow {
         host.autoresizingMask = [.width, .height]
         container.addSubview(host)
         window.contentView = container
-        window.makeKeyAndOrderFront(nil)
+        if orderKey {
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            window.orderFront(nil)
+        }
         spin(for: 0.4)
     }
     var screenBounds: NSRect { window.convertToScreen(window.contentView!.bounds) }
@@ -178,6 +182,7 @@ final class InteractionTestWindow {
                      supervisedCheck: (() throws -> Void)? = nil,
                      activateOrdinaryWindow: (() -> Void)? = nil,
                      observation: PageWaitObservation? = nil,
+                     fixtureReady: (() throws -> Bool)? = nil,
                      file: StaticString = #filePath, line: UInt = #line) throws {
         var satisfied = false
         var lastError: Error?
@@ -189,6 +194,12 @@ final class InteractionTestWindow {
         var activationRequested = false
         spin(until: {
             do { try supervisedCheck?() } catch { stopped = error; return true }
+            do {
+                if let fixtureReady, try !fixtureReady() { return false }
+            } catch {
+                stopped = error
+                return true
+            }
             if requireKeyWindow {
                 if attempts == 0, let activateOrdinaryWindow {
                     activationRequested = Self.prepareOrdinaryKeyWindow(deliverEvents: deliverTrackWindowEvents,
@@ -220,6 +231,12 @@ final class InteractionTestWindow {
             } catch {
                 lastError = error
                 if let observation { lastObservation = "subject=\(observation.label) javascriptFailed=true" }
+            }
+            do {
+                if let fixtureReady, try !fixtureReady() { satisfied = false }
+            } catch {
+                stopped = error
+                return true
             }
             return satisfied
         })
@@ -330,6 +347,10 @@ final class InteractionTestWindow {
     /// Deliver only window-system notifications queued for the XCTest host.
     /// AppKit's run loop alone may leave visibility notifications unread.
     func deliverTrackWindowEvents() {
+        Self.deliverWindowEvents()
+    }
+
+    static func deliverWindowEvents() {
         for _ in 0..<8 {
             guard let event = NSApp.nextEvent(matching: .appKitDefined, until: .now, inMode: .default,
                                              dequeue: true) else { break }
@@ -417,6 +438,58 @@ final class InteractionTestWindow {
     func spin(until predicate: () -> Bool, timeout: TimeInterval = 5) {
         let deadline = Date().addingTimeInterval(timeout)
         while !predicate(), Date() < deadline { _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01)) }
+    }
+}
+
+/// Explicit opt-in for native input tests that need a key, active fixture.
+@MainActor
+final class ForegroundTestWindow {
+    private let previousPolicy: NSApplication.ActivationPolicy
+    private var requestedActivation = false
+
+    init() throws {
+        let app = NSApplication.shared
+        let original = app.activationPolicy()
+        previousPolicy = original
+        do {
+            let regular = app.setActivationPolicy(.regular) && app.activationPolicy() == .regular
+            _ = try XCTUnwrap(regular ? true : nil, "Could not prepare the foreground fixture's activation policy")
+        } catch {
+            _ = app.setActivationPolicy(original)
+            throw error
+        }
+        app.finishLaunching()
+    }
+
+    func prepare(_ window: NSWindow, target: NSView, timeout: TimeInterval = 5) throws {
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        _ = try XCTUnwrap(target.window === window && window.canBecomeKey ? target : nil)
+        window.orderFront(nil)
+        if !requestedActivation {
+            requestedActivation = InteractionTestWindow.prepareOrdinaryKeyWindow(
+                deliverEvents: InteractionTestWindow.deliverWindowEvents,
+                windowState: { (target.window === window, Self.isReady(window, target: target)) },
+                activate: {
+                    NSApp.activate(ignoringOtherApps: true)
+                    window.makeKeyAndOrderFront(nil)
+                })
+        }
+        repeat {
+            InteractionTestWindow.deliverWindowEvents()
+            guard window.isVisible, target.window === window else { break }
+            if Self.isReady(window, target: target) { return }
+            _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        } while ContinuousClock.now < deadline
+        _ = try XCTUnwrap(nil as NSView?, "The foreground fixture lost its original window or native target")
+    }
+
+    static func isReady(_ window: NSWindow, target: NSView) -> Bool {
+        NSApp.isActive && window.isVisible && window.isKeyWindow && NSApp.keyWindow === window
+            && target.window === window && !target.isHiddenOrHasHiddenAncestor
+    }
+
+    func restore() {
+        XCTAssertTrue(NSApp.setActivationPolicy(previousPolicy), "Could not restore the fixture activation policy")
     }
 }
 

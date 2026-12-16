@@ -389,13 +389,19 @@ final class PreviewScrollTrackProbe {
     }
 
     private func reviewInput(_ trial: PreviewScrollTrackGroup.Trial, stage: Stage = .initial) throws -> Inventory {
+        let checksWorlds = trial.input.markdown != nil
+        let worldChecks = checksWorlds ? """
+            , typeof window.__md2CaptureAnchor === 'function',
+              typeof window.__md2RemoteImagesAllowed === 'undefined'
+            """ : ""
         let script = """
-            JSON.stringify([Array.from(document.scripts, e => [e.type, e.getAttribute('src'), e.textContent]),
+            [JSON.stringify([Array.from(document.scripts, e => [e.type, e.getAttribute('src'), e.textContent]),
               Array.from(document.querySelectorAll('*')).flatMap(e => Array.from(e.attributes)
                 .filter(a => a.name.startsWith('on')).map(a => [a.name, a.value])),
-              document.querySelectorAll('iframe,object,embed').length])
+              document.querySelectorAll('iframe,object,embed').length])\(worldChecks)]
             """
-        guard let rendered = try evaluate(script, at: stage, step: "domInventory") as? String else {
+        guard let output = try evaluate(script, at: stage, step: "domInventory") as? [Any],
+              output.count == (checksWorlds ? 3 : 1), let rendered = output.first as? String else {
             throw fail(stage, .javascript)
         }
         let observer = PreviewScrollTrackGroup.writeObserver
@@ -411,14 +417,11 @@ final class PreviewScrollTrackProbe {
         let expected = trial.input.reviewedInventory
         var pageWorldMatches: Bool?
         var clientWorldMatches: Bool?
-        if trial.input.markdown != nil {
-            let pageWorld = try evaluate("""
-                typeof window.__md2CaptureAnchor === 'function' && typeof window.__md2RemoteImagesAllowed === 'undefined'
-                """, at: stage, step: "pageWorld") as? Bool
+        if checksWorlds {
             let clientWorld = try evaluate("""
                 typeof window.__md2CaptureAnchor === 'undefined' && window.__md2RemoteImagesAllowed === false
                 """, at: stage, world: .defaultClient, step: "clientWorld") as? Bool
-            pageWorldMatches = pageWorld == true
+            pageWorldMatches = output[1] as? Bool == true && output[2] as? Bool == true
             clientWorldMatches = clientWorld == true
         } else if expectsDocumentStart {
             pageWorldMatches = try evaluate("typeof window.__md2TrackWrites === 'function'", at: stage,

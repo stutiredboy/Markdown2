@@ -222,6 +222,120 @@ final class PreviewFactoryTests: XCTestCase {
         }
     }
 
+    func testHostedAdmissionRequiresTheBoundLaunch() throws {
+        let source = "/tmp/synthetic/Tests/MD2CoreTests/NarrowPreviewGUITests.swift"
+        let bundle = URL(fileURLWithPath: "/tmp/synthetic/.build/Markdown2PackageTests.xctest")
+        let method = PreviewCopySample.bare.method + "()"
+        let ordinary = try PreviewCopyAdmission.prepare(source: source, bundle: bundle, sample: .bare,
+                                                        method: method, environment: [:])
+        XCTAssertNil(try PreviewHostedLaunch.open(admission: ordinary, source: source, bundle: bundle, environment: [:]))
+        let marker = ["MD2_HOSTED_COPY_REQUIRED": "1", "MD2_HOSTED_COPY_LAUNCH": "/tmp/synthetic/launch"]
+        let missing = ["GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request",
+                       "GITHUB_REPOSITORY": "stutiredboy/Markdown2", "GITHUB_REF": "refs/pull/109/merge"]
+        for rejected in [marker, missing] {
+            XCTAssertThrowsError(try PreviewHostedLaunch.open(admission: ordinary, source: source, bundle: bundle,
+                                                              environment: rejected))
+        }
+    }
+
+    func testHostedReferenceBindsThreeSamplesInBothThemes() throws {
+        for sample in PreviewCopySample.allCases {
+            for theme in DedicatedContentPlan.Theme.allCases {
+                let plan = DedicatedContentPlan(sample: sample, page: page, theme: theme)
+                let fixture = HostedRTFFixture(sample: sample, theme: theme)
+                XCTAssertEqual((fixture.paragraph as NSString).substring(with: fixture.selection), plan.text)
+                XCTAssertEqual(fixture.selection.location, sample == .code ? "Verify the checksum ".utf16.count : 0)
+                for css in [theme.paper, theme.ink, theme.codePaper, theme.accent, "color-scheme: \(theme.rawValue)"] {
+                    XCTAssertTrue(fixture.html.contains(css))
+                }
+                XCTAssertTrue(fixture.html.contains("<body><main><p>"))
+                XCTAssertFalse(fixture.html.contains(page.absoluteString))
+                let full = hostedAttributedSample(fixture)
+                let raw = try XCTUnwrap(full.attributedSubstring(from: fixture.selection)
+                    .rtf(from: NSRange(location: 0, length: fixture.selection.length)))
+                let expected = sample == .link
+                    ? try XCTUnwrap(PreviewRTFReference.nativeAutolink(from: raw, link: plan.text)) : raw
+                var imports = 0
+                try NativeTestClipboard.enterPreview(prepare: {
+                    try PreviewPolicyFactory.makeHosted(sample: sample, text: plan.text, href: plan.href, page: self.page,
+                        check: {}, context: { true }, plan: { plan }, reference: { bound, check in
+                            XCTAssertEqual(bound, plan)
+                            return try PreviewRTFReference.hosted(fixture) { html in
+                                try check()
+                                XCTAssertEqual(html, fixture.html)
+                                imports += 1
+                                return full
+                            }
+                        }, install: { true })
+                }, hasWitness: false) { produced in
+                    let policy = try XCTUnwrap(produced)
+                    XCTAssertEqual(imports, 2)
+                    XCTAssertEqual(policy.rtf, expected)
+                    XCTAssertTrue(policy.matches(.init(type: .rtf, bytes: expected)))
+                    if sample == .link { XCTAssertFalse(policy.matches(.init(type: .rtf, bytes: raw))) }
+                    let other = hostedAttributedSample(fixture, size: 17)
+                        .attributedSubstring(from: fixture.selection)
+                    let different = try XCTUnwrap(other.rtf(from: NSRange(location: 0, length: other.length)))
+                    XCTAssertFalse(policy.matches(.init(type: .rtf, bytes: different)))
+                    // WebKit constructs these as distinct CFMutableArrays.
+                    for attachments: [String: Any] in [[:], ["WebSubresources": NSMutableArray()],
+                        ["WebSubframeArchives": NSMutableArray()],
+                        ["WebSubresources": NSMutableArray(), "WebSubframeArchives": NSMutableArray()]] {
+                        let archive = try webArchive(plan.wMain, extras: attachments)
+                        XCTAssertTrue(policy.matches(.init(type: PreviewCopyRepresentations.row166[0], bytes: archive)),
+                                      "\(sample.rawValue) \(theme.rawValue) attachments=\(attachments.count)")
+                    }
+                }
+            }
+        }
+    }
+
+    func testHostedReferenceFailsBeforeTheBoardEntry() throws {
+        let sample = PreviewCopySample.link
+        let original = DedicatedContentPlan(sample: sample, page: page, theme: .light)
+        let fixture = HostedRTFFixture(sample: sample, theme: original.theme)
+        let valid = hostedAttributedSample(fixture)
+        let wrongLink = NSMutableAttributedString(attributedString: valid)
+        wrongLink.addAttribute(.link, value: URL(string: "https://example.test/other")!, range: fixture.selection)
+        let attachment = NSMutableAttributedString(attributedString: valid)
+        attachment.addAttribute(.attachment, value: NSTextAttachment(), range: NSRange(location: 0, length: 1))
+        for fault in ["missing", "href", "attachment", "bytes", "binding"] {
+            var plan = original
+            var imports = 0
+            var boardEntries = 0
+            XCTAssertThrowsError(try NativeTestClipboard.enterPreview(prepare: {
+                try PreviewPolicyFactory.makeHosted(sample: sample, text: original.text, href: original.href, page: self.page,
+                    check: {}, context: { true }, plan: { plan }, reference: { _, check in
+                        try PreviewRTFReference.hosted(fixture) { _ in
+                            try check()
+                            imports += 1
+                            switch fault {
+                            case "missing": return nil
+                            case "href": return wrongLink
+                            case "attachment": return attachment
+                            case "bytes" where imports == 2: return hostedAttributedSample(fixture, size: 17)
+                            case "binding": plan = DedicatedContentPlan(sample: sample, page: self.page, theme: .dark)
+                            default: break
+                            }
+                            try check()
+                            return valid
+                        }
+                    }, install: { XCTFail("failed preparation installed the native listener"); return false })
+            }, hasWitness: false) { _ in boardEntries += 1 })
+            XCTAssertEqual(imports, fault == "bytes" ? 2 : 1, fault)
+            XCTAssertEqual(boardEntries, 0, fault)
+        }
+    }
+
+    private func hostedAttributedSample(_ fixture: HostedRTFFixture, size: CGFloat = 16) -> NSAttributedString {
+        let full = NSMutableAttributedString(string: fixture.paragraph + "\n",
+                                              attributes: [.font: NSFont.systemFont(ofSize: size)])
+        if let href = fixture.href {
+            full.addAttribute(.link, value: URL(string: href)!, range: fixture.selection)
+        }
+        return full
+    }
+
     func testAutolinkServiceStructureAndSoleNativeBytes() throws {
         let link = DedicatedContentPlan.link
         let service = AutolinkRTFFixture.service(link)

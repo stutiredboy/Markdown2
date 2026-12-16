@@ -25,7 +25,9 @@ final class NarrowPreviewGUITests: XCTestCase {
             ]
             for document in documents {
                 try NativeTestClipboard.requireAvailable()
-                try copyAdmission(document.sample, method: #function).requireGate(gate)
+                let admission = try copyAdmission(document.sample, method: #function)
+                try admission.requireGate(gate)
+                let launch = try hostedLaunch(admission)
                 try gate?.authorizeWindow()
                 let host = InteractionTestWindow()
                 var closed = false
@@ -60,7 +62,7 @@ final class NarrowPreviewGUITests: XCTestCase {
                 let lines = try XCTUnwrap(geometry["lines"])
                 let scroll = try XCTUnwrap(geometry["horizontalScroll"])
                 let copied = try copySelection(document.text, from: web, in: host, method: #function,
-                                               sample: document.sample, gate: gate)
+                                               sample: document.sample, gate: gate, launch: launch)
                 let href = try host.js("document.querySelector('main a')?.getAttribute('href') ?? ''", web) as? String
                 print("420 CSS px, 16 px body, \(document.label): viewport=\(viewport), root=\(width), body=\(body), main=\(main), "
                       + "lines=\(lines), horizontal scroll=\(scroll), exact native copy=\(copied), exact href=\(href == (document.href ?? ""))")
@@ -74,7 +76,7 @@ final class NarrowPreviewGUITests: XCTestCase {
                 XCTAssertTrue(copied, document.label)
                 XCTAssertEqual(href, document.href ?? "", document.label)
                 closed = true
-                try closePreview(host, sample: document.sample, method: #function, gate: gate)
+                try closePreview(host, sample: document.sample, method: #function, gate: gate, launch: launch)
             }
         }
     }
@@ -83,6 +85,8 @@ final class NarrowPreviewGUITests: XCTestCase {
         try NativeTestClipboard.preparePreview(#function) {
             try NativeTestClipboard.requireAvailable()
             let gate = try hostGate(sample: .code, method: #function)
+            let launch = PreviewHostedLaunch.requested(ProcessInfo.processInfo.environment)
+                ? try hostedLaunch(copyAdmission(.code, method: #function)) : nil
             let previousPolicy = try prepareKeyWindowHost()
             defer { _ = NSApp.setActivationPolicy(previousPolicy) }
             let hash = String(repeating: "0123456789abcdef", count: 4)
@@ -124,7 +128,8 @@ final class NarrowPreviewGUITests: XCTestCase {
             XCTAssertEqual(geometry["proseFits"], 1)
             let lines = try XCTUnwrap(geometry["lines"])
             XCTAssertGreaterThan(lines, 1)
-            let copied = try copySelection(hash, from: web, in: host, method: #function, sample: .code, gate: gate)
+            let copied = try copySelection(hash, from: web, in: host, method: #function,
+                                           sample: .code, gate: gate, launch: launch)
             XCTAssertTrue(copied, "native copy preserves the exact inline selection")
             for selector in ["table", "pre"] {
                 let block = try XCTUnwrap(try host.js("""
@@ -150,7 +155,7 @@ final class NarrowPreviewGUITests: XCTestCase {
             }
             print("420 CSS px preview: 64-character inline-code hash spans \(lines) lines, page width \(try XCTUnwrap(geometry["page"])) px.")
             closed = true
-            try closePreview(host, sample: .code, method: #function, gate: gate)
+            try closePreview(host, sample: .code, method: #function, gate: gate, launch: launch)
         }
     }
 
@@ -361,7 +366,7 @@ final class NarrowPreviewGUITests: XCTestCase {
     }
 
     @MainActor private func closePreview(_ host: InteractionTestWindow, sample: PreviewCopySample, method: String,
-                                         gate: PreviewHostGate?) throws {
+                                         gate: PreviewHostGate?, launch: PreviewHostedLaunch?) throws {
         host.close()
         print("MD2_PREVIEW_CLOSE sample=\(sample.rawValue) returned=true")
         if let gate {
@@ -370,7 +375,12 @@ final class NarrowPreviewGUITests: XCTestCase {
             guard orderedOut else { throw ClipboardFault.cleanup }
             try gate.check()
         }
-        guard NativeTestClipboard.verifyLast(method) else { throw ClipboardFault.cleanup }
+        if let launch {
+            guard previewOrderedOut(host) else { throw ClipboardFault.cleanup }
+            try launch.check()
+        }
+        guard NativeTestClipboard.verifyLast(method, authorize: launch.map { $0.check })
+        else { throw ClipboardFault.cleanup }
         print("MD2_PREVIEW_CLOSE sample=\(sample.rawValue) verified=true")
     }
 
@@ -521,10 +531,10 @@ final class NarrowPreviewGUITests: XCTestCase {
 
     @MainActor private func copySelection(_ expected: String, from web: WKWebView, in host: InteractionTestWindow,
                                           method: String, sample: PreviewCopySample,
-                                          gate: PreviewHostGate?) throws -> Bool {
+                                          gate: PreviewHostGate?, launch: PreviewHostedLaunch?) throws -> Bool {
         let admission = try copyAdmission(sample, method: method)
         try admission.requireGate(gate)
-        let intent = admission.supervised ? "supervised" : "ordinary"
+        let intent = launch != nil ? "hosted" : (admission.supervised ? "supervised" : "ordinary")
         func trace(_ stage: String) {
             print("MD2_PREVIEW sample=\(sample.rawValue) intent=\(intent) stage=\(stage)")
         }
@@ -537,17 +547,53 @@ final class NarrowPreviewGUITests: XCTestCase {
         let page = probe.page
         let href = probe.href
         let timingToken = UUID().uuidString
+        let coordinator = launch == nil ? nil : web.navigationDelegate as? MarkdownPreviewView.Coordinator
+        let navigation = coordinator?.documentLoader.currentNavigation
+        let appearance = launch == nil ? nil : web.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
         var prepared: DedicatedContentPlan?
         var validateBeforeBoard: (() throws -> Void)?
+
+        @MainActor func checkHostedContext() throws {
+            guard let launch else { return }
+            try launch.check()
+            guard ForegroundTestWindow.isReady(host.window, target: web), ownsCopyFocus(web, window: host.window),
+                  let coordinator, web.navigationDelegate === coordinator,
+                  coordinator.resourceContextIsActive, coordinator.viewportIsReady, !coordinator.hasContentInFlight,
+                  let navigation, coordinator.documentLoader.currentNavigation === navigation,
+                  coordinator.documentLoader.documentPageURL == page, web.url == page,
+                  let appearance, web.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == appearance
+            else { throw ClipboardFault.context }
+        }
 
         return try NativeTestClipboard.run(method, preview: { [self] witness in
             let limit = deadline()
             @MainActor func check() throws {
                 try gate?.check()
+                try checkHostedContext()
                 try limit()
                 if let witness {
                     do { try witness.ensureLive() } catch { throw ClipboardFault.witness }
                 }
+            }
+            if launch != nil {
+                try admission.checkPeer(witness)
+                let policy = try PreviewPolicyFactory.makeHosted(sample: sample, text: expected, href: href, page: page,
+                    check: check, context: { try probe.context({ 0 }, check) }, plan: { try probe.plan(check) },
+                    reference: { plan, bound in
+                        trace("reference-start")
+                        let bytes = try hostedRTF(plan, check: check, binding: bound)
+                        trace("reference-verified")
+                        return bytes
+                    }, install: {
+                        try installCopyTiming(token: timingToken, page: page, expected: expected, selector: sample.selector,
+                                              web: web, check: check, strictRange: true)
+                    })
+                validateBeforeBoard = {
+                    guard try probe.context({ 0 }, check), try probe.plan(check) == policy.hosted?.plan
+                    else { throw ClipboardFault.context }
+                }
+                trace("prepared")
+                return policy
             }
             evidence?.mark(.factory, .ok)
             let policy = try PreviewPolicyFactory.make(supervised: admission.supervised, sample: sample,
@@ -591,36 +637,42 @@ final class NarrowPreviewGUITests: XCTestCase {
             if policy.isDedicated { print("MD2_TIMING installed=true") }
             trace("prepared")
             return policy
-        }, previewEvent: trace, previewCancellation: { try gate?.check() },
+        }, previewEvent: trace, previewCancellation: {
+            try gate?.check()
+            try checkHostedContext()
+        },
            previewRevalidation: { try validateBeforeBoard?() }) { scope, _ in
             @MainActor func current() throws -> Bool {
                 try gate?.check()
+                try checkHostedContext()
                 if admission.supervised, prepared == nil { return false }
                 return try probe.context({ scope.operation }, scope.ensureCurrentOperation)
             }
             let operation = scope.operation + 1
             @MainActor func checkTimingBoundary() throws {
                 try gate?.check()
+                try checkHostedContext()
                 try scope.ensureCurrentOperation()
                 guard scope.operation == operation, ownsCopyFocus(web, window: host.window) else {
                     throw ClipboardFault.context
                 }
             }
             var timing: ControlledPasteboard.PreviewTiming?
-            if admission.supervised {
+            if admission.supervised || launch != nil {
                 timing = ControlledPasteboard.PreviewTiming(arm: { [self] in
                     let armed = try callCopyTiming("return globalThis.__md2TrialCopyTiming?.arm(token) === true",
                                                   token: timingToken, web: web, check: checkTimingBoundary) as? Bool == true
-                    print("MD2_TIMING armed=\(armed)")
+                    if admission.supervised { print("MD2_TIMING armed=\(armed)") }
                     return armed
                 }, awaitSignal: { [self] in
                     let result = try callCopyTiming("return await globalThis.__md2TrialCopyTiming?.wait(token) ?? null",
                                                     token: timingToken, web: web, check: checkTimingBoundary)
-                    return verifyCopyTiming(result, phase: "beforeRead")
+                    return verifyCopyTiming(result, phase: "beforeRead", log: admission.supervised)
                 }, valid: { [self] in
                     let result = try callCopyTiming("return globalThis.__md2TrialCopyTiming?.peek(token) ?? null",
                                                     token: timingToken, web: web, check: checkTimingBoundary)
-                    guard verifyCopyTiming(result, phase: "recheck") else { return false }
+                    guard verifyCopyTiming(result, phase: "recheck", log: admission.supervised) else { return false }
+                    if launch != nil { return true }
                     return try current()
                 })
             }
@@ -632,6 +684,7 @@ final class NarrowPreviewGUITests: XCTestCase {
                 if admission.supervised { print("MD2_TIMING sendReturned=\(sent)") }
                 return sent
             }
+            if launch != nil { trace("dispatched") }
             while try !scope.pollPreviewCopy() {
                 _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
             }
@@ -641,10 +694,57 @@ final class NarrowPreviewGUITests: XCTestCase {
     }
 
 
+    private func hostedLaunch(_ admission: PreviewCopyAdmission) throws -> PreviewHostedLaunch? {
+        try PreviewHostedLaunch.open(admission: admission, source: #filePath,
+            bundle: Bundle(for: NarrowPreviewGUITests.self).bundleURL, environment: ProcessInfo.processInfo.environment)
+    }
+
+    @MainActor private final class HostedHTMLImport {
+        enum State { case waiting, completed(NSAttributedString?), closed }
+        var state = State.waiting
+
+        func complete(_ value: NSAttributedString?) {
+            guard case .waiting = state else { return }
+            state = .completed(value)
+        }
+    }
+
+    // Created and unwrapped on the main thread within one completion call.
+    private struct HostedHTMLValue: @unchecked Sendable {
+        let attributedString: NSAttributedString?
+    }
+
+    @MainActor private func hostedRTF(_ plan: DedicatedContentPlan, check: () throws -> Void,
+                                      binding: () throws -> Void) throws -> Data {
+        let fixture = HostedRTFFixture(sample: plan.sample, theme: plan.theme)
+        return try PreviewRTFReference.hosted(fixture) { html in
+            try binding()
+            let result = HostedHTMLImport()
+            defer { result.state = .closed }
+            NSAttributedString.loadFromHTML(string: html, options: [:]) { value, _, error in
+                guard Thread.isMainThread else { return }
+                let received = HostedHTMLValue(attributedString: error == nil ? value : nil)
+                MainActor.assumeIsolated {
+                    result.complete(received.attributedString)
+                }
+            }
+            while case .waiting = result.state {
+                _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                // Keep checking the native host while this independent import
+                // completes. The DOM proof runs at either side of the call.
+                try check()
+            }
+            try binding()
+            guard case let .completed(value?) = result.state else { throw ClipboardFault.preparation }
+            return value
+        }
+    }
+
     @MainActor private func installCopyTiming(token: String, page: URL, expected: String, selector: String,
-                                              web: WKWebView, check: () throws -> Void) throws -> Bool {
+                                              web: WKWebView, check: () throws -> Void, strictRange: Bool = false) throws -> Bool {
         let result = try callCopyTiming(Self.copyTimingListener, token: token, web: web,
-                                        arguments: ["page": page.absoluteString, "expected": expected, "selector": selector],
+                                        arguments: ["page": page.absoluteString, "expected": expected, "selector": selector,
+                                                    "strictRange": strictRange],
                                         check: check)
         return result as? Bool == true
     }
@@ -664,16 +764,16 @@ final class NarrowPreviewGUITests: XCTestCase {
         return value
     }
 
-    private func verifyCopyTiming(_ value: Any, phase: String) -> Bool {
+    private func verifyCopyTiming(_ value: Any, phase: String, log: Bool = true) -> Bool {
         let result = value as? [String: Any] ?? [:]
         let known = ["none", "early", "duplicate", "untrusted", "cancelled", "context", "blur"]
         let reason = (result["failure"] as? String).flatMap { known.contains($0) ? $0 : nil } ?? "unavailable"
         func bit(_ field: String) -> Bool { result[field] as? Bool == true }
         let valid = bit("ok") && bit("unique") && bit("trusted") && bit("uncancelled") &&
             bit("context") && bit("signalled") && reason == "none"
-        print("MD2_TIMING phase=\(phase) readyAtRequest=\(bit("readyAtRequest")) signal=\(bit("signalled")) " +
+        if log { print("MD2_TIMING phase=\(phase) readyAtRequest=\(bit("readyAtRequest")) signal=\(bit("signalled")) " +
               "unique=\(bit("unique")) trusted=\(bit("trusted")) uncancelled=\(bit("uncancelled")) " +
-              "context=\(bit("context")) accepted=\(valid) category=\(reason)")
+              "context=\(bit("context")) accepted=\(valid) category=\(reason)") }
         return valid
     }
 
@@ -688,6 +788,8 @@ if (!target || !selection || selection.rangeCount !== 1 || selection.toString() 
 const initial = selection.getRangeAt(0);
 const start = initial.startContainer, end = initial.endContainer;
 const startOffset = initial.startOffset, endOffset = initial.endOffset;
+const {anchorNode, anchorOffset, focusNode, focusOffset} = selection;
+const href = target.getAttribute("href");
 if (!target.contains(start) || !target.contains(end) || !doc.hasFocus()) return false;
 let armed = false, event = null, events = 0, signalled = false, failure = "none", channel = null;
 let settle;
@@ -699,6 +801,8 @@ function sameContext() {
     const current = doc.getSelection();
     if (!current || current.rangeCount !== 1 || current.toString() !== expected) return false;
     const range = current.getRangeAt(0);
+    if (strictRange && (range !== initial || current.anchorNode !== anchorNode || current.anchorOffset !== anchorOffset ||
+        current.focusNode !== focusNode || current.focusOffset !== focusOffset || target.getAttribute("href") !== href)) return false;
     return range.startContainer === start && range.startOffset === startOffset &&
         range.endContainer === end && range.endOffset === endOffset;
 }

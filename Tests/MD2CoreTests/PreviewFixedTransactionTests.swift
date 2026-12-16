@@ -23,9 +23,9 @@ private final class ArchiveMemoryBoard: ClipboardBoard {
         self.nativeText = sample.text
     }
 
-    func publish() {
+    func publish(generationChanges: Int = 1) {
         writes += 1
-        generation += 1
+        generation += generationChanges
         current = true
     }
 
@@ -49,6 +49,16 @@ private final class ArchiveMemoryBoard: ClipboardBoard {
 
     func capturePreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
                         check: () throws -> Void) throws -> ClipboardSample {
+        try capturePreview(policy, reference: reference, clearedGeneration: nil, check: check)
+    }
+
+    func captureHostedPreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
+                              clearedGeneration: Int, check: () throws -> Void) throws -> ClipboardSample {
+        try capturePreview(policy, reference: reference, clearedGeneration: clearedGeneration, check: check)
+    }
+
+    private func capturePreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
+                                clearedGeneration: Int?, check: () throws -> Void) throws -> ClipboardSample {
         candidateCaptures += 1
         return try policy.capture(reference: reference, generation: { generation }, metadata: {
             if !self.metadataPresent { return nil }
@@ -58,7 +68,7 @@ private final class ArchiveMemoryBoard: ClipboardBoard {
             self.dataReads.append(field)
             self.onRead?()
             return self.bytes[field]
-        }, check: check)
+        }, check: check, clearedGeneration: clearedGeneration, diagnose: policy.hosted == nil)
     }
 }
 
@@ -196,6 +206,64 @@ final class PreviewFixedTransactionTests: XCTestCase {
             }
         }
         print("MD2_ARCHIVE_TRANSACTIONS samples=3 driftOrNativeText=24 complete=true")
+    }
+
+    func testHostedMutationStopsWithoutFurtherReadsOrRecovery() throws {
+        let vectors = try FixedPreviewVectors()
+        let known = try XCTUnwrap(vectors.samples["bare"])
+        let dedicated = try vectors.policy("bare")
+        let plan = try XCTUnwrap(dedicated.dedicatedContent)
+        let archives = try HostedPreviewArchive.references(for: plan)
+        let archive = try XCTUnwrap(archives.first)
+        let policy = PreviewCopyRepresentations(text: plan.text, href: plan.href, page: plan.page, styles: [:],
+            rtf: known.row[1], hosted: .init(plan: plan, archives: archives))
+        func transaction(changeCount: Int = 2) throws -> (ControlledPasteboard, ArchiveMemoryBoard) {
+            let board = ArchiveMemoryBoard(known)
+            board.bytes[0] = archive
+            let scope = try ControlledPasteboard(board: board, initial: .empty)
+            scope.setPreviewPolicy(policy)
+            try scope.beginCopy(context: { true }, timing: valid)
+            try scope.dispatchCopy(context: { true }) {
+                board.publish(generationChanges: changeCount)
+                return true
+            }
+            return (scope, board)
+        }
+        func assertStopped(_ scope: ControlledPasteboard, _ board: ArchiveMemoryBoard, reads: [Int]) {
+            expect(.stopped, try scope.pollPreviewCopy())
+            expect(.stopped, try scope.finish())
+            expect(.stopped, try scope.verifyTeardown())
+            XCTAssertEqual(board.dataReads, reads)
+            XCTAssertEqual(board.writes, 1)
+            XCTAssertEqual(board.clears, 1)
+            XCTAssertFalse(scope.didRestore)
+        }
+        for index in PreviewCopyRepresentations.row166.indices {
+            let prefix = Array(0...index)
+            for afterFirst in [false, true] {
+                let (scope, board) = try transaction()
+                if afterFirst { XCTAssertTrue(try scope.pollPreviewCopy()) }
+                let priorReads = board.dataReads
+                var mutated = try XCTUnwrap(board.bytes[index])
+                mutated[mutated.startIndex] ^= 1
+                board.bytes[index] = mutated
+                if afterFirst { expect(.representationBytes, try scope.observeCopy(context: { true })) }
+                else { expect(.incomplete, try scope.pollPreviewCopy()) }
+                assertStopped(scope, board, reads: priorReads + prefix)
+            }
+        }
+        let (wrongGeneration, changed) = try transaction(changeCount: 3)
+        expect(.ownership, try wrongGeneration.pollPreviewCopy())
+        assertStopped(wrongGeneration, changed, reads: [])
+        let (validScope, validBoard) = try transaction()
+        XCTAssertTrue(try validScope.pollPreviewCopy())
+        try validScope.observeCopy(context: { true })
+        XCTAssertTrue(try validScope.consumeCopy(expected: plan.text))
+        try validScope.finish()
+        try validScope.verifyTeardown()
+        XCTAssertTrue(validScope.didRestore)
+        XCTAssertEqual(validBoard.clears, 2)
+        XCTAssertEqual(validBoard.writes, 1)
     }
 
     func testMissingProofTimingProtectionAndCleanupNeverReadOrWrite() throws {

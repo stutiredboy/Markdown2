@@ -200,8 +200,65 @@ jobs:
         env:
           MD2_RUN_GUI_TESTS: "1"
           MD2_EXPECT_PANDOC: "1"
+          MD2_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          MD2_RUNNER_OS: ${{ runner.os }}
+          MD2_RUNNER_ARCH: ${{ runner.arch }}
+          MD2_CALLER_REF: ${{ github.workflow_ref }}
+          MD2_CALLER_SHA: ${{ github.workflow_sha }}
+          MD2_JOB_REPO: ${{ job.workflow_repository }}
+          MD2_JOB_WORKFLOW: ${{ job.workflow_file_path }}
+          MD2_JOB_SHA: ${{ job.workflow_sha }}
+          MD2_PR_NUMBER: ${{ github.event.number }}
+          MD2_PR_BASE_ID: ${{ github.event.pull_request.base.repo.id }}
+          MD2_PR_HEAD_ID: ${{ github.event.pull_request.head.repo.id }}
+          MD2_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MD2_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -o pipefail
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_REPOSITORY" == stutiredboy/Markdown2 &&
+                "$GITHUB_REF" == refs/pull/109/merge ]]; then
+            export NSUnbufferedIO=YES
+            export MD2_HOSTED_COPY_REQUIRED=1
+            prepare_hosted_copy() {
+              local tree_parents workspace swift xctest developer lock
+              [[ "$MD2_RUNNER_ENVIRONMENT" == github-hosted && "$MD2_RUNNER_OS" == macOS &&
+                 "$MD2_RUNNER_ARCH" == ARM64 && "$(uname -m)" == arm64 &&
+                 "$(sw_vers -productVersion)" == 26.* &&
+                 "$GITHUB_REPOSITORY_ID" == 1260027738 && "$MD2_PR_NUMBER" == 109 &&
+                 "$MD2_PR_BASE_ID" == 1260027738 && "$MD2_PR_HEAD_ID" == 1260027738 &&
+                 "$GITHUB_BASE_REF" == main && "$GITHUB_HEAD_REF" == stutiredboy/squad-md2-qa-fixes &&
+                 "$MD2_CALLER_REF" == "$GITHUB_REPOSITORY/.github/workflows/pr-verify.yml@$GITHUB_REF" &&
+                 "$MD2_CALLER_SHA" == "$GITHUB_SHA" && "$MD2_JOB_REPO" == "$GITHUB_REPOSITORY" &&
+                 "$MD2_JOB_WORKFLOW" == .github/workflows/verify.yml && "$MD2_JOB_SHA" == "$GITHUB_SHA" &&
+                 "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ &&
+                 "$(git rev-parse HEAD)" == "$GITHUB_SHA" &&
+                 "$(stat -f %u /dev/console)" == "$(id -u)" &&
+                 "$MD2_RUN_GUI_TESTS" == 1 && "$MD2_EXPECT_PANDOC" == 1 ]] || return 1
+              tree_parents="$(git cat-file -p HEAD | awk '/^$/ { exit } /^parent / { print $2 }')" || return 1
+              [[ "$tree_parents" == "$MD2_PR_BASE_SHA"$'\n'"$MD2_PR_HEAD_SHA" ]] || return 1
+              git diff --quiet HEAD -- .github Package.swift Sources Tests || return 1
+              workspace="$(pwd -P)" || return 1
+              [[ "$workspace" == "$(cd "$GITHUB_WORKSPACE" && pwd -P)" ]] || return 1
+              swift="$(xcrun --find swift)" && xctest="$(xcrun --find xctest)" &&
+                developer="$(xcode-select -p)" || return 1
+              [[ "$swift" == "$developer/"* && "$xctest" == "$developer/"* ]] || return 1
+
+              # The managed runner dedicates its logged-in VM to this serial
+              # synthetic job. The preflight has exited and the remaining
+              # GUI command is the only desktop workload this launcher starts.
+              lock="$(cd "$RUNNER_TEMP" && pwd -P)/md2-preview-copy-$(id -u).lock"
+              mkdir -m 700 "$lock" || return 1
+              md2_copy_lock="$lock"
+              trap 'rm -f "$md2_copy_lock/launch"; rmdir "$md2_copy_lock"' EXIT
+              (umask 077; printf '%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" \
+                "$workspace" "$$" "$PPID" "$developer" "$swift" "$xctest" \
+                'swift test --disable-swift-testing' 'bare,link,code' > "$lock/launch") || return 1
+              export MD2_HOSTED_COPY_LAUNCH="$lock/launch"
+            }
+            if ! prepare_hosted_copy; then
+              echo "::error::Hosted synthetic clipboard preparation failed"
+            fi
+          fi
           swift test --disable-swift-testing 2>&1 | tee "$RUNNER_TEMP/gui-tests.log"
 
       # A skipped GUI test passes green, so every skip must be one the

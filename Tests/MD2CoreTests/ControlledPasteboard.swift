@@ -67,11 +67,18 @@ protocol ClipboardBoard {
     func readString() -> String?
     func capturePreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
                         check: () throws -> Void) throws -> ClipboardSample
+    func captureHostedPreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
+                              clearedGeneration: Int, check: () throws -> Void) throws -> ClipboardSample
 }
 
 extension ClipboardBoard {
     func capturePreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
                         check: () throws -> Void) throws -> ClipboardSample {
+        throw ClipboardFault.preparation
+    }
+
+    func captureHostedPreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
+                              clearedGeneration: Int, check: () throws -> Void) throws -> ClipboardSample {
         throw ClipboardFault.preparation
     }
 }
@@ -85,11 +92,22 @@ struct AppKitClipboardBoard: ClipboardBoard {
 
     func capturePreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
                         check: () throws -> Void) throws -> ClipboardSample {
+        try capturePreview(policy, reference: reference, clearedGeneration: nil, check: check)
+    }
+
+    func captureHostedPreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
+                              clearedGeneration: Int, check: () throws -> Void) throws -> ClipboardSample {
+        try capturePreview(policy, reference: reference, clearedGeneration: clearedGeneration, check: check)
+    }
+
+    private func capturePreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
+                                clearedGeneration: Int?, check: () throws -> Void) throws -> ClipboardSample {
         try policy.capture(reference: reference, generation: { generation }, metadata: {
             () -> ([NSPasteboard.PasteboardType], [NSPasteboardItem])? in
             guard let types = board.types, let items = board.pasteboardItems else { return nil }
             return (types, items)
-        }, types: { $0.types }, data: { $0.data(forType: $1) }, check: check)
+        }, types: { $0.types }, data: { $0.data(forType: $1) }, check: check,
+                           clearedGeneration: clearedGeneration, diagnose: policy.hosted == nil)
     }
 
     // The caller supplies the types of a known, eagerly materialized fixture.
@@ -156,6 +174,7 @@ final class ControlledPasteboard {
 
     private enum State { case untouched, pending, written, awaitingPreviewSignal, dispatched, observed, consumed, restored }
     private var previewTiming: PreviewTiming?
+    private var previewClearGeneration: Int?
     private let board: any ClipboardBoard
     private let initial: ClipboardRecipe
     private let clock: () -> UInt64
@@ -223,7 +242,7 @@ final class ControlledPasteboard {
     private func verify(_ expected: ClipboardSample) throws {
         let found: ClipboardSample
         if let preview, state == .written || state == .observed || state == .consumed {
-            found = try board.capturePreview(preview, reference: expected, check: check)
+            found = try capturePreview(preview, reference: expected)
         } else {
             found = try board.capture(allowing: expected.contents.knownTypes)
         }
@@ -234,8 +253,14 @@ final class ControlledPasteboard {
     private func clear(at checkpoint: Stage) throws {
         try at(checkpoint) {
             try verify(owned)
+            let before = owned.generation
+            if preview?.hosted != nil, board.generation != before { throw ClipboardFault.ownership }
             state = .pending
             let generation = board.clear()
+            if preview?.hosted != nil {
+                let (next, overflow) = before.addingReportingOverflow(1)
+                guard !overflow, generation == next else { throw ClipboardFault.ownership }
+            }
             try check()
             let empty = try board.capture(allowing: [])
             guard empty.generation == generation, empty.contents == .empty else { throw ClipboardFault.clear }
@@ -290,8 +315,8 @@ final class ControlledPasteboard {
         if deadline == nil { deadline = clock() + 5_000_000_000 }
         try at(.writeBefore) {
             guard state == .untouched else { throw ClipboardFault.reentry }
-            if preview?.isDedicated == true {
-                guard preview?.dedicatedContent != nil else { throw ClipboardFault.preparation }
+            if preview?.requiresTiming == true {
+                guard preview?.dedicatedContent != nil || preview?.hosted != nil else { throw ClipboardFault.preparation }
                 guard let timing else { throw ClipboardFault.context }
                 previewTiming = timing
             }
@@ -299,6 +324,7 @@ final class ControlledPasteboard {
             try verify(owned)
         }
         try clear(at: .cleared)
+        if preview?.hosted != nil { previewClearGeneration = owned.generation }
     }
 
     func dispatchCopy(context: () throws -> Bool, send: () -> Bool) throws {
@@ -310,6 +336,7 @@ final class ControlledPasteboard {
             state = previewTiming == nil ? .dispatched : .awaitingPreviewSignal
         }
         try at(.dispatchAfter) {
+            if preview?.hosted != nil, board.generation != owned.generation { throw ClipboardFault.ownership }
             guard send() else { throw ClipboardFault.dispatch }
             if let previewTiming {
                 let original = operation
@@ -346,13 +373,13 @@ final class ControlledPasteboard {
         try at(.firstResult) {
             guard state == .dispatched, let preview else { throw ClipboardFault.reentry }
             try requirePreviewTiming()
-            let next = try board.capturePreview(preview, reference: nil, check: check)
+            let next = try capturePreview(preview, reference: nil)
             if next == owned { return false }
             guard next.contents != .empty else { throw ClipboardFault.ownership }
             owned = next
             state = .written
             try verify(owned)
-            guard board.readString() == preview.text else { throw ClipboardFault.incomplete }
+            guard try readPreviewString() == preview.text else { throw ClipboardFault.incomplete }
             try verify(owned)
             return true
         }
@@ -374,10 +401,27 @@ final class ControlledPasteboard {
             try requirePreviewTiming()
         }
         return try consume {
-            guard board.readString() == expected else { throw ClipboardFault.consumer }
+            guard try readPreviewString() == expected else { throw ClipboardFault.consumer }
             try requirePreviewTiming()
             return true
         }
+    }
+
+    private func capturePreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?) throws -> ClipboardSample {
+        guard policy.hosted != nil else { return try board.capturePreview(policy, reference: reference, check: check) }
+        guard let previewClearGeneration else { throw ClipboardFault.context }
+        return try board.captureHostedPreview(policy, reference: reference, clearedGeneration: previewClearGeneration,
+            check: requirePreviewTiming)
+    }
+
+    private func readPreviewString() throws -> String? {
+        guard preview?.hosted != nil else { return board.readString() }
+        try requirePreviewTiming()
+        guard board.generation == owned.generation else { throw ClipboardFault.ownership }
+        let result = board.readString()
+        try requirePreviewTiming()
+        guard board.generation == owned.generation else { throw ClipboardFault.ownership }
+        return result
     }
 
     private func requirePreviewTiming() throws {
@@ -504,7 +548,7 @@ enum NativeTestClipboard {
                 let live = AppKitClipboardBoard(board: .general)
                 // Optional externally generated one-run synthetic string. It is
                 // expected, never fetched from the system board to infer origin.
-                if previewPolicy?.isDedicated != true,
+                if previewPolicy?.requiresTiming != true,
                    let seed = ProcessInfo.processInfo.environment["MD2_SYNTHETIC_PASTEBOARD_SEED"], !seed.isEmpty {
                     initial = try ClipboardRecipe.appKit(live, allowing: textTypes) { $0.setString(seed, forType: .string) }
                 } else {
@@ -526,7 +570,8 @@ enum NativeTestClipboard {
                     try previewCancellation?()
                     if let previewPolicy {
                         scope.setPreviewPolicy(previewPolicy)
-                        previewEvent?(previewPolicy.isDedicated ? "acquired166" : "ordinary")
+                        previewEvent?(previewPolicy.hosted != nil ? "acquiredHosted" :
+                            (previewPolicy.isDedicated ? "acquired166" : "ordinary"))
                     }
                     let value = try body(scope, live)
                     try scope.finish()
@@ -563,7 +608,12 @@ enum NativeTestClipboard {
     static func enterPreview<T>(prepare: () throws -> PreviewCopyRepresentations?, hasWitness: Bool,
                                 enter: (PreviewCopyRepresentations?) throws -> T) throws -> T {
         let policy = try prepare()
-        if let policy, policy.isDedicated {
+        if let policy, let hosted = policy.hosted {
+            guard !hasWitness, policy.dedicatedContent == nil, policy.dedicatedRejection == nil,
+                  policy.rtf?.isEmpty == false, !hosted.archives.isEmpty,
+                  hosted.plan.evidenceMatches(text: policy.text, href: policy.href, page: policy.page)
+            else { throw ClipboardFault.preparation }
+        } else if let policy, policy.isDedicated {
             guard hasWitness else { throw ClipboardFault.witness }
             guard let plan = policy.dedicatedContent, policy.dedicatedRejection != nil,
                   plan.evidenceMatches(text: policy.text, href: policy.href, page: policy.page)
@@ -580,12 +630,14 @@ enum NativeTestClipboard {
     }
 
     @discardableResult
-    static func verifyLast(_ method: String) -> Bool {
+    static func verifyLast(_ method: String, authorize: (() throws -> Void)? = nil) -> Bool {
         guard !stopped, let last else { return false }
         do {
+            try authorize?()
             guard try AppKitClipboardBoard(board: .general).capture(allowing: last.contents.knownTypes) == last else {
                 throw ClipboardFault.ownership
             }
+            try authorize?()
             print("MD2_CLIPBOARD method=\(method) phase=hostClose result=equal")
             return true
         } catch {

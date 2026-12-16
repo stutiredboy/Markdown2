@@ -61,14 +61,19 @@ extension RenderedPageTesting {
         embedsFiles: Bool = false,
         baseURL: URL? = nil,
         remoteResourcePolicy: RemoteResourcePolicy = .blocked,
+        requiresForegroundWindow: Bool = false,
         onOpenMarkdownLink: @escaping (URL) -> Void = { _ in },
         onMissingLocalLink: @escaping (URL) -> Void = { _ in },
         onOpenWithSystem: @escaping (URL) -> Void = { _ in },
         _ body: (WKWebView) throws -> Void
     ) throws {
         _ = NSApplication.shared
-        let window = NSWindow(contentRect: NSRect(x: -30_000, y: -30_000, width: 800, height: 600),
-                              styleMask: [.borderless], backing: .buffered, defer: false)
+        let foreground = requiresForegroundWindow ? try ForegroundTestWindow() : nil
+        defer { foreground?.restore() }
+        let rect = NSRect(x: -30_000, y: -30_000, width: 800, height: 600)
+        let window: NSWindow = requiresForegroundWindow
+            ? RenderedPageKeyWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
+            : NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.orderFrontRegardless()
         defer { window.orderOut(nil); window.contentView = nil }
@@ -122,6 +127,10 @@ extension RenderedPageTesting {
             XCTAssertTrue(spin(15) { delegate.finished }, "the exported file did not load")
         }
         XCTAssertTrue(spin(15) { self.isSettled(webView) }, "\(surface): the page never settled")
+        if let foreground {
+            window.setFrameOrigin(NSPoint(x: 80, y: 80))
+            try foreground.prepare(window, target: webView)
+        }
         try body(webView)
     }
 
@@ -186,6 +195,11 @@ extension RenderedPageTesting {
             """
         return (try? evaluate(settled, in: webView)) as? Bool == true
     }
+}
+
+private final class RenderedPageKeyWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
 }
 
 @MainActor private final class RenderedPageNavigationDelegate: NSObject, WKNavigationDelegate {

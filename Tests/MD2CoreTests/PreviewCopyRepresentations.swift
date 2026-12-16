@@ -36,7 +36,14 @@ struct PreviewCopyRepresentations {
     let rtf: Data?
     var dedicatedContent: DedicatedContentPlan? = nil
     var dedicatedRejection: ((DedicatedCaptureRejection) -> Void)? = nil
-    var isDedicated: Bool { rtf != nil }
+    var hosted: HostedContent? = nil
+    var isDedicated: Bool { rtf != nil && hosted == nil }
+    var requiresTiming: Bool { isDedicated || hosted != nil }
+
+    struct HostedContent {
+        let plan: DedicatedContentPlan
+        let archives: Set<Data>
+    }
 
     static func isPreviewPage(_ url: URL) -> Bool {
         guard let value = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -48,7 +55,7 @@ struct PreviewCopyRepresentations {
     }
 
     func approves(board: [PasteType], rows: [[PasteType]]) -> Bool {
-        if isDedicated { return board == Self.board166 && rows == [Self.row166] }
+        if requiresTiming { return board == Self.board166 && rows == [Self.row166] }
         guard !board.isEmpty, let row = rows.first, rows.count == 1, row.contains(.string),
               Set(board).count == board.count, Set(row).count == row.count else { return false }
         return board.allSatisfy(Self.types.contains) && row.allSatisfy(Self.types.contains)
@@ -59,16 +66,21 @@ struct PreviewCopyRepresentations {
         let bytes = value.bytes
         switch value.type {
         case Self.archive, Self.archiveAlias:
+            if let hosted {
+                return value.type == Self.archive && hosted.archives.contains(bytes)
+                    && (try? dedicatedArchive(bytes)) == hosted.plan.wMain
+            }
             return archiveMatches(bytes)
         case .rtf:
             return rtf == bytes
         case Self.utf16:
-            return isDedicated && bytes == Data([0xff, 0xfe]) + Data(text.utf16.flatMap {
+            return requiresTiming && bytes == Data([0xff, 0xfe]) + Data(text.utf16.flatMap {
                 [UInt8(truncatingIfNeeded: $0), UInt8(truncatingIfNeeded: $0 >> 8)]
             })
         case Self.custom:
-            return isDedicated && Self.customVectors.contains(bytes)
+            return requiresTiming && Self.customVectors.contains(bytes)
         default:
+            if let hosted, value.type == .html { return bytes == hosted.plan.h }
             if NativeTestClipboard.textTypes.contains(value.type) { return bytes == Data(text.utf8) }
             return NativeTestClipboard.htmlTypes.contains(value.type) && htmlMatches(bytes, archive: false)
         }
@@ -85,7 +97,8 @@ struct PreviewCopyRepresentations {
 
     func capture<Item>(reference: ClipboardSample?, generation: () -> Int,
                        metadata: () -> ([PasteType], [Item])?, types: (Item) -> [PasteType],
-                       data: (Item, PasteType) -> Data?, check: () throws -> Void) throws -> ClipboardSample {
+                       data: (Item, PasteType) -> Data?, check: () throws -> Void,
+                       clearedGeneration: Int? = nil, diagnose: Bool = true) throws -> ClipboardSample {
         let before: Int
         func reject(_ cause: DedicatedContentFailure, index: Int? = nil, requested: Int? = nil,
                     boardShape: Bool? = nil, rowShape: Bool? = nil) {
@@ -122,6 +135,7 @@ struct PreviewCopyRepresentations {
         }
         try checkGeneration()
         if top.isEmpty && rows.isEmpty {
+            if hosted != nil, before != clearedGeneration, reference == nil { throw ClipboardFault.ownership }
             guard reference == nil else {
                 reject(.layout, boardShape: false, rowShape: false)
                 throw ClipboardFault.itemStructure
@@ -129,8 +143,8 @@ struct PreviewCopyRepresentations {
             return ClipboardSample(generation: before, contents: .empty)
         }
         guard approves(board: top, rows: rows), let item = items.first, let row = rows.first else {
-            let topMatches = isDedicated ? top == Self.board166 : top.allSatisfy(Self.types.contains)
-            let rowMatches = isDedicated ? rows == [Self.row166] : rows.count == 1
+            let topMatches = requiresTiming ? top == Self.board166 : top.allSatisfy(Self.types.contains)
+            let rowMatches = requiresTiming ? rows == [Self.row166] : rows.count == 1
                 && rows[0].contains(.string) && rows[0].allSatisfy(Self.types.contains)
             reject(.layout, boardShape: topMatches, rowShape: rowMatches)
             let row = rows.first ?? []
@@ -138,12 +152,16 @@ struct PreviewCopyRepresentations {
             // Comparing it with a frozen fixture conveys no permission to read.
             let ordinaryShape = isDedicated ? ""
                 : " frozenMetadataMatch=\(Self.matchesFrozenMetadata(top, rows: rows))"
-            print("MD2_PREVIEW_CHECK shape=refused board=\(topMatches) rows=\(rowMatches) "
+            if diagnose { print("MD2_PREVIEW_CHECK shape=refused board=\(topMatches) rows=\(rowMatches) "
                   + "read=\(reference == nil ? "first" : "recheck") dedicated=\(isDedicated) "
                   + "boardCount=\(top.count) rowCount=\(rows.count) firstRowCount=\(row.count) "
                   + "boardUnique=\(Set(top).count == top.count) firstRowUnique=\(Set(row).count == row.count) "
-                  + "firstRowHasString=\(row.contains(.string))" + ordinaryShape)
+                  + "firstRowHasString=\(row.contains(.string))" + ordinaryShape) }
             throw ClipboardFault.unapproved
+        }
+        if hosted != nil, reference == nil {
+            guard let clearedGeneration, Self.isNativeCopyGeneration(before, after: clearedGeneration)
+            else { throw ClipboardFault.ownership }
         }
         let previous = reference?.contents.items.first
         if let reference {
@@ -159,11 +177,13 @@ struct PreviewCopyRepresentations {
         var captured: [ClipboardContents.Representation] = []
         for (index, type) in row.enumerated() {
             try checkGeneration(index)
-            guard let bytes = data(item, type) else {
+            let result = data(item, type)
+            if hosted != nil { try checkGeneration(index, didRead: true) }
+            guard let bytes = result else {
                 reject(.missingData, index: index, boardShape: true, rowShape: true)
                 throw ClipboardFault.unreadable
             }
-            try checkGeneration(index, didRead: true)
+            if hosted == nil { try checkGeneration(index, didRead: true) }
             let value = ClipboardContents.Representation(type: type, bytes: bytes.withUnsafeBytes { Data($0) })
             if let previous, previous[index] != value {
                 reject(.representationDrift, index: index, boardShape: true, rowShape: true)
@@ -182,12 +202,19 @@ struct PreviewCopyRepresentations {
                 case Self.custom: kind = "custom"
                 default: kind = NativeTestClipboard.textTypes.contains(type) ? "text" : "html"
                 }
-                print("MD2_PREVIEW_CHECK representation=\(kind) accepted=false")
+                if diagnose { print("MD2_PREVIEW_CHECK representation=\(kind) accepted=false") }
                 throw ClipboardFault.incomplete
             }
             captured.append(value)
         }
         return ClipboardSample(generation: before, contents: ClipboardContents(types: top, items: [captured]))
+    }
+
+    // The macOS WebKit path clears, declares the single item, then fills the
+    // declared types without changing ownership for each representation.
+    static func isNativeCopyGeneration(_ generation: Int, after clear: Int) -> Bool {
+        let (expected, overflow) = clear.addingReportingOverflow(2)
+        return !overflow && generation == expected
     }
 
     private func dedicatedMarkup(_ type: PasteType) -> Bool {
@@ -535,6 +562,127 @@ struct PreviewCopyAdmission {
         guard size > 0, Self.physicalSpelling(reported) == expected, Self.canonical(reported) == expected
         else { throw ClipboardFault.witness }
         try witness.ensureLive()
+    }
+}
+
+/// The job supplies a short-lived launch record from the shell that owns
+/// the synthetic console. Process identity is checked independently of it.
+struct PreviewHostedLaunch {
+    private let record: URL
+    private let fingerprint: Fingerprint
+    private let chain: [PreviewProcessLink]
+    private let runner: PreviewProcessLink
+
+    private struct Fingerprint: Equatable {
+        let inode: UInt64
+        let device: UInt64
+        let changed: Date
+
+        init?(_ attributes: [FileAttributeKey: Any], type: FileAttributeType, mode: Int) {
+            guard attributes[.type] as? FileAttributeType == type,
+                  (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+                  (attributes[.posixPermissions] as? NSNumber)?.intValue == mode,
+                  let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value,
+                  let device = (attributes[.systemNumber] as? NSNumber)?.uint64Value,
+                  let changed = attributes[.modificationDate] as? Date else { return nil }
+            self.inode = inode
+            self.device = device
+            self.changed = changed
+        }
+    }
+
+    static func requested(_ environment: [String: String]) -> Bool {
+        if environment["MD2_HOSTED_COPY_REQUIRED"] != nil || environment["MD2_HOSTED_COPY_LAUNCH"] != nil { return true }
+        return environment["GITHUB_ACTIONS"] == "true" && environment["GITHUB_EVENT_NAME"] == "pull_request"
+            && environment["GITHUB_REPOSITORY"] == "stutiredboy/Markdown2"
+            && environment["GITHUB_REF"] == "refs/pull/109/merge"
+    }
+
+    static func open(admission: PreviewCopyAdmission, source: String, bundle: URL,
+                     environment: [String: String]) throws -> Self? {
+        guard requested(environment) else { return nil }
+        #if arch(arm64)
+        let arm64 = true
+        #else
+        let arm64 = false
+        #endif
+        let files = FileManager.default
+        guard arm64, ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 26,
+              environment["GITHUB_ACTIONS"] == "true", environment["MD2_HOSTED_COPY_REQUIRED"] == "1",
+              environment["GITHUB_EVENT_NAME"] == "pull_request",
+              environment["GITHUB_REPOSITORY"] == "stutiredboy/Markdown2",
+              environment["GITHUB_REF"] == "refs/pull/109/merge",
+              environment["MD2_RUN_GUI_TESTS"] == "1", environment["MD2_EXPECT_PANDOC"] == "1",
+              !admission.supervised, environment[PreviewCopyAdmission.phaseKey] == nil,
+              environment[ClipboardWitnessChannel.environmentKey] == nil,
+              environment["MD2_SYNTHETIC_PASTEBOARD_SEED"] == nil,
+              let temp = environment["RUNNER_TEMP"].flatMap(PreviewCopyAdmission.canonical),
+              let work = environment["GITHUB_WORKSPACE"].flatMap(PreviewCopyAdmission.canonical),
+              let actualSource = PreviewCopyAdmission.canonical(source),
+              actualSource == work + "/Tests/MD2CoreTests/NarrowPreviewGUITests.swift",
+              let actualBundle = PreviewCopyAdmission.canonical(bundle.path),
+              actualBundle.hasPrefix(work + "/.build/"), actualBundle.hasSuffix(".xctest"),
+              let location = environment["MD2_HOSTED_COPY_LAUNCH"],
+              location == temp + "/md2-preview-copy-\(getuid()).lock/launch",
+              PreviewCopyAdmission.canonical(location) == location
+        else { throw ClipboardFault.preparation }
+        let record = URL(fileURLWithPath: location)
+        let attributes = try files.attributesOfItem(atPath: location)
+        let directory = try files.attributesOfItem(atPath: record.deletingLastPathComponent().path)
+        guard Fingerprint(directory, type: .typeDirectory, mode: 0o700) != nil,
+              let fingerprint = Fingerprint(attributes, type: .typeRegular, mode: 0o600),
+              let size = (attributes[.size] as? NSNumber)?.intValue, (1...4096).contains(size),
+              let data = try? String(contentsOf: record, encoding: .utf8)
+        else { throw ClipboardFault.preparation }
+        let fields = data.split(separator: "\n").map(String.init)
+        guard fields.count == 11, fields[0] == environment["GITHUB_RUN_ID"],
+              fields[1] == environment["GITHUB_RUN_ATTEMPT"], fields[2] == environment["GITHUB_SHA"],
+              fields[3] == work, let stepPID = pid_t(fields[4]), let runnerPID = pid_t(fields[5]),
+              fields[9] == "swift test --disable-swift-testing", fields[10] == "bare,link,code",
+              let step = PreviewProcesses.link(stepPID), step.parent == runnerPID,
+              step.stamp.executable == "/bin/bash", step.stamp.uid == getuid(),
+              let runner = PreviewProcesses.link(runnerPID), runner.stamp.uid == step.stamp.uid,
+              URL(fileURLWithPath: runner.stamp.executable).lastPathComponent == "Runner.Worker",
+              runner.stamp.start <= step.stamp.start,
+              Double(step.stamp.seconds) <= fingerprint.changed.timeIntervalSince1970,
+              let swift = PreviewCopyAdmission.canonical(fields[7]),
+              let xctest = PreviewCopyAdmission.canonical(fields[8]),
+              let developer = PreviewCopyAdmission.canonical(fields[6]),
+              swift.hasPrefix(developer + "/"), xctest.hasPrefix(developer + "/"),
+              let leaf = PreviewProcesses.link(getpid()), leaf.stamp.executable == xctest
+        else { throw ClipboardFault.preparation }
+        let swiftBin = URL(fileURLWithPath: swift).deletingLastPathComponent().path
+        let launchers = Set(["/usr/bin/swift", swift, swiftBin + "/swift-package", swiftBin + "/swift-test"]
+            .compactMap(PreviewCopyAdmission.canonical))
+        var chain = [leaf]
+        while let tail = chain.last, tail.parent != stepPID {
+            guard chain.count < 12, tail.parent > 1,
+                  let parent = PreviewProcesses.link(tail.parent),
+                  launchers.contains(parent.stamp.executable),
+                  parent.stamp.start <= tail.stamp.start,
+                  !chain.contains(where: { $0.stamp.pid == tail.parent }) else { throw ClipboardFault.preparation }
+            chain.append(parent)
+        }
+        guard chain.count >= 2, chain.allSatisfy({ $0.stamp.uid == step.stamp.uid && $0.stamp.start >= step.stamp.start })
+        else { throw ClipboardFault.preparation }
+        let launch = Self(record: record, fingerprint: fingerprint, chain: chain + [step], runner: runner)
+        try launch.check()
+        return launch
+    }
+
+    func check() throws {
+        guard Self.ownsConsole(),
+              PreviewCopyAdmission.canonical(record.path) == record.path,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: record.path),
+              Fingerprint(attributes, type: .typeRegular, mode: 0o600) == fingerprint,
+              PreviewProcesses.link(runner.stamp.pid) == runner,
+              chain.reversed().allSatisfy({ PreviewProcesses.link($0.stamp.pid) == $0 }),
+              PreviewProcesses.link(runner.stamp.pid) == runner else { throw ClipboardFault.context }
+    }
+
+    private static func ownsConsole() -> Bool {
+        var console = stat()
+        return stat("/dev/console", &console) == 0 && console.st_uid == getuid()
     }
 }
 

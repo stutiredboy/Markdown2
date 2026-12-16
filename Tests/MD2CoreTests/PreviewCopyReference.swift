@@ -76,6 +76,141 @@ struct DedicatedContentPlan: Equatable {
     }
 }
 
+struct HostedRTFFixture {
+    let html: String
+    let paragraph: String
+    let selection: NSRange
+    let text: String
+    let href: String?
+
+    init(sample: PreviewCopySample, theme: DedicatedContentPlan.Theme) {
+        let hash = DedicatedContentPlan.hash
+        let link = DedicatedContentPlan.link
+        let prefix = sample == .code ? "Verify the checksum " : ""
+        let suffix = sample == .code ? " before opening the document." : ""
+        text = sample == .link ? link : hash
+        href = sample == .link ? link : nil
+        paragraph = prefix + text + suffix
+        selection = NSRange(location: prefix.utf16.count, length: text.utf16.count)
+        let content: String
+        switch sample {
+        case .bare: content = hash
+        case .link: content = "<a href=\"\(link)\">\(link)</a>"
+        case .code: content = "\(prefix)<code>\(hash)</code>\(suffix)"
+        }
+        html = """
+            <!DOCTYPE html><html dir="ltr"><head><meta charset="utf-8">
+            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+            <style>
+            html { color-scheme: \(theme.rawValue); font-size: 16px; }
+            html, body { background-color: \(theme.paper); }
+            body { margin: 0; color: \(theme.ink); font: 400 16px/1.68 -apple-system, BlinkMacSystemFont, sans-serif; }
+            main { display: block; overflow-wrap: break-word; }
+            p { margin: 0.85em 0; }
+            a { color: \(theme.accent); text-decoration: none; }
+            code { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 0.9em;
+                background-color: \(theme.codePaper); padding: 0.12em 0.34em; border-radius: 5px;
+                overflow-wrap: anywhere; }
+            </style></head><body><main><p>\(content)</p></main></body></html>
+            """
+    }
+}
+
+/// Encode the closed Foundation binary plist layouts for the fixed archive.
+/// Container order is explicit, independent of Swift Dictionary iteration.
+enum HostedPreviewArchive {
+    static func references(for plan: DedicatedContentPlan) throws -> Set<Data> {
+        let fields: [(String, Node)] = [
+            ("WebResourceURL", .ascii(plan.page.absoluteString)),
+            ("WebResourceMIMEType", .ascii("text/html")),
+            ("WebResourceTextEncodingName", .ascii("UTF-8")),
+            ("WebResourceFrameName", .ascii("")),
+            (DedicatedArchive.payload, .data(plan.wMain))
+        ]
+        let keys = DedicatedArchive.attachments.sorted()
+        let mainOrders = permutations(fields)
+        var references: Set<Data> = []
+        for mask in 0..<4 {
+            let attachments = keys.enumerated().compactMap { index, key in
+                mask & (1 << index) == 0 ? nil : (key, Node.emptyArray)
+            }
+            for order in mainOrders {
+                for root in permutations([(DedicatedArchive.main, Node.dictionary(order))] + attachments) {
+                    var objects: [Data] = []
+                    _ = append(.dictionary(root), to: &objects)
+                    var bytes = Data("bplist00".utf8)
+                    var offsets: [Int] = []
+                    for object in objects {
+                        offsets.append(bytes.count)
+                        bytes.append(object)
+                    }
+                    let table = bytes.count
+                    let width = integerWidth(table)
+                    for offset in offsets { bytes.append(integer(offset, width: width)) }
+                    bytes.append(contentsOf: [0, 0, 0, 0, 0, 0, UInt8(width), 1])
+                    bytes.append(integer(objects.count, width: 8))
+                    bytes.append(integer(0, width: 8))
+                    bytes.append(integer(table, width: 8))
+                    var structure = try DedicatedArchive(bytes)
+                    try structure.validate()
+                    references.insert(bytes)
+                }
+            }
+        }
+        guard !references.isEmpty, references.count <= 1320 else { throw ClipboardFault.preparation }
+        return references
+    }
+
+    private indirect enum Node {
+        case dictionary([(String, Node)])
+        case ascii(String)
+        case data(Data)
+        case emptyArray
+    }
+
+    private static func append(_ node: Node, to objects: inout [Data]) -> UInt8 {
+        let index = objects.count
+        objects.append(Data())
+        switch node {
+        case .dictionary(let fields):
+            let keys = fields.map { append(.ascii($0.0), to: &objects) }
+            let values = fields.map { append($0.1, to: &objects) }
+            objects[index] = Data([0xd0 + UInt8(fields.count)] + keys + values)
+        case .ascii(let string):
+            objects[index] = payload(0x50, Data(string.utf8))
+        case .data(let data):
+            objects[index] = payload(0x40, data)
+        case .emptyArray:
+            objects[index] = Data([0xa0])
+        }
+        return UInt8(index)
+    }
+
+    private static func payload(_ tag: UInt8, _ bytes: Data) -> Data {
+        if bytes.count < 15 { return Data([tag + UInt8(bytes.count)]) + bytes }
+        let width = integerWidth(bytes.count)
+        return Data([tag + 15, 0x10 + UInt8(width.trailingZeroBitCount)])
+            + integer(bytes.count, width: width) + bytes
+    }
+
+    private static func integerWidth(_ value: Int) -> Int {
+        value <= 255 ? 1 : (value <= 65_535 ? 2 : 4)
+    }
+
+    private static func integer(_ value: Int, width: Int) -> Data {
+        Data((0..<width).reversed().map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) })
+    }
+
+    private static func permutations<T>(_ entries: [T]) -> [[T]] {
+        guard !entries.isEmpty else { return [[]] }
+        return entries.indices.flatMap { index in
+            var remaining = entries
+            let first = remaining.remove(at: index)
+            return permutations(remaining).map { [first] + $0 }
+        }
+    }
+}
+
 private extension Data {
     var utf8IsPrintableASCII: Bool { allSatisfy { (32...126).contains($0) } }
 }
