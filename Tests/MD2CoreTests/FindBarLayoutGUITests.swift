@@ -19,17 +19,8 @@ final class FindBarLayoutGUITests: XCTestCase {
                 harness.settings.language = language
                 var pressed = Set<String>()
                 var closeCalls = 0
-                var queryValue = query
-                var replacement = "replacement"
-                let bar = EditorFindBar(
-                    query: Binding(get: { queryValue }, set: { queryValue = $0 }),
-                    replacement: Binding(get: { replacement }, set: { replacement = $0 }),
-                    showsReplace: true, focusToken: UUID(),
-                    statusText: query.isEmpty ? "" : (query == "missing" ? harness.settings.text(.noResults) : "999 of 999"),
-                    settings: harness.settings, onSubmitQuery: {},
-                    onNext: { pressed.insert("next") }, onPrevious: { pressed.insert("previous") },
-                    onReplace: { pressed.insert("replace") }, onReplaceAll: { pressed.insert("all") },
-                    onClose: { closeCalls += 1; pressed.insert("close") })
+                let bar = makeBar(harness, query: query, onAction: { pressed.insert($0) },
+                                  onClose: { closeCalls += 1; pressed.insert("close") })
                 let measurement = NativeFindBarController(rootView: bar)
                 let widths: [CGFloat?] = [nil, .infinity, DocumentLayoutMetrics.splitEditorMinWidth]
                 for width in widths {
@@ -40,28 +31,7 @@ final class FindBarLayoutGUITests: XCTestCase {
                 harness.host(NativeFindBar(pane: .editor) { bar }.frame(width: DocumentLayoutMetrics.splitEditorMinWidth),
                              width: 360, height: 150)
                 let buttons = harness.descendants(NSButton.self)
-                XCTAssertEqual(buttons.count, 5)
-                let closeButtons = buttons.filter { $0.accessibilityIdentifier() == "findClose" }
-                let close = try XCTUnwrap(closeButtons.count == 1 ? closeButtons.first : nil)
-                let closeTitle = harness.settings.text(.closeFind)
-                _ = try XCTUnwrap(close.window === harness.window ? close : nil, "Find close must be in the fixture window")
-                let exposed = NSAccessibility.unignoredChildrenForOnlyChild(from: close)
-                let context = "closeIsElement=\(close.isAccessibilityElement()) exposed=\(exposed.count)"
-                let element = try XCTUnwrap(exposed.count == 1 ? exposed.first as? any NSAccessibilityProtocol : nil, context)
-                let isCell = (element as AnyObject) === close.cell
-                let role = element.accessibilityRole()
-                let detail = "\(context) originalCell=\(isCell) role=\(role?.rawValue ?? "missing")"
-                XCTAssertTrue((element as AnyObject) === close || isCell, detail)
-                XCTAssertTrue(element.isAccessibilityElement(), detail)
-                XCTAssertTrue((element.accessibilityWindow() as AnyObject?) === harness.window, detail)
-                XCTAssertEqual(role, .button, detail)
-                XCTAssertEqual(element.accessibilityLabel(), closeTitle, detail)
-                XCTAssertEqual(element.accessibilityHelp(), closeTitle, detail)
-                XCTAssertTrue(element.isAccessibilityEnabled(), detail)
-                XCTAssertEqual(close.accessibilityLabel(), closeTitle)
-                XCTAssertEqual(close.accessibilityHelp(), closeTitle)
-                XCTAssertEqual(close.toolTip, closeTitle)
-                XCTAssertTrue(close.isEnabled)
+                _ = try checkClose(harness, language: language, context: "initial query=\(query)")
                 for (index, button) in buttons.enumerated() {
                     let frame = harness.window.convertToScreen(button.convert(button.bounds, to: nil))
                     XCTAssertFalse(frame.isEmpty)
@@ -80,6 +50,92 @@ final class FindBarLayoutGUITests: XCTestCase {
                 }
             }
         }
+
+        let harness = InteractionTestWindow()
+        defer { harness.close() }
+        harness.settings.language = .english
+        var closeCalls = 0
+        let bar = makeBar(harness, query: "needle", onAction: { _ in }, onClose: { closeCalls += 1 })
+        harness.host(NativeFindBar(pane: .editor) { bar }.frame(width: DocumentLayoutMetrics.splitEditorMinWidth),
+                     width: 360, height: 150)
+        var (close, element) = try checkClose(harness, language: .english, context: "before language update")
+        let original = close
+        let originalCell = close.cell
+        for language in [AppLanguage.zhHans, .english] {
+            harness.settings.language = language
+            let title = closeTitle(language)
+            harness.spin(until: {
+                let exposed = NSAccessibility.unignoredChildrenForOnlyChild(from: original)
+                let publicButton = exposed.first as? any NSAccessibilityProtocol
+                return original.toolTip == title && publicButton?.accessibilityLabel() == title
+                    && publicButton?.accessibilityHelp() == title
+            })
+            (close, element) = try checkClose(harness, language: language, context: "after language update")
+            XCTAssertTrue(close === original)
+            XCTAssertEqual(closeCalls, 0)
+        }
+        XCTAssertTrue(element.accessibilityPerformPress())
+        harness.spin(until: { closeCalls != 0 })
+        XCTAssertEqual(closeCalls, 1)
+        print("MD2_FIND_AX_UPDATE sameButton=\(close === original) sameCell=\(close.cell === originalCell) closeCalls=\(closeCalls)")
+    }
+
+    @MainActor
+    private func makeBar(_ harness: InteractionTestWindow, query: String,
+                         onAction: @escaping (String) -> Void, onClose: @escaping () -> Void) -> EditorFindBar {
+        var queryValue = query
+        var replacement = "replacement"
+        let status = query.isEmpty ? "" : (query == "missing" ? harness.settings.text(.noResults) : "999 of 999")
+        return EditorFindBar(
+            query: Binding(get: { queryValue }, set: { queryValue = $0 }),
+            replacement: Binding(get: { replacement }, set: { replacement = $0 }),
+            showsReplace: true, focusToken: UUID(), statusText: status,
+            settings: harness.settings, onSubmitQuery: {},
+            onNext: { onAction("next") }, onPrevious: { onAction("previous") },
+            onReplace: { onAction("replace") }, onReplaceAll: { onAction("all") }, onClose: onClose)
+    }
+
+    private func closeTitle(_ language: AppLanguage) -> String {
+        language == .english ? "Close find bar" : "关闭查找栏"
+    }
+
+    @MainActor
+    private func checkClose(_ harness: InteractionTestWindow, language: AppLanguage, context: String)
+        throws -> (NSButton, any NSAccessibilityProtocol) {
+        let buttons = harness.descendants(NSButton.self)
+        let matches = buttons.filter { $0.accessibilityIdentifier() == "findClose" }
+        let scene = "\(language) \(context) buttons=\(buttons.count) closeButtons=\(matches.count)"
+        XCTAssertEqual(buttons.count, 5, scene)
+        let close = try XCTUnwrap(matches.count == 1 ? matches.first : nil, scene)
+        let sameWindow = close.window === harness.window
+        let exposed = NSAccessibility.unignoredChildrenForOnlyChild(from: close)
+        let entity = "\(scene) closeIsElement=\(close.isAccessibilityElement()) exposed=\(exposed.count) "
+            + "sameWindow=\(sameWindow) label=\(close.accessibilityLabel() ?? "missing") "
+            + "help=\(close.accessibilityHelp() ?? "missing") tooltip=\(close.toolTip ?? "missing") "
+            + "image=\(close.image?.accessibilityDescription ?? "missing") enabled=\(close.isEnabled)"
+        let element = try XCTUnwrap(exposed.count == 1 ? exposed.first as? any NSAccessibilityProtocol : nil, entity)
+        let isCell = (element as AnyObject) === close.cell
+        let role = element.accessibilityRole()
+        let axWindow = (element.accessibilityWindow() as AnyObject?) === harness.window
+        let detail = "\(entity) originalCell=\(isCell) role=\(role?.rawValue ?? "missing") axWindow=\(axWindow) "
+            + "axLabel=\(element.accessibilityLabel() ?? "missing") axHelp=\(element.accessibilityHelp() ?? "missing") "
+            + "axEnabled=\(element.isAccessibilityEnabled())"
+        let title = closeTitle(language)
+        XCTAssertEqual(harness.settings.text(.closeFind), title, detail)
+        XCTAssertTrue(sameWindow, detail)
+        XCTAssertTrue((element as AnyObject) === close || isCell, detail)
+        XCTAssertTrue(element.isAccessibilityElement(), detail)
+        XCTAssertTrue(axWindow, detail)
+        XCTAssertEqual(role, .button, detail)
+        XCTAssertEqual(element.accessibilityLabel(), title, detail)
+        XCTAssertEqual(element.accessibilityHelp(), title, detail)
+        XCTAssertTrue(element.isAccessibilityEnabled(), detail)
+        XCTAssertEqual(close.accessibilityLabel(), title, detail)
+        XCTAssertEqual(close.accessibilityHelp(), title, detail)
+        XCTAssertEqual(close.toolTip, title, detail)
+        XCTAssertTrue(close.isEnabled, detail)
+        print("MD2_FIND_AX \(detail)")
+        return (close, element)
     }
 
     @MainActor

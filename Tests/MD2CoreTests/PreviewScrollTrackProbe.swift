@@ -4,6 +4,135 @@ import WebKit
 import XCTest
 @testable import MD2App
 
+enum TrackSnapshotReplyPolicy {
+    static let limit: Duration = .milliseconds(600)
+
+    static func matchesSource(web: Bool, mainFrame: Bool, pageWorld: Bool, name: Bool) -> Bool {
+        web && mainFrame && pageWorld && name
+    }
+
+    static func rejection(token: String?, expected: String, received: ContinuousClock.Instant,
+                          deadline: ContinuousClock.Instant, alreadyReceived: Bool) -> String? {
+        if token != expected { return "wrongToken" }
+        if received >= deadline { return "late" }
+        if alreadyReceived { return "duplicate" }
+        return nil
+    }
+
+    static func payload(_ value: Any?, requireNonempty: Bool = true) -> Result<String, Error> {
+        guard let string = value as? String, !requireNonempty || !string.isEmpty else { return .failure(CocoaError(.coderInvalidValue)) }
+        return .success(string)
+    }
+
+    static func failureCause(_ result: Result<Any?, Error>?) -> PreviewScrollTrackProbe.Cause? {
+        if case .success = result { return nil }
+        return .javascript
+    }
+}
+
+struct DirectTrackClick {
+    typealias Cause = PreviewScrollTrackProbe.Cause
+    typealias Failure = PreviewScrollTrackProbe.Failure
+
+    struct ButtonInput: Decodable {
+        let counts: [Int]
+        let valid: Bool
+        let hit: Bool
+        let downY: Double?
+        let releaseY: Double?
+        let clickY: Double?
+
+        var complete: Bool { counts == [1, 1, 1] && clickY?.isFinite == true }
+
+        func matches(downs: Int) -> Bool {
+            guard valid, hit, counts.count == 3, (0...1).contains(counts[0]), counts[0] == downs,
+                  (0...counts[0]).contains(counts[1]), (0...counts[1]).contains(counts[2]) else { return false }
+            return zip(counts, [downY, releaseY, clickY]).allSatisfy {
+                $0 == 0 ? $1 == nil : $1?.isFinite == true
+            }
+        }
+    }
+
+    struct Sample {
+        let y: Double
+        let scrolls: Int
+        let downs: Int
+        let tick: Int
+        let input: ButtonInput?
+    }
+
+    enum Outcome: Equatable {
+        case pending, observedStationary, advanced(Cause), rejected(PreviewScrollTrackProbe.Stage, Cause)
+    }
+
+    static let limit: Duration = .seconds(3)
+    let baseline: Sample
+    let target: Double
+    private var lastTick: Int
+    private var lastButtonSample: Sample?
+    private var completeTick: Int?
+    private var followedRelease = false
+    private var stationary = true
+    private var crossing: Cause?
+    private(set) var failure: Failure?
+
+    init(baseline: Sample, target: Double) {
+        self.baseline = baseline
+        self.target = target
+        lastTick = baseline.tick
+    }
+
+    mutating func observeTrack(y: Double, scrolls: Int, downs: Int) -> Cause? {
+        if crossing == nil, y > target, scrolls > baseline.scrolls {
+            crossing = downs > baseline.downs ? .bodyPointerDown : .trackUnproven
+        }
+        return crossing
+    }
+
+    mutating func observeButton(_ sample: Sample, at elapsed: Duration) {
+        guard failure == nil, elapsed >= .zero, elapsed < Self.limit, sample.tick > lastTick else { return }
+        lastTick = sample.tick
+        guard baseline.y.isFinite, sample.y.isFinite, baseline.scrolls >= 0, baseline.downs >= 0,
+              sample.scrolls >= (lastButtonSample?.scrolls ?? baseline.scrolls),
+              sample.downs >= (lastButtonSample?.downs ?? baseline.downs),
+              let input = sample.input, input.matches(downs: sample.downs - baseline.downs),
+              zip(lastButtonSample?.input?.counts ?? [], input.counts).allSatisfy({ $0 <= $1 }) else {
+            reject(.init(stage: .click, cause: .trackUnproven, description: "invalid BUTTON sample"))
+            return
+        }
+        lastButtonSample = sample
+        let positions = [input.downY, input.releaseY, input.clickY].compactMap { $0 }
+        stationary = stationary && sample.scrolls == baseline.scrolls && sample.y == baseline.y
+            && positions.allSatisfy { $0 == baseline.y }
+        // A crossing needs both signals in one snapshot. Event positions
+        // still rule out stationarity if the page rolls back before sampling.
+        _ = observeTrack(y: sample.y, scrolls: sample.scrolls, downs: sample.downs)
+        if input.complete {
+            if completeTick == nil { completeTick = sample.tick }
+            else { followedRelease = true }
+        } else if completeTick != nil {
+            reject(.init(stage: .click, cause: .trackUnproven, description: "BUTTON events regressed"))
+        }
+    }
+
+    mutating func reject(_ error: Failure) {
+        if failure == nil { failure = error }
+    }
+
+    func finish(at elapsed: Duration, deadline: Bool) -> Outcome {
+        if let failure { return .rejected(failure.stage, failure.cause) }
+        let expired = deadline && elapsed >= Self.limit
+        if followedRelease {
+            if let crossing { return .advanced(crossing) }
+            if stationary {
+                if expired { return .rejected(.click, .timeout) }
+                if !deadline && elapsed < Self.limit { return .observedStationary }
+            }
+        }
+        return expired ? .rejected(.click, .trackUnproven) : .pending
+    }
+}
+
 /// Delivers live snapshots from the main frame through a private test handler.
 @MainActor
 final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
@@ -12,6 +141,11 @@ final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
     private weak var web: WKWebView?
     private var pending: (token: String, deadline: ContinuousClock.Instant)?
     private var reply: Result<String, Error>?
+    private var requestNumber = 0
+    private var directRequest = false
+    private var lastRejection = "none"
+    private(set) var receivedAt: ContinuousClock.Instant?
+    private(set) var requestDetail = ""
     private var frameToken: String?
     private var frameReply: Result<String, Error>?
 
@@ -33,13 +167,31 @@ final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
         frameReply = nil
     }
 
-    func request(_ script: String, afterGeometryChange: Bool = false) -> Result<String, Error>? {
+    func request(_ script: String, afterGeometryChange: Bool = false,
+                 before outerDeadline: ContinuousClock.Instant? = nil) -> Result<String, Error>? {
         guard let web, pending == nil else { return .failure(CocoaError(.coderInvalidValue)) }
         let token = UUID().uuidString
-        let deadline = ContinuousClock.now + .milliseconds(Self.timeoutMilliseconds)
+        let start = ContinuousClock.now
+        let limit = start + TrackSnapshotReplyPolicy.limit
+        let deadline = min(limit, outerDeadline ?? limit)
+        guard start < deadline else {
+            requestDetail = "notSent=deadline"
+            return nil
+        }
+        directRequest = outerDeadline != nil
+        if directRequest {
+            requestNumber += 1
+            receivedAt = nil
+            lastRejection = "none"
+        }
         pending = (token, deadline)
         defer {
             let cancel = afterGeometryChange && reply == nil
+            if directRequest {
+                requestDetail = "request=\(requestNumber) elapsed=\(start.duration(to: receivedAt ?? .now)) "
+                    + "received=\(receivedAt != nil) lastRejected=\(lastRejection)"
+            }
+            directRequest = false
             pending = nil
             reply = nil
             if cancel {
@@ -102,16 +254,24 @@ final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let web, message.webView === web, message.frameInfo.isMainFrame, message.world == .page,
-              message.name == Self.name, let body = message.body as? [String: Any],
-              let token = body["token"] as? String else { return }
-        let received: Result<String, Error> = (body["payload"] as? String).map(Result.success)
-            ?? .failure(CocoaError(.coderInvalidValue))
+        let received = ContinuousClock.now
+        guard TrackSnapshotReplyPolicy.matchesSource(web: web != nil && message.webView === web,
+                mainFrame: message.frameInfo.isMainFrame, pageWorld: message.world == .page, name: message.name == Self.name),
+              let body = message.body as? [String: Any], let token = body["token"] as? String else {
+            if directRequest { lastRejection = "wrongSourceOrEnvelope" }
+            return
+        }
         if token == frameToken {
             if case .failure? = frameReply { return }
-            frameReply = received
-        } else if let pending, token == pending.token, ContinuousClock.now < pending.deadline, reply == nil {
-            reply = received
+            frameReply = (body["payload"] as? String).map(Result.success) ?? .failure(CocoaError(.coderInvalidValue))
+        } else if let pending {
+            if let rejection = TrackSnapshotReplyPolicy.rejection(token: token, expected: pending.token,
+                    received: received, deadline: pending.deadline, alreadyReceived: reply != nil) {
+                if directRequest { lastRejection = rejection }
+                return
+            }
+            if directRequest { receivedAt = received }
+            reply = TrackSnapshotReplyPolicy.payload(body["payload"], requireNonempty: directRequest)
         }
     }
 }
@@ -219,6 +379,11 @@ final class PreviewScrollTrackProbe {
         let display: Int
         let visible: Bool
         let proof: [String: Any]?
+        var button: DirectTrackClick.ButtonInput? = nil
+
+        var clickSample: DirectTrackClick.Sample {
+            .init(y: geometry.y, scrolls: scrolls, downs: downs, tick: display, input: button)
+        }
     }
 
     private struct Hover {
@@ -285,6 +450,21 @@ final class PreviewScrollTrackProbe {
     private(set) var presses = 0
     private(set) var releases = 0
     private(set) var interaction: Evidence?
+    struct ButtonObservation {
+        let outcome: DirectTrackClick.Outcome
+        let evidence: Evidence
+        let input: DirectTrackClick.ButtonInput
+        let elapsed: Duration
+    }
+
+    private var buttonObservation: ButtonObservation?
+
+    func observeButtonClick(from start: Double, past target: Double, reposition: Bool) throws -> ButtonObservation {
+        buttonObservation = nil
+        _ = try verifyPage(from: start, past: target, reposition: reposition, trial: nil, observeButton: true)
+        guard let buttonObservation else { throw fail(.click, .trackUnproven) }
+        return buttonObservation
+    }
 
     init(host: InteractionTestWindow, web: WKWebView) {
         self.host = host
@@ -304,7 +484,7 @@ final class PreviewScrollTrackProbe {
     }
 
     private func verifyPage(from start: Double, past target: Double, reposition: Bool,
-                            trial: PreviewScrollTrackGroup.Trial?) throws -> PreviewScrollTrackGroup.Sample? {
+                            trial: PreviewScrollTrackGroup.Trial?, observeButton: Bool = false) throws -> PreviewScrollTrackGroup.Sample? {
         guard let screen = window.screen else { throw fail(.initial, .pageChanged) }
         screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
         windowNumber = window.windowNumber
@@ -387,7 +567,18 @@ final class PreviewScrollTrackProbe {
             return try verifyControlled(trial, inventory: inventory, hover: hover, past: target)
         }
 
-        let beforeClick = try startPhase(.click)
+        defer { if observeButton { web.evaluateJavaScript("window.__md2TrackProbe?.stopButton()", completionHandler: nil) } }
+        let beforeClick: Sample
+        if observeButton {
+            let point = hover.target.point
+            beforeClick = try read(.click, expression: "window.__md2TrackProbe?.armButton(\(point.x),\(point.y))",
+                                   step: "phaseStart", button: true)
+            guard beforeClick.visible, beforeClick.button?.matches(downs: 0) == true else {
+                throw fail(.click, .hitChanged)
+            }
+        } else {
+            beforeClick = try startPhase(.click)
+        }
         guard beforeClick.geometry == hover.sample.geometry, let fresh = try candidate(for: beforeClick.geometry),
               fresh.point == hover.target.point, fresh.matchesRoute(hover.target),
               !fresh.hasNativeTrack || fresh.part == .incrementPage else { throw fail(.click, .hitChanged) }
@@ -397,22 +588,68 @@ final class PreviewScrollTrackProbe {
         web.mouseDown(with: down)
         releases += 1
         web.mouseUp(with: up)
-        let after = try wait(.click) { sample in
+        let released = ContinuousClock.now
+        if observeButton {
+            buttonObservation = try observeDirectButton(hover, before: beforeClick, route: fresh, target: target, released: released)
+            return nil
+        }
+        var decision = DirectTrackClick(baseline: beforeClick.clickSample, target: target)
+        var cause: Cause?
+        _ = try wait(.click) { sample in
             guard sample.geometry.hasSameViewport(as: beforeClick.geometry),
                   let current = try self.candidate(for: beforeClick.geometry), current.matchesRoute(fresh)
             else { throw self.fail(.click, .hitChanged) }
-            self.interaction = Evidence(clock: hover.clock, scrollsBefore: beforeClick.scrolls, scrollsAfter: sample.scrolls,
-                downsBefore: beforeClick.downs, downsAfter: sample.downs, position: sample.geometry.y,
-                height: sample.geometry.height, webFrames: sample.frames,
-                hoverWebFrames: hover.sample.frames - hover.phase.frames,
-                hoverDisplayTicks: hover.sample.display - hover.phase.display,
-                stableComparisons: hover.stableComparisons, hoverStarts: hover.starts)
-            return sample.geometry.y > target && sample.scrolls > beforeClick.scrolls
+            self.interaction = self.evidence(hover, before: beforeClick, after: sample)
+            cause = decision.observeTrack(y: sample.geometry.y, scrolls: sample.scrolls, downs: sample.downs)
+            return cause != nil
         }
-        if after.downs > beforeClick.downs { throw fail(.click, .bodyPointerDown) }
-        // WebKit exposes no public per-press track handling here. A native
-        // testPart result is only the preflight hit, and the injected click
-        // and a later scroll do not establish what handled it.
+        throw fail(.click, cause ?? .trackUnproven)
+    }
+
+    private func observeDirectButton(_ hover: HoverEvidence, before: Sample, route: Hover, target: Double,
+                                     released: ContinuousClock.Instant) throws -> ButtonObservation {
+        let deadline = released + DirectTrackClick.limit
+        var decision = DirectTrackClick(baseline: before.clickSample, target: target)
+        var tick = display.count
+        while ContinuousClock.now < deadline {
+            guard display.count > tick else {
+                _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+                continue
+            }
+            tick = display.count
+            do {
+                let sample = try read(.click, expression: "window.__md2TrackProbe?.snapshot()", before: deadline, button: true)
+                guard sample.visible, sample.button?.hit != false, sample.geometry.hasSameViewport(as: before.geometry),
+                      let current = try candidate(for: before.geometry), current.point == route.point, current.matchesRoute(route)
+                else { throw fail(.click, .hitChanged) }
+                guard let received = snapshotReplies.receivedAt else { throw fail(.click, .javascript) }
+                let elapsed = released.duration(to: received)
+                let evidence = evidence(hover, before: before, after: sample)
+                interaction = evidence
+                decision.observeButton(sample.clickSample, at: elapsed)
+                let input = sample.button
+                clickObservation = "stage=click tick=\(sample.display) elapsed=\(elapsed) y=\(before.geometry.y)/"
+                    + "\(input?.releaseY.map { String($0) } ?? "missing")/\(sample.geometry.y) "
+                    + "scrolls=\(before.scrolls)/\(sample.scrolls) downs=\(before.downs)/\(sample.downs) "
+                    + "BUTTON events=\(input?.counts ?? []) valid=\(input?.valid == true) route=true "
+                    + "lastValidRequest={\(snapshotReplies.requestDetail)}"
+                let outcome = decision.finish(at: elapsed, deadline: false)
+                switch outcome {
+                case .pending: continue
+                case .rejected(let stage, let cause): throw fail(stage, cause)
+                case .observedStationary, .advanced:
+                    guard let input else { throw fail(.click, .trackUnproven) }
+                    print("MD2_TRACK_BUTTON \(outcome) \(clickObservation)")
+                    return ButtonObservation(outcome: outcome, evidence: evidence, input: input, elapsed: elapsed)
+                }
+            } catch let failure as Failure {
+                decision.reject(failure)
+                throw decision.failure ?? failure
+            }
+        }
+        if case .rejected(let stage, let cause) = decision.finish(at: released.duration(to: .now), deadline: true) {
+            throw fail(stage, cause)
+        }
         throw fail(.click, .trackUnproven)
     }
 
@@ -814,7 +1051,8 @@ final class PreviewScrollTrackProbe {
     }
 
     private func read(_ stage: Stage, expression: String, step: String = "snapshot",
-                      afterGeometryChange: Bool = false) throws -> Sample {
+                      afterGeometryChange: Bool = false, before deadline: ContinuousClock.Instant? = nil,
+                      button: Bool = false) throws -> Sample {
         // Request and record one sample at a time. Count its request tick, so
         // frames passing while IPC is in flight cannot add stable comparisons.
         if observingTrial { host.deliverTrackWindowEvents() }
@@ -826,18 +1064,26 @@ final class PreviewScrollTrackProbe {
             return JSON.stringify({value, type:typeof window.__md2TrackProbe});
             """
         if step == "snapshot" {
-            response = try requireEvaluation(snapshotReplies.request(envelopeScript, afterGeometryChange: afterGeometryChange).map { result in
-                result.map { $0 as Any? }
-            }, at: stage, step: step)
+            let result = snapshotReplies.request(envelopeScript, afterGeometryChange: afterGeometryChange, before: deadline)
+                .map { $0.map { $0 as Any? } }
+            if button, TrackSnapshotReplyPolicy.failureCause(result) != nil {
+                sampleDetails += " failedRequest={\(snapshotReplies.requestDetail)}"
+            }
+            response = try requireEvaluation(result, at: stage, step: step)
         } else {
             response = try evaluate("(() => {\(envelopeScript)})()", at: stage, step: step)
         }
-        return try decodeSample(response, at: stage, tick: tick, bounds: bounds)
+        return try decodeSample(response, at: stage, tick: tick, bounds: bounds, button: button)
     }
 
-    private func decodeSample(_ response: Any?, at stage: Stage, tick: Int, bounds: CGRect) throws -> Sample {
+    private func decodeSample(_ response: Any?, at stage: Stage, tick: Int, bounds: CGRect,
+                              button: Bool = false) throws -> Sample {
         let raw = response as? String
         let envelope = raw.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String: Any]
+        if button, envelope == nil {
+            sampleDetails += " failedRequest={\(snapshotReplies.requestDetail) invalidEnvelope=true}"
+            throw fail(stage, .javascript)
+        }
         let page = envelope?["value"] as? [String: Any]
         let visible = page?["visibility"] as? String == "visible" && window.occlusionState.contains(.visible)
         let coordinator = web.navigationDelegate as? MarkdownPreviewView.Coordinator
@@ -888,11 +1134,21 @@ final class PreviewScrollTrackProbe {
                   host.store.text == input.markdown else { throw fail(stage, .pageChanged) }
         }
         guard bounds == web.bounds else { throw fail(stage, .hitChanged) }
-        return Sample(geometry: Geometry(dom: geometry, bounds: bounds), scrolls: scrolls,
-                      lastScrollY: page["lastScrollY"] as? Double,
-                      downs: downs, frames: frames, stable: stable,
-                      frameGeometry: page["frameGeometry"] as? [Double] ?? [], display: tick, visible: visible,
-                      proof: page["proof"] as? [String: Any])
+        var sample = Sample(geometry: Geometry(dom: geometry, bounds: bounds), scrolls: scrolls,
+                            lastScrollY: page["lastScrollY"] as? Double,
+                            downs: downs, frames: frames, stable: stable,
+                            frameGeometry: page["frameGeometry"] as? [Double] ?? [], display: tick, visible: visible,
+                            proof: page["proof"] as? [String: Any])
+        if button {
+            guard geometry.allSatisfy(\.isFinite), geometry[2] == bounds.height, geometry[3] == bounds.width,
+                  geometry[4] == bounds.width, geometry[5] == bounds.height else {
+                throw fail(stage, .hitChanged)
+            }
+            if let input = page["button"] as? [String: Any], let data = try? JSONSerialization.data(withJSONObject: input) {
+                sample.button = try? JSONDecoder().decode(DirectTrackClick.ButtonInput.self, from: data)
+            }
+        }
+        return sample
     }
 
     private func evaluate(_ expression: String, at stage: Stage, world: WKContentWorld = .page,
@@ -912,11 +1168,12 @@ final class PreviewScrollTrackProbe {
     }
 
     private func requireEvaluation(_ result: Result<Any?, Error>?, at stage: Stage, step: String) throws -> Any? {
+        let cause = TrackSnapshotReplyPolicy.failureCause(result)
         switch result {
         case .success(let value): return value
         case .failure:
             sampleDetails += " javascript=failed javascriptStep=\(step)"
-            throw fail(stage, .javascript)
+            throw fail(stage, cause ?? .javascript)
         case nil:
             sampleDetails += " javascript=timeout javascriptStep=\(step)"
             if stage == .initial {
@@ -926,7 +1183,7 @@ final class PreviewScrollTrackProbe {
                     + "viewportReady=\(coordinator?.viewportIsReady == true) "
                     + "contentInFlight=\(coordinator?.hasContentInFlight == true)"
             }
-            throw fail(stage, .javascript)
+            throw fail(stage, cause ?? .javascript)
         }
     }
 
@@ -1071,10 +1328,32 @@ final class PreviewScrollTrackProbe {
             layout: JSON.stringify([document.body.innerText, box(document.body),
               box(document.querySelector('main') || document.body), devicePixelRatio, visualViewport.scale])
           });
+          let button = null, buttonListeners;
+          function stopButton() {
+            buttonListeners?.abort();
+            button = null;
+          }
+          function armButton(x, y) {
+            const target = document.getElementById('body-button');
+            const hit = () => !!target?.isConnected && document.elementFromPoint(x,y) === target;
+            const counts = [0, 0, 0], positions = [null, null, null];
+            let valid = true;
+            buttonListeners = new AbortController();
+            const options = {capture:true, passive:true, signal:buttonListeners.signal};
+            ['pointerdown','pointerup','click'].forEach((kind, index) => addEventListener(kind, event => {
+              if (++counts[index] !== 1 || (index && counts[index-1] !== 1) || !event.isTrusted ||
+                  event.target !== target || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+                  (index < 2 && (Math.abs(event.clientX-x) > 1 || Math.abs(event.clientY-y) > 1))) valid = false;
+              positions[index] = scrollY;
+            }, options));
+            addEventListener('pagehide', stopButton, options);
+            button = () => ({counts, valid, hit:hit(), downY:positions[0], releaseY:positions[1], clickY:positions[2]});
+            return start();
+          }
           const snapshot = () => ({
             token: '\(pageToken)', url: location.href, ready: document.readyState, geometry: geometry(),
             frames, stable, frameGeometry, lastFrameTime, scrolls, lastScrollY, downs, lastDown, events: [...events],
-            visibility: document.visibilityState, scrollEndAPI, proof: proof(),
+            visibility: document.visibilityState, scrollEndAPI, proof: proof(), button: button?.(),
             scrollEndTrace: scrollEndTrace.snapshot(trial !== null, document, document.scrollingElement)
           });
           let frameToken = null;
@@ -1097,7 +1376,7 @@ final class PreviewScrollTrackProbe {
           }
           window.__md2TrackProbe = {
             snapshot, arm: role => { trial = role; return snapshot(); },
-            start, stopFrames: token => { if (!token || token === frameToken) frameToken = null; }
+            armButton, stopButton, start, stopFrames: token => { if (!token || token === frameToken) frameToken = null; }
           };
           return true;
         })()

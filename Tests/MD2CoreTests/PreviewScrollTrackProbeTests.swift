@@ -137,8 +137,15 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
 
     @MainActor func testSingleClickMustAdvance() throws {
         try withPage(script: "requestAnimationFrame = () => 0;", hidesTrack: true) { probe, web in
-            try expectFailure(.click, .timeout, from: probe)
-            XCTAssertEqual(web.presses, 1)
+            let result = try probe.observeButtonClick(from: 160, past: 170, reposition: true)
+            XCTAssertEqual(result.outcome, .observedStationary)
+            XCTAssertLessThan(result.elapsed, .seconds(3))
+            XCTAssertEqual(result.input.counts, [1, 1, 1])
+            XCTAssertEqual(result.evidence.position, result.input.releaseY)
+            XCTAssertEqual(result.evidence.position, result.input.downY)
+            XCTAssertEqual(result.evidence.position, result.input.clickY)
+            XCTAssertEqual(result.evidence.scrollsAfter, result.evidence.scrollsBefore)
+            assertOnePress(probe, web: web)
         }
     }
 
@@ -147,8 +154,12 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
             requestAnimationFrame = () => 0;
             document.querySelector('button').addEventListener('pointerdown', () => scrollTo(0,600));
             """, hidesTrack: true) { probe, web in
-            try expectFailure(.click, .bodyPointerDown, from: probe, details: "BUTTON")
-            XCTAssertEqual(web.presses, 1)
+            let result = try probe.observeButtonClick(from: 160, past: 170, reposition: true)
+            XCTAssertEqual(result.outcome, .advanced(.bodyPointerDown))
+            XCTAssertEqual(result.evidence.position, 600)
+            XCTAssertGreaterThan(result.evidence.scrollsAfter, result.evidence.scrollsBefore)
+            XCTAssertEqual(result.input.counts, [1, 1, 1])
+            assertOnePress(probe, web: web)
         }
     }
 

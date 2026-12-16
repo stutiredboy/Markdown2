@@ -91,7 +91,7 @@ struct EditorFindBar: View {
                     .help(settings.text(.findNext))
                     .disabled(!allowsNavigation)
 
-                    FindCloseButton(title: settings.text(.closeFind), onClose: onClose)
+                    FindCloseButton(settings: settings, onClose: onClose)
                         .frame(width: 24, height: 24)
                 }
                 if let findSession {
@@ -285,7 +285,7 @@ private struct FindOptionsRow: View {
 }
 
 private struct FindCloseButton: NSViewRepresentable {
-    let title: String
+    @ObservedObject var settings: AppSettings
     let onClose: () -> Void
     @Environment(\.isEnabled) private var isEnabled
 
@@ -294,21 +294,31 @@ private struct FindCloseButton: NSViewRepresentable {
     func makeNSView(context: Context) -> NSButton {
         let button = NSButton(frame: .zero)
         button.title = ""
-        button.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
-        button.imagePosition = .imageOnly
         button.isBordered = false
         button.setButtonType(.momentaryChange)
         button.setAccessibilityIdentifier("findClose")
         button.target = context.coordinator
         button.action = #selector(Coordinator.close(_:))
+        configure(button)
         return button
     }
 
     func updateNSView(_ button: NSButton, context: Context) {
         context.coordinator.onClose = onClose
+        configure(button)
+    }
+
+    private func configure(_ button: NSButton) {
+        let title = settings.text(.closeFind)
+        if button.image?.accessibilityDescription != title {
+            button.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: title)
+        }
+        button.imagePosition = .imageOnly
         button.isEnabled = isEnabled
         button.setAccessibilityLabel(title)
         button.setAccessibilityHelp(title)
+        button.cell?.setAccessibilityLabel(title)
+        button.cell?.setAccessibilityHelp(title)
         button.toolTip = title
     }
 

@@ -190,19 +190,22 @@ final class PreviewFootnoteGUITests: XCTestCase {
         defer { h.close() }
         let filler = String(repeating: "Paragraph.\n\n", count: 14)
         let web = try mount(filler + "Reference[^x]\n\n" + filler + "[^x]: Cost $x^2$ today", h)
-        _ = try h.js("""
-            window.scrollBy(0, \(ref).getBoundingClientRect().bottom - innerHeight + 15);
-            true
-            """, web)
-        try h.waitForPage("!!document.querySelector('section.footnotes .katex') && \(ref).getBoundingClientRect().bottom > innerHeight - 20",
-                          in: web, context: "typeset note and reference near viewport bottom", observation: .footnoteBottom)
-        try h.dragMouse(to: midpoint(ref, web, h), in: web)
-        try h.waitForPage("!!\(tip)", in: web, context: "note above reference", observation: .footnoteAbove)
-        XCTAssertTrue(try h.js("\(tip).getAttribute('aria-label')", web) as? String == "Cost x^2 today",
-                      "Bottom reference exposes the exact typeset label")
-        XCTAssertEqual(try h.js("\(tip).getBoundingClientRect().bottom < \(ref).getBoundingClientRect().top", web) as? Bool, true)
-        _ = try h.js("window.scrollBy(0, 80); true", web)
-        try h.waitForPage("!\(tip)", in: web, context: "scroll dismisses the note", observation: .footnoteAbove)
+        let observation = try BottomFootnoteObserver(web: web, window: h.window)
+        defer { observation.stop() }
+        let clock = ContinuousClock()
+        let ready = clock.now + .seconds(5)
+        try observation.install(by: ready)
+        _ = try observation.wait(for: .ready, by: ready)
+        let point = try observation.read("arm", by: ready)
+        try observation.require(point, for: .armed)
+        let show = clock.now + .seconds(5)
+        try h.moveMouse(to: NSPoint(x: point.x, y: point.y), in: web)
+        let shown = try observation.wait(for: .shown, by: show)
+        let dismiss = clock.now + .seconds(5)
+        try observation.require(observation.read("dismiss", by: dismiss), for: .dismissing)
+        let closed = try observation.wait(for: .closed, by: dismiss)
+        print("MD2_FOOTNOTE_BOTTOM moves=1 at=(\(point.x),\(point.y)) enter=\(shown.enter) attach=\(shown.attach) "
+              + "dismissScroll=\(closed.scrollAfterDismissal) detach=\(closed.detach)")
     }
 
     @MainActor
@@ -266,4 +269,309 @@ final class PreviewFootnoteGUITests: XCTestCase {
             """, web) as? [Double])
         return NSPoint(x: xy[0], y: xy[1])
     }
+}
+
+struct BottomFootnoteEvidence: Decodable {
+    enum Stage: String { case ready, armed, shown, dismissing, closed }
+    enum Verdict: Equatable { case pending, proved, failed(String) }
+
+    let samePage: Bool
+    let stable: Bool
+    let nearBottom: Bool
+    let hit: Bool
+    let x: Double
+    let y: Double
+    let focused: Bool
+    let arm: Int
+    let enters: Int
+    let enter: Int
+    let validEnter: Bool
+    let focusEnters: Int
+    let cancel: String?
+    let attach: Int
+    let attaches: Int
+    let detach: Int
+    let visible: Bool
+    let linked: Bool
+    let described: Bool
+    let content: Bool
+    let above: Bool
+    let dismissal: Int
+    let scrollAfterDismissal: Int
+    let advanced: Bool
+    let tipCount: Int
+    let diagnostic: String
+
+    func verdict(for stage: Stage) -> Verdict {
+        guard samePage else { return .failed("page replaced") }
+        if stage == .ready || stage == .armed {
+            guard stable else { return stage == .ready ? .pending : .failed("pre-scroll unstable at arm") }
+            guard nearBottom, hit, x.isFinite, y.isFinite else { return .failed("bottom reference missed") }
+            guard !focused, tipCount == 0, !linked else { return .failed("footnote already active") }
+            return stage == .ready || arm > 0 ? .proved : .failed("hover not armed")
+        }
+
+        guard arm > 0, focusEnters == 0, enters <= 1 else { return .failed("unexpected focus or repeated hover") }
+        guard enters == 0 || validEnter else { return .failed("hover target, coordinates, or trust mismatch") }
+        if let cancel { return .failed(cancel) }
+        guard attaches <= 1 else { return .failed("footnote attached repeatedly") }
+        if stage == .shown {
+            guard detach == 0 else { return .failed("footnote disappeared before dismissal scroll") }
+            guard attach != 0 else { return .pending }
+            guard enters == 1, attach > enter, enter > arm else { return .failed("attached without matching mouseover") }
+            guard visible, nearBottom, content, above, tipCount == 1 else { return .failed("unexpected footnote content or placement") }
+            return described ? .proved : .failed("footnote association missing")
+        }
+
+        guard dismissal > attach, attach > enter, enter > arm, enters == 1 else { return .failed("original footnote absent before scroll") }
+        if stage == .dismissing { return .proved }
+        guard detach != 0 else { return .pending }
+        guard scrollAfterDismissal > dismissal, detach > scrollAfterDismissal, advanced else {
+            return .failed("footnote disappeared without a new advancing scroll")
+        }
+        return tipCount == 0 && !linked ? .proved : .failed("footnote or association remained after scroll")
+    }
+}
+
+@MainActor
+private final class BottomFootnoteObserver {
+    struct Failure: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    private let web: WKWebView
+    private let window: NSWindow
+    private let coordinator: MarkdownPreviewView.Coordinator
+    private let navigation: WKNavigation
+    private let page: URL?
+    private var last: BottomFootnoteEvidence?
+    private var active = true
+
+    init(web: WKWebView, window: NSWindow) throws {
+        self.web = web
+        self.window = window
+        coordinator = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator)
+        navigation = try XCTUnwrap(coordinator.documentLoader.currentNavigation)
+        page = web.url
+    }
+
+    func install(by deadline: ContinuousClock.Instant) throws {
+        guard try evaluate(Self.script, step: "install", by: deadline) as? Bool == true else {
+            throw failure("install rejected")
+        }
+    }
+
+    func stop() {
+        active = false
+        web.evaluateJavaScript("window.__md2BottomFootnote?.stop()", in: nil, in: .defaultClient, completionHandler: nil)
+    }
+
+    func wait(for stage: BottomFootnoteEvidence.Stage, by deadline: ContinuousClock.Instant) throws -> BottomFootnoteEvidence {
+        while ContinuousClock.now < deadline {
+            let sample = try read("snapshot", step: stage.rawValue, by: deadline)
+            if try accepted(sample, for: stage) { return sample }
+        }
+        let reason = stage == .shown && last?.validEnter == true
+            ? "deadline without attachment after mouseover"
+            : "deadline at \(stage.rawValue)"
+        throw failure(reason)
+    }
+
+    func require(_ sample: BottomFootnoteEvidence, for stage: BottomFootnoteEvidence.Stage) throws {
+        guard try accepted(sample, for: stage) else { throw failure("incomplete \(stage.rawValue)") }
+    }
+
+    func read(_ action: String, step: String? = nil, by deadline: ContinuousClock.Instant) throws -> BottomFootnoteEvidence {
+        let raw = try evaluate("window.__md2BottomFootnote?.\(action)()", step: step ?? action, by: deadline)
+        guard let json = raw as? String,
+              let sample = try? JSONDecoder().decode(BottomFootnoteEvidence.self, from: Data(json.utf8)) else {
+            throw failure("invalid payload at \(step ?? action)")
+        }
+        last = sample
+        return sample
+    }
+
+    private func accepted(_ sample: BottomFootnoteEvidence, for stage: BottomFootnoteEvidence.Stage) throws -> Bool {
+        switch sample.verdict(for: stage) {
+        case .proved: true
+        case .pending: false
+        case .failed(let reason): throw failure("\(stage.rawValue) \(reason)")
+        }
+    }
+
+    private func evaluate(_ script: String, step: String, by deadline: ContinuousClock.Instant) throws -> Any? {
+        guard ContinuousClock.now < deadline else { throw failure("deadline before \(step)") }
+        var result: Result<Any, Error>?
+        web.evaluateJavaScript(script, in: nil, in: .defaultClient) { [weak self] reply in
+            guard self?.active == true, ContinuousClock.now < deadline else { return }
+            result = reply
+        }
+        while result == nil, ContinuousClock.now < deadline {
+            _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        guard web.window === window, window.isVisible, web.url == page, !web.isLoading, coordinator.isLoaded,
+              coordinator.documentLoader.currentNavigation === navigation else { throw failure("page changed at \(step)") }
+        guard case .success(let value) = result else { throw failure("no valid JavaScript result at \(step)") }
+        return value
+    }
+
+    private func failure(_ reason: String) -> Failure {
+        Failure(description: "bottom footnote \(reason) window=\(window.windowNumber) keyWindow=\(window.isKeyWindow) "
+                + "last={\(last?.diagnostic ?? "none")}")
+    }
+
+    private static let script = #"""
+        (() => {
+            const ref = document.querySelector('sup.footnote-ref > a[href^="#fn-"]');
+            const body = document.body, main = document.querySelector('main');
+            if (!ref || !main || !body) return false;
+            const tooltip = 'body > .md2-footnote-tooltip';
+            const listeners = new AbortController();
+            const listen = (type, action) => window.addEventListener(type, action,
+                {capture:true, passive:true, signal:listeners.signal});
+            let seq = 0, raf = 0, preY = 0, preScroll = 0, scrolls = 0, lastY = scrollY;
+            let previous, stable, arm = 0, point, enters = 0, enter = 0, enteredAt, validEnter = false, focusEnters = 0;
+            let cancel = null, attach = 0, detach = 0, attaches = 0, original;
+            let dismissal = 0, dismissY = 0, scrollAfterDismissal = 0;
+            const events = [];
+            function record(kind, ...values) {
+                const now = performance.now();
+                events.push([++seq, enteredAt == null ? null : Math.round(now - enteredAt), kind, ...values]);
+                if (events.length > 24) events.shift();
+                return seq;
+            }
+            const samePage = () => document.body === body && document.querySelector('main') === main
+                && ref.isConnected && main.contains(ref);
+            const rect = () => ref.getBoundingClientRect();
+            const position = () => {
+                const r = rect();
+                return [scrollY, innerWidth, innerHeight, r.left, r.top, r.right, r.bottom];
+            };
+            const equal = (a, b) => a && b && a.every((v,i) => v === b[i]);
+            function frame() {
+                raf = 0;
+                if (!samePage() || arm) return;
+                if (!preScroll && document.querySelector('section.footnotes .katex')?.getBoundingClientRect().width > 0) {
+                    preY = scrollY;
+                    preScroll = record('preScroll', preY);
+                    scrollBy(0, rect().bottom - innerHeight + 15);
+                }
+                if (scrolls && lastY > preY) {
+                    const next = position();
+                    if (equal(previous, next)) {
+                        stable = next;
+                        record('stable', ...next);
+                        return;
+                    }
+                    previous = next;
+                }
+                raf = requestAnimationFrame(frame);
+            }
+            function cancelFrom(kind) {
+                if (validEnter && !dismissal && !attach && !cancel) {
+                    const ms = performance.now() - enteredAt;
+                    cancel = kind + ' at ' + Math.round(ms) + 'ms before attachment (' +
+                        (ms < 220 ? 'before' : 'at or after') + ' 220ms)';
+                }
+            }
+            listen('scroll', e => {
+                if (e.target !== document || !preScroll) return;
+                ++scrolls;
+                lastY = scrollY;
+                const id = record('scroll', lastY);
+                if (dismissal && lastY > dismissY && !scrollAfterDismissal) scrollAfterDismissal = id;
+                if (document.activeElement !== ref) cancelFrom('scroll');
+                previous = stable = null;
+                if (!arm && !raf) raf = requestAnimationFrame(frame);
+            });
+            listen('mouseover', e => {
+                if (!arm || e.target !== ref) return;
+                const r = rect();
+                if (++enters === 1) {
+                    enteredAt = performance.now();
+                    validEnter = e.isTrusted && e.buttons === 0 &&
+                        Math.abs(e.clientX - point[0]) <= 1 && Math.abs(e.clientY - point[1]) <= 1 &&
+                        e.clientX >= r.left && e.clientX < r.right && e.clientY >= r.top && e.clientY < r.bottom;
+                }
+                const id = record('mouseover', e.isTrusted, e.buttons, e.clientX, e.clientY);
+                if (enters === 1) enter = id;
+            });
+            for (const type of ['mouseout','focusin','focusout','blur','resize','mousedown','click','selectionchange']) {
+                listen(type, e => {
+                    if (!arm) return;
+                    const matches = e.target === ref;
+                    if (['mouseout','focusin','focusout'].includes(type) && !matches) return;
+                    if (type === 'focusin') ++focusEnters;
+                    const collapsed = getSelection().isCollapsed;
+                    record(type, matches, document.activeElement === ref, collapsed);
+                    if (type !== 'focusin' && (type !== 'selectionchange' || !collapsed)) cancelFrom(type);
+                });
+            }
+            const mutations = new MutationObserver(records => {
+                for (const m of records) {
+                    if (m.target === ref) { record('describe', ref.hasAttribute('aria-describedby')); continue; }
+                    if (m.target === main) { record('main changed'); cancelFrom('main changed'); continue; }
+                    for (const node of m.addedNodes) {
+                        if (!node.matches?.('.md2-footnote-tooltip')) continue;
+                        ++attaches;
+                        const n = record('attach');
+                        if (!original) { original = node; attach = n; }
+                    }
+                    for (const node of m.removedNodes) {
+                        if (node === original) detach = record('detach');
+                    }
+                }
+            });
+            mutations.observe(body, {childList:true});
+            mutations.observe(main, {childList:true});
+            mutations.observe(ref, {attributes:true, attributeFilter:['aria-describedby']});
+            function snapshot() {
+                const r = rect(), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+                const hit = r.width > 0 && r.height > 0 && document.elementFromPoint(x,y) === ref;
+                const tipCount = document.querySelectorAll(tooltip).length;
+                const linked = ref.hasAttribute('aria-describedby');
+                const t = original?.getBoundingClientRect();
+                const elapsed = enteredAt == null ? null : Math.round(performance.now() - enteredAt);
+                const diagnostic = JSON.stringify({preY, lastY, scrolls, enters, validEnter, cancel, attach, detach,
+                    hit, focused: document.activeElement === ref, collapsed: getSelection().isCollapsed,
+                    find: !!document.querySelector('.md2-find-outline'), elapsed, events});
+                return JSON.stringify({samePage: samePage(), stable: !!equal(stable,position()),
+                    nearBottom: r.bottom > innerHeight - 20, hit, x, y, focused: document.activeElement === ref,
+                    arm, enters, enter, validEnter, focusEnters, cancel, attach, attaches, detach, tipCount,
+                    linked, described: !!original && ref.getAttribute('aria-describedby') === original.id,
+                    visible: !!(original?.isConnected && t.width > 0 && t.height > 0 && getComputedStyle(original).visibility === 'visible'),
+                    content: original?.getAttribute('aria-label') === 'Cost x^2 today', above: !!t && t.bottom < r.top,
+                    dismissal, scrollAfterDismissal, advanced: scrollY > dismissY, diagnostic});
+            }
+            function stop() {
+                mutations.disconnect();
+                listeners.abort();
+                cancelAnimationFrame(raf);
+                delete window.__md2BottomFootnote;
+            }
+            listen('pagehide', stop);
+            window.__md2BottomFootnote = {
+                snapshot, stop,
+                arm() {
+                    const s = JSON.parse(snapshot());
+                    if (s.samePage && s.stable && s.nearBottom && s.hit && !s.focused && !s.tipCount && !s.linked) {
+                        point = [s.x, s.y];
+                        arm = record('arm', ...point);
+                    }
+                    return snapshot();
+                },
+                dismiss() {
+                    if (samePage() && original?.isConnected && original === document.querySelector(tooltip) && !detach
+                        && ref.getAttribute('aria-describedby') === original.id) {
+                        dismissY = scrollY;
+                        dismissal = record('dismissScroll', dismissY);
+                        scrollBy(0,80);
+                    }
+                    return snapshot();
+                }
+            };
+            raf = requestAnimationFrame(frame);
+            return true;
+        })()
+        """#
 }
