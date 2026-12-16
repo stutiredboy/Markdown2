@@ -138,10 +138,13 @@ final class StyleOrderSyntheticPage {
     let arguments: [String: Any]
     let label: String
     let stop: UInt64
+    private let hostedCode: Bool
     private let scheme: SyntheticDocument
 
-    init(_ sample: PreviewCopySample, _ theme: DedicatedContentPlan.Theme, order: String, page: URL) throws {
-        let reference = try OffscreenPreviewReference.measure()
+    init(_ sample: PreviewCopySample, _ theme: DedicatedContentPlan.Theme, order: String, page: URL,
+         hostedCode: Bool = false) throws {
+        let reference = hostedCode ? .two : try OffscreenPreviewReference.measure()
+        self.hostedCode = hostedCode
         stop = DispatchTime.now().uptimeNanoseconds + 6_000_000_000
         let html = MarkdownRenderer().render(DedicatedContentPlan.markdown(sample), assetMode: .appScheme).html
         let g = try XCTUnwrap(PreviewCopyDOM.hostStyles(gutter: MarkdownPreviewView.lineNumberGutterScript(showsLineNumbers: false),
@@ -155,7 +158,7 @@ final class StyleOrderSyntheticPage {
         arguments = ["selector": sample.selector, "sample": sample.rawValue, "page": page.absoluteString,
                      "expected": plan.text, "author": author, "typography": typography, "hostStyles": g, "bridgeStyles": j,
                      "asset": BundledWebAsset.katexCSS.url.absoluteString, "keys": DedicatedContentPlan.fontKeys]
-            .merging(validation.arguments) { _, next in next }
+            .merging(hostedCode ? ["hostedCodeProof": true] : validation.arguments) { _, next in next }
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let local = SyntheticDocument(page: page, html: html)
@@ -177,7 +180,12 @@ final class StyleOrderSyntheticPage {
             typography.id = "md2-typography"; typography.textContent = font;
             document.head.append(typography);
             const target = document.querySelector(selector), range = new Range();
-            range.selectNodeContents(target);
+            if (codeText) {
+                range.setStart(target.firstChild, 0);
+                range.setEnd(target.firstChild, 64);
+            } else {
+                range.selectNodeContents(target);
+            }
             const selection = getSelection();
             selection.removeAllRanges(); selection.addRange(range);
             window.__md2TestCopy = {document, target, range, url: document.URL, start: range.startContainer,
@@ -185,7 +193,7 @@ final class StyleOrderSyntheticPage {
                 text: target.firstChild, parent: target.parentElement};
             return selection.toString() === expected;
             """, ["sheets": order == "gj" ? g + j : j + g, "font": typography,
-                   "selector": sample.selector, "expected": plan.text]) as? Bool == true
+                   "selector": sample.selector, "expected": plan.text, "codeText": hostedCode]) as? Bool == true
         else { throw ClipboardFault.context }
     }
 
@@ -213,6 +221,7 @@ final class StyleOrderSyntheticPage {
     private func inspect(_ mode: String, diagnose: Bool) throws -> PreviewCopyInspection {
         let options: [String: Any] = ["binding": mode, "diagnose": diagnose, "diagnoseDetails": diagnose]
         let result = try call(PreviewCopyDOM.probe, arguments.merging(options) { _, next in next })
+        if hostedCode { return PreviewCopyInspection(fields: result as? [String: String]) }
         return validation.inspect(result, diagnose: diagnose, detailed: diagnose)
     }
 
@@ -602,6 +611,83 @@ final class StyleOrderSyntheticTests: XCTestCase {
         XCTAssertEqual(total, 12)
         XCTAssertEqual(rejections, 24)
         print("MD2_621_GRID accepted=\(total) latentSwapStopped=\(rejections)")
+        for theme in DedicatedContentPlan.Theme.allCases {
+            for order in ["gj", "jg"] {
+                let page = URL(string: "md2-doc://document/\(UUID().uuidString)/index.html")!
+                let fixture = try StyleOrderSyntheticPage(.code, theme, order: order, page: page, hostedCode: true)
+                let inspect = try fixture.inspection("pin")
+                let proof = try XCTUnwrap(inspect.proof, "\(fixture.label) hosted code \(inspect.rejection ?? "")")
+                XCTAssertEqual(Set(proof.keys), ["theme", "h", "order"])
+                XCTAssertEqual(proof["theme"], theme.rawValue)
+                XCTAssertEqual(proof["order"], order)
+                XCTAssertEqual(proof["h"].map { Data($0.utf8) }, fixture.plan.h)
+                XCTAssertEqual(try fixture.proof("check"), proof)
+                for selector in ["td", "pre code", "main p", "shortened"] {
+                    XCTAssertEqual(try fixture.call("""
+                        const proof = window.__md2TestCopy, selection = getSelection(), replacement = new Range();
+                        if (selector === "main p") replacement.selectNodeContents(proof.parent);
+                        else {
+                            const node = selector === "shortened" ? proof.text : document.querySelector(selector).firstChild;
+                            replacement.setStart(node, 0);
+                            replacement.setEnd(node, selector === "shortened" ? 63 : 64);
+                        }
+                        selection.removeAllRanges(); selection.addRange(replacement);
+                        return true;
+                        """, ["selector": selector]) as? Bool, true)
+                    XCTAssertNil(try fixture.proof("audit"), "\(fixture.label) selector=\(selector)")
+                    _ = try fixture.call("const s = getSelection(); s.removeAllRanges(); s.addRange(window.__md2TestCopy.range); return true;", [:])
+                    XCTAssertEqual(try fixture.proof("audit"), proof)
+                }
+                let overrideStyle = """
+                    const target = window.__md2TestCopy.target;
+                    window.__restoreHostedStyle = window.getComputedStyle;
+                    window.getComputedStyle = function (...args) {
+                        const style = window.__restoreHostedStyle(...args);
+                        if (args[0] !== target) return style;
+                        return new Proxy(style, {get(object, key) {
+                            if (key === property) return value;
+                            const original = Reflect.get(object, key, object);
+                            return typeof original === 'function' ? original.bind(object) : original;
+                        }});
+                    };
+                    return true;
+                    """
+                for (property, value, allowed) in [
+                    ("fontFamily", "'SF Mono', 'Menlo', Consolas, monospace", true),
+                    ("fontFamily", "Menlo, SF Mono, Consolas, monospace", false), ("fontSize", "15px", false)
+                ] {
+                    _ = try fixture.call(overrideStyle, ["property": property, "value": value])
+                    XCTAssertEqual(try fixture.proof("audit") != nil, allowed, property)
+                    _ = try fixture.call("window.getComputedStyle = window.__restoreHostedStyle; return true;", [:])
+                }
+                _ = try fixture.call("""
+                    const original = Range.prototype.getClientRects, text = window.__md2TestCopy.text;
+                    Range.prototype.getClientRects = function () {
+                        const rects = original.call(this);
+                        return this.startContainer === text && this.startOffset === 0 && this.endOffset === 64
+                            ? [rects[0], rects[0]] : rects;
+                    };
+                    window.__restoreHostedRects = () => { Range.prototype.getClientRects = original; };
+                    return true;
+                    """, [:])
+                XCTAssertNil(try fixture.proof("audit"))
+                _ = try fixture.call("window.__restoreHostedRects(); return true;", [:])
+                XCTAssertEqual(try fixture.proof("audit"), proof)
+                if order == "gj" {
+                    try fixture.swapBlocks()
+                    try fixture.swapBlocks()
+                } else {
+                    _ = try fixture.call("""
+                        const saved = window.__md2TestCopy, same = saved.text.cloneNode();
+                        saved.text.replaceWith(same);
+                        saved.range.setStart(same, 0); saved.range.setEnd(same, 64);
+                        const selection = getSelection(); selection.removeAllRanges(); selection.addRange(saved.range);
+                        return true;
+                        """, [:])
+                }
+                XCTAssertNil(try fixture.proof("check"), "\(fixture.label) hosted code rejected replacement")
+            }
+        }
     }
 
     func testFragmentationEvidenceCannotFollowAnOverrideOrAReferenceSwap() throws {

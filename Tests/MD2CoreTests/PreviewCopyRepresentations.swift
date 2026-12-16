@@ -92,18 +92,20 @@ struct PreviewCopyRepresentations {
         let bytes = value.bytes
         let plan = content.plan
         let link = plan.sample == .link && plan.href == plan.text && plan.text == DedicatedContentPlan.link
-            && plan.evidenceMatches(text: text, href: href, page: page)
+        let code = plan.sample == .code && plan.href == nil && plan.text == DedicatedContentPlan.hash
+        let fixed = (link || code) && plan.evidenceMatches(text: text, href: href, page: page) && Self.isPreviewPage(page)
         switch value.type {
         case Self.archive, Self.archiveAlias:
-            guard value.type == Self.archive, link || content.archives.contains(bytes),
+            guard value.type == Self.archive, fixed || content.archives.contains(bytes),
                   let main = try? dedicatedArchive(bytes) else { return .archiveEnvelope }
-            return main == plan.wMain || (link && plan.matchesHostedLinkMarkup(main, archive: true)) ? nil : .archiveMain
+            return main == plan.wMain || (fixed && hostedMarkup(main, archive: true, plan: plan)) ? nil : .archiveMain
         case .rtf:
             if bytes == rtf { return nil }
-            return link && (PreviewRTFReference.acceptsStructure(bytes, text: plan.text, href: nil)
-                || PreviewRTFReference.acceptsStructure(bytes, text: plan.text, href: plan.href)) ? nil : .rtfStructure
+            if fixed, PreviewRTFReference.acceptsStructure(bytes, text: plan.text, href: nil) { return nil }
+            return fixed && link && PreviewRTFReference.acceptsStructure(bytes, text: plan.text, href: plan.href)
+                ? nil : .rtfStructure
         case .html:
-            if bytes == plan.h || (link && plan.matchesHostedLinkMarkup(bytes, archive: false)) { return nil }
+            if bytes == plan.h || (fixed && hostedMarkup(bytes, archive: false, plan: plan)) { return nil }
             return plan.sample == .link ? .linkMarkup : .html
         case Self.custom:
             return Self.customVectors.contains(bytes) ? nil : .custom
@@ -321,11 +323,19 @@ struct PreviewCopyRepresentations {
         return fragment.matches(archive: archive)
     }
 
+    private func hostedMarkup(_ data: Data, archive: Bool, plan: DedicatedContentPlan) -> Bool {
+        guard (1...131_072).contains(data.count),
+              data.allSatisfy({ (32...126).contains($0) || [9, 10, 13].contains($0) }) else { return false }
+        var fragment = Fragment(bytes: Array(data), policy: self, hostedPlan: plan)
+        return fragment.matches(archive: archive)
+    }
+
     /// The selected text is ASCII. Process known wrappers in order without importing their HTML.
     @MainActor
     private struct Fragment {
         let bytes: [UInt8]
         let policy: PreviewCopyRepresentations
+        var hostedPlan: DedicatedContentPlan? = nil
         var position = 0
         var stack: [String] = []
         var text: [UInt8] = []
@@ -334,14 +344,27 @@ struct PreviewCopyRepresentations {
         var html = false
         var head = false
         var body = false
+        var hostedArchive = false
+        var selectionRoot = false
+        var textStarts: [Int] = []
 
         mutating func matches(archive: Bool) -> Bool {
-            if archive, next("<!DOCTYPE html>") { _ = next("\n") }
+            if hostedPlan != nil {
+                hostedArchive = archive
+                if archive {
+                    guard next("<!DOCTYPE html>") else { return false }
+                    spaces()
+                }
+            } else if archive, next("<!DOCTYPE html>") { _ = next("\n") }
             while position < bytes.count {
                 if next("<") {
                     guard tag() else { return false }
                 } else {
                     guard bodyPosition, policy.href == nil || stack.contains("a") else { return false }
+                    if hostedPlan != nil {
+                        guard text.count < policy.text.utf8.count,
+                              !selectionRoot || stack.contains(where: { $0 != "body" && $0 != "html" }) else { return false }
+                    }
                     text.append(bytes[position])
                     position += 1
                 }
@@ -357,6 +380,7 @@ struct PreviewCopyRepresentations {
             if closing {
                 spaces()
                 guard next(">"), stack.last == name else { return false }
+                if hostedPlan != nil, textStarts.removeLast() == text.count { return false }
                 stack.removeLast()
                 return true
             }
@@ -377,6 +401,7 @@ struct PreviewCopyRepresentations {
         }
 
         mutating func open(_ name: String, _ attrs: [String: String]) -> Bool {
+            if let hostedPlan { return openHosted(name, attrs, plan: hostedPlan) }
             if name == "meta" {
                 let permitted = (attrs.count == 1 && attrs["charset"]?.lowercased() == "utf-8")
                     || (attrs.count == 2 && attrs["http-equiv"]?.lowercased() == "content-type"
@@ -420,11 +445,54 @@ struct PreviewCopyRepresentations {
             return true
         }
 
-        var bodyPosition: Bool { !stack.contains("head") && (!html || stack.contains("body")) }
+        mutating func openHosted(_ name: String, _ attrs: [String: String], plan: DedicatedContentPlan) -> Bool {
+            guard stack.count < 12 else { return false }
+            let outer = stack.allSatisfy { $0 == "html" || $0 == "body" }
+            switch name {
+            case "html":
+                guard hostedArchive, !html, !body, !selectionRoot, stack.isEmpty, text.isEmpty, attrs.isEmpty else { return false }
+                html = true
+            case "body":
+                guard hostedArchive, !body, !selectionRoot, outer, text.isEmpty else { return false }
+                body = true
+            case "a":
+                guard bodyPosition, !anchor, text.isEmpty, let href = plan.href, attrs["href"] == href else { return false }
+                anchor = true
+            case "code":
+                guard bodyPosition, plan.sample == .code else { return false }
+            case "span":
+                guard bodyPosition else { return false }
+            case "p", "div":
+                guard bodyPosition, outer else { return false }
+            default: return false
+            }
+            if name != "body", name != "html", outer {
+                guard !selectionRoot, text.isEmpty else { return false }
+                selectionRoot = true
+            }
+            for (key, value) in attrs {
+                switch key {
+                case "href": guard name == "a" else { return false }
+                case "dir": guard value == "ltr" else { return false }
+                case "class": guard name == "span", value == "Apple-style-span" else { return false }
+                case "style": guard styleMatches(value) else { return false }
+                default: return false
+                }
+            }
+            textStarts.append(text.count)
+            stack.append(name)
+            return true
+        }
+
+        var bodyPosition: Bool {
+            !stack.contains("head") && (!(html || (hostedPlan != nil && body)) || stack.contains("body"))
+        }
 
         func styleMatches(_ css: String) -> Bool {
             var seen: Set<String> = []
-            var declarations = css.split(separator: ";", omittingEmptySubsequences: false)
+            let style = hostedPlan == nil ? css
+                : css.replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: "&#39;", with: "'")
+            var declarations = style.split(separator: ";", omittingEmptySubsequences: false)
             if declarations.last?.trimmingCharacters(in: .whitespacesAndNewlines) == "" { declarations.removeLast() }
             guard !declarations.isEmpty else { return false }
             for declaration in declarations {
@@ -432,10 +500,72 @@ struct PreviewCopyRepresentations {
                 guard parts.count == 2 else { return false }
                 let key = parts[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let value = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                guard PreviewCopyRepresentations.visualProperties.contains(key), seen.insert(key).inserted,
-                      policy.styles[key]?.contains(value) == true else { return false }
+                guard seen.insert(key).inserted else { return false }
+                if let hostedPlan {
+                    guard Self.hostedStyleMatches(key, value, plan: hostedPlan) else { return false }
+                } else {
+                    guard PreviewCopyRepresentations.visualProperties.contains(key),
+                          policy.styles[key]?.contains(value) == true else { return false }
+                }
             }
             return true
+        }
+
+        private static func hostedStyleMatches(_ key: String, _ value: String, plan: DedicatedContentPlan) -> Bool {
+            guard PreviewCopyRepresentations.visualProperties.contains(key) || DedicatedContentPlan.fontKeys.contains(key)
+                || ["color", "caret-color", "-webkit-text-fill-color", "-webkit-text-stroke-color",
+                    "display", "text-decoration", "float"].contains(key) else { return false }
+            switch key {
+            case "color", "caret-color", "-webkit-text-fill-color", "-webkit-text-stroke-color",
+                 "text-decoration-color", "background-color":
+                let colors = key == "background-color"
+                    ? [plan.theme.paper, plan.theme.codePaper, "transparent", "rgba(0, 0, 0, 0)"]
+                    : [plan.theme.ink, plan.theme.accent, "var(--accent)", "currentcolor"]
+                return colors.contains { value == $0 || value == $0.replacingOccurrences(of: ", ", with: ",") }
+            case "font-family":
+                let names = value.split(separator: ",", omittingEmptySubsequences: false).map {
+                    $0.trimmingCharacters(in: .whitespaces)
+                }
+                let generics = ["-apple-system", "BlinkMacSystemFont", "sans-serif", "monospace", "system-ui"]
+                let families = ["SF Mono", "Menlo", "Consolas", "Helvetica", "Helvetica Neue"]
+                return (1...5).contains(names.count) && names.allSatisfy { name in
+                    generics.contains(name) || families.contains {
+                        name == $0 || name == "\"\($0)\"" || name == "'\($0)'"
+                    }
+                }
+            case "font-size": return length(value, unit: "px", within: 10...28)
+            case "line-height":
+                return value == "normal" || length(value, unit: "px", within: 14...48)
+                    || length(value, unit: "", within: 1...3)
+            case "display": return ["inline", "inline !important"].contains(value)
+            case "font-weight": return ["normal", "bold", "400", "500", "600", "700"].contains(value)
+            case "text-decoration", "text-decoration-line": return ["none", "underline"].contains(value)
+            case "white-space": return ["normal", "pre-wrap", "nowrap", "break-spaces"].contains(value)
+            case "overflow-wrap", "word-wrap": return ["normal", "anywhere", "break-word"].contains(value)
+            case "word-break": return ["normal", "break-all", "break-word"].contains(value)
+            case "text-align": return ["start", "left", "right", "center"].contains(value)
+            case "font-style": return ["normal", "italic"].contains(value)
+            case "font-kerning": return ["auto", "normal", "none"].contains(value)
+            case "font-optical-sizing": return ["auto", "none"].contains(value)
+            case "orphans", "widows": return ["auto", "2"].contains(value)
+            case "text-decoration-style": return value == "solid"
+            case "text-decoration-thickness": return value == "auto"
+            case "vertical-align": return value == "baseline"
+            case "tab-size": return value == "8"
+            case "text-transform", "float": return value == "none"
+            case "font-variant-caps": return value == "normal"
+            case "letter-spacing", "word-spacing": return ["normal", "0px"].contains(value)
+            case "text-indent", "-webkit-text-stroke-width": return value == "0px" || value == "0"
+            default: return false
+            }
+        }
+
+        private static func length(_ value: String, unit: String, within bounds: ClosedRange<Double>) -> Bool {
+            guard unit.isEmpty || value.hasSuffix(unit) else { return false }
+            let number = value.dropLast(unit.count)
+            return (1...8).contains(number.utf8.count)
+                && number.utf8.allSatisfy { (48...57).contains($0) || $0 == 46 }
+                && (Double(number).map(bounds.contains) ?? false)
         }
 
         mutating func spaces() {
@@ -469,6 +599,7 @@ struct PreviewCopyRepresentations {
             }
             guard position < bytes.count, let value = String(bytes: bytes[start..<position], encoding: .utf8) else { return nil }
             position += 1
+            if hostedPlan != nil { return value }
             return value.replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: "&#39;", with: "'")
         }
     }

@@ -15,11 +15,13 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         let destination = URL(string: "https://example.com/menu?literal=%26copy%3B#target")!
         var opened: [URL] = []
         try withPage("[**Menu link**](\(destination.absoluteString))", on: .preview,
+                     requiresForegroundWindow: true,
                      onOpenWithSystem: { opened.append($0) }) { webView in
             let page = webView.url
             try recordInput(in: webView)
             try useNativeMenu(on: "document.querySelector('main a strong')", in: webView,
-                              action: .openLink, copyIdentifiers: ["WKMenuItemIdentifierCopyLink"])
+                              action: .openLink, copyIdentifiers: ["WKMenuItemIdentifierCopyLink"],
+                              holdRightClick: true, waitForTarget: true)
             XCTAssertTrue(spin(5) { opened == [destination] }, "the selected native Open item did not hand off its URL")
             try assertContextEvent(in: webView, link: destination.absoluteString, image: "")
             XCTAssertEqual(webView.url, page, "a context-menu action replaced the preview")
@@ -203,7 +205,8 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
                 """, in: webView) as? Bool, true, "the iframe must cover the original point while its old target stays connected")
 
             try useNativeMenu(on: "document.querySelector('#contextFrame')", in: webView,
-                              action: .rejectOpen, copyIdentifiers: ["WKMenuItemIdentifierCopyLink"], holdRightClick: true)
+                              action: .rejectOpen, copyIdentifiers: ["WKMenuItemIdentifierCopyLink"], holdRightClick: true,
+                              waitForTarget: true, sameCenterAs: "window.__originalContextLink")
             XCTAssertEqual(try evaluate("window.__iframeContextEvent", in: webView) as? [String: String],
                            ["trusted": "true", "link": frameLink.absoluteString], "the real iframe context click missed")
             try assertContextEvent(in: webView, link: original.absoluteString, image: "")
@@ -212,7 +215,8 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
 
             _ = try evaluate("document.querySelector('#contextFrame').remove(); true", in: webView)
             try useNativeMenu(on: "window.__originalContextLink", in: webView,
-                              action: .openLink, copyIdentifiers: ["WKMenuItemIdentifierCopyLink"], holdRightClick: true)
+                              action: .openLink, copyIdentifiers: ["WKMenuItemIdentifierCopyLink"], holdRightClick: true,
+                              waitForTarget: true)
             XCTAssertTrue(spin(5) { opened == [original] }, "the main-frame native-menu positive control failed")
             try assertContextEvent(in: webView, link: original.absoluteString, image: "", count: 2)
         }
@@ -381,7 +385,7 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
                     let stage = "\(mode.rawValue), \(gesture), \(text)"
                     if useMenu {
                         try useNativeMenu(on: target, in: web, action: .editParagraph("在源码中编辑此段"),
-                                          copyIdentifiers: [], holdRightClick: true)
+                                          copyIdentifiers: [], holdRightClick: true, waitForTarget: true)
                     } else {
                         try commandDoubleClick(on: target, in: web)
                     }
@@ -480,6 +484,7 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
     @MainActor private func useNativeMenu(on element: String, in webView: WKWebView,
                                          action: NativeMenuSession.Action, copyIdentifiers: Set<String>,
                                          controlClick: Bool = false, holdRightClick: Bool = false,
+                                         waitForTarget: Bool = false, sameCenterAs: String? = nil,
                                          file: StaticString = #filePath, line: UInt = #line) throws {
         let window = try XCTUnwrap(webView.window)
         let origin = window.frame.origin
@@ -489,7 +494,8 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             window.makeKeyAndOrderFront(nil)
         }
         defer { if !holdPress { window.setFrameOrigin(origin) } }
-        let events = holdPress ? try trackedClickEvents(on: element, in: webView, window: window, controlClick: controlClick) : nil
+        let events = holdPress ? try trackedClickEvents(on: element, in: webView, window: window, controlClick: controlClick,
+                                                       waitForTarget: waitForTarget, sameCenterAs: sameCenterAs) : nil
         var pressed = false
         defer {
             if pressed, let events {
@@ -535,28 +541,41 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
     }
 
     @MainActor private func trackedClickEvents(on element: String, in webView: WKWebView,
-                                              window: NSWindow, controlClick: Bool)
+                                              window: NSWindow, controlClick: Bool,
+                                              waitForTarget: Bool, sameCenterAs: String?)
         throws -> (down: NSEvent, up: NSEvent) {
         let preview = try XCTUnwrap(webView.navigationDelegate as? MarkdownPreviewView.Coordinator)
         let page = try XCTUnwrap(preview.documentLoader.documentPageURL)
         let navigation = try XCTUnwrap(preview.documentLoader.currentNavigation)
-        let center = try XCTUnwrap(try evaluate("""
-            (() => {
-                const target = (\(element)), bounds = target?.getBoundingClientRect();
-                const owner = target instanceof Range
-                    ? (target.commonAncestorContainer instanceof Element
-                        ? target.commonAncestorContainer : target.commonAncestorContainer.parentElement)
-                    : target;
-                if (!bounds || !owner?.isConnected || document.visibilityState !== 'visible') return null;
-                const x = bounds.left + bounds.width / 2, y = bounds.top + bounds.height / 2;
-                return owner.contains(document.elementFromPoint(x, y)) ? [x, y] : null;
-            })()
-            """, in: webView) as? [Double])
-        InteractionTestWindow.deliverWindowEvents()
-        _ = try XCTUnwrap(ForegroundTestWindow.isReady(window, target: webView) && webView.url == page
-            && webView.navigationDelegate === preview && preview.documentLoader.currentNavigation === navigation
-            && preview.resourceContextIsActive && preview.viewportIsReady && !preview.hasContentInFlight
-            ? webView : nil, "The context click lost the original foreground page")
+        func samePage() -> Bool {
+            webView.window === window && webView.url == page && webView.navigationDelegate === preview
+                && preview.documentLoader.currentNavigation === navigation && preview.documentLoader.documentPageURL == page
+                && preview.resourceContextIsActive
+        }
+        func ready() -> Bool {
+            ForegroundTestWindow.isReady(window, target: webView) && !webView.isLoading
+                && preview.viewportIsReady && !preview.hasContentInFlight
+        }
+        let center: [Double]
+        if waitForTarget {
+            center = try interactiveMenuCenter(on: element, sameCenterAs: sameCenterAs, in: webView,
+                                               page: page, samePage: samePage, ready: ready)
+        } else {
+            center = try XCTUnwrap(try evaluate("""
+                (() => {
+                    const target = (\(element)), bounds = target?.getBoundingClientRect();
+                    const owner = target instanceof Range
+                        ? (target.commonAncestorContainer instanceof Element
+                            ? target.commonAncestorContainer : target.commonAncestorContainer.parentElement)
+                        : target;
+                    if (!bounds || !owner?.isConnected || document.visibilityState !== 'visible') return null;
+                    const x = bounds.left + bounds.width / 2, y = bounds.top + bounds.height / 2;
+                    return owner.contains(document.elementFromPoint(x, y)) ? [x, y] : null;
+                })()
+                """, in: webView) as? [Double])
+            InteractionTestWindow.deliverWindowEvents()
+        }
+        _ = try XCTUnwrap(samePage() && ready() ? webView : nil, "The context click lost the original foreground page")
         let point = webView.convert(NSPoint(x: center[0], y: center[1]), to: nil)
         let root = try XCTUnwrap(window.contentView)
         let hit = try XCTUnwrap(root.hitTest(root.convert(point, from: nil)))
@@ -568,6 +587,72 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         }
         return try (event(controlClick ? .leftMouseDown : .rightMouseDown, pressure: 1),
                     event(controlClick ? .leftMouseUp : .rightMouseUp, pressure: 0))
+    }
+
+    @MainActor private func interactiveMenuCenter(on element: String, sameCenterAs reference: String?, in webView: WKWebView,
+                                                  page: URL, samePage: () -> Bool, ready: () -> Bool) throws -> [Double] {
+        let deadline = ContinuousClock.now + .seconds(5)
+        func yieldWindow() {
+            InteractionTestWindow.deliverWindowEvents()
+            _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        while samePage() && !ready() && ContinuousClock.now < deadline {
+            yieldWindow()
+        }
+        _ = try XCTUnwrap(samePage() && ready() ? webView : nil, "The original foreground page did not become ready")
+
+        var reply: Result<Any, Error>?
+        webView.callAsyncJavaScript("""
+            const deadline = performance.now() + 4800;
+            const sample = () => {
+                const target = (\(element));
+                if (!target) return null;
+                const isRange = target instanceof Range;
+                const container = isRange ? target.commonAncestorContainer : target;
+                const owner = container instanceof Element ? container : container.parentElement;
+                const original = (\(reference ?? "null"));
+                return {target, owner, original, endpoints: isRange
+                    ? [target.startContainer, target.startOffset, target.endContainer, target.endOffset] : [target]};
+            };
+            let first = null, previous = null;
+            while (performance.now() < deadline) {
+                await new Promise(resolve => requestAnimationFrame(resolve));
+                if (document.URL !== page) return null;
+                const measured = sample();
+                if (!measured) {
+                    if (first) return null;
+                    continue;
+                }
+                if (!first) first = measured;
+                if (first.owner !== measured.owner || first.original !== measured.original ||
+                    first.endpoints.some((value, i) => value !== measured.endpoints[i])) return null;
+                const {target, owner, original} = measured;
+                const bounds = target.getBoundingClientRect();
+                const x = bounds.left + bounds.width / 2, y = bounds.top + bounds.height / 2;
+                const hit = document.elementFromPoint(x, y);
+                const point = [x, y];
+                const originalBounds = original?.getBoundingClientRect();
+                const sameCenter = \(reference == nil) || (originalBounds && original.isConnected &&
+                    Math.abs(x - (originalBounds.left + originalBounds.width / 2)) < 0.5 &&
+                    Math.abs(y - (originalBounds.top + originalBounds.height / 2)) < 0.5);
+                if (!owner?.isConnected || document.readyState !== "complete" || document.visibilityState !== "visible" ||
+                    !point.every(Number.isFinite) || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight ||
+                    bounds.height <= 0 || !hit || !owner.contains(hit) || !sameCenter) {
+                    previous = null;
+                    continue;
+                }
+                if (previous?.[0] === x && previous[1] === y) return point;
+                previous = point;
+            }
+            return null;
+            """, arguments: ["page": page.absoluteString], in: nil, in: .page) { reply = $0 }
+        while reply == nil && samePage() && ready() && ContinuousClock.now < deadline {
+            yieldWindow()
+        }
+        _ = try XCTUnwrap(samePage() && ready() && ContinuousClock.now < deadline ? reply : nil,
+                          "The original foreground page did not return an interactive position in time")
+        let center = try XCTUnwrap(try reply?.get() as? [Double], "The original target never yielded a stable hit point")
+        return try XCTUnwrap(center.count == 2 && center.allSatisfy(\.isFinite) ? center : nil)
     }
 
     @MainActor private func windowPoint(on element: String, in webView: WKWebView) throws -> NSPoint {

@@ -3,8 +3,8 @@ import Foundation
 /// Run in the existing page world so the saved Range can be compared by identity.
 /// The second construction below only uses current DOM/CSSOM, never W or H bytes.
 enum PreviewCopyDOM {
-    // These rules apply only to the offscreen fixture model. The native copy
-    // probe and the clipboard byte comparator continue to use raw bytes.
+    // The offscreen fixture and hosted code probe share the fixed font list.
+    // The clipboard comparator keeps the captured bytes.
     static let fixtureSerialization = #"""
     const fixedCodeFonts = ["SF Mono", "Menlo", "Consolas", "monospace"];
     const fixedCodeFamily = fixedCodeFonts.join(", ");
@@ -231,14 +231,115 @@ enum PreviewCopyDOM {
     };
     """#
 
-    static let probe = fixtureSerialization + "\n" + #"""
+    private static let codeSelectionGeometry = #"""
+    const fixedCodeParagraph = (target, text, expected) => {
+        const p = target?.parentElement, main = document.querySelector("main");
+        return target?.tagName === "CODE" && p?.tagName === "P" && p.parentElement === main &&
+            target.isConnected && target.childNodes.length === 1 && text?.nodeType === Node.TEXT_NODE &&
+            /^[0-9a-f]{64}$/.test(expected) && text.data === expected && p.childNodes.length === 3 &&
+            p.firstChild.nodeType === Node.TEXT_NODE && p.firstChild.data === "Verify the checksum " &&
+            p.lastChild.nodeType === Node.TEXT_NODE && p.lastChild.data === " before opening the document." &&
+            p.childNodes[1] === target;
+    };
+    const codeGeometry = (target, text) => {
+        if (innerWidth !== 420 || document.documentElement.scrollWidth !== 420 || document.body.scrollWidth !== 420 ||
+            getComputedStyle(document.body).fontSize !== "16px") return null;
+        const span = document.createRange();
+        span.selectNodeContents(target.parentElement);
+        const fits = rects => [...rects].every(r => r.left >= 0 && r.right <= innerWidth);
+        if (!fits(span.getClientRects())) return null;
+        span.setStart(text, 0);
+        span.setEnd(text, text.length);
+        const visible = r => r.width > 0 && r.height > 0;
+        const lines = [...span.getClientRects()].filter(visible);
+        const tops = new Set(lines.map(r => r.top));
+        if (tops.size < 2 || !fits(lines)) return null;
+        const endpoint = offset => {
+            span.setStart(text, offset);
+            span.setEnd(text, offset + 1);
+            const rects = [...span.getClientRects()];
+            return rects.length === 1 && visible(rects[0]) && fits(rects) &&
+                rects[0].top >= 0 && rects[0].bottom <= innerHeight ? rects[0] : null;
+        };
+        const first = endpoint(0), last = endpoint(text.length - 1);
+        if (!first || !last || first.top >= last.top) return null;
+        const bounds = [first, last, ...lines].map(r => [r.left, r.right, r.top, r.bottom]);
+        return {lineCount: tops.size, bounds: JSON.stringify(bounds)};
+    };
+    """#
+
+    static let hostedCodeReadiness = codeSelectionGeometry + "\n" + #"""
+    const report = (state, reason) => ({state, reason});
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const measure = () => {
+        if (window !== top || document.URL !== page || location.href !== page) return report("failed", "navigation");
+        const matches = document.querySelectorAll("main p code");
+        const target = matches[0], text = target?.firstChild;
+        let saved = window.__md2HostedCodeReady;
+        if (saved && (saved.document !== document || saved.target !== target || saved.text !== text))
+            return report("failed", "range");
+        if (document.readyState !== "complete") return report("waiting", "viewport");
+        if (matches.length !== 1 || !fixedCodeParagraph(target, text, expected)) return report("failed", "range");
+        if (!saved) saved = window.__md2HostedCodeReady = {document, target, text, geometry: null};
+        const pending = reason => report(saved.geometry !== null || select ? "failed" : "waiting", reason);
+        if (!document.hasFocus()) return pending("focus");
+        if (document.fonts.status !== "loaded") return pending("font");
+        const style = getComputedStyle(target);
+        const geometry = codeGeometry(target, text);
+        if (!geometry || style.display !== "inline" || style.visibility !== "visible" || Number(style.opacity) === 0)
+            return pending("geometry");
+        return {state: "measured", saved, bounds: geometry.bounds};
+    };
+    if (!select) await frame();
+    const measured = measure();
+    if (measured.state !== "measured") return measured;
+    const {saved, bounds} = measured;
+    if (!select) {
+        await frame();
+        const next = measure();
+        if (next.state !== "measured") return next;
+        if (next.bounds !== bounds) return report("waiting", "geometry");
+        saved.geometry = bounds;
+        return report("ready", "geometry");
+    }
+    if (saved.geometry !== bounds) return report("failed", "geometry");
+    const {target, text} = saved;
+    const selection = document.getSelection();
+    if (!selection || window.__md2TestCopy) return report("failed", "range");
+    const range = document.createRange();
+    range.setStart(text, 0);
+    range.setEnd(text, 64);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    if (selection.rangeCount !== 1 || selection.getRangeAt(0) !== range ||
+        selection.anchorNode !== text || selection.anchorOffset !== 0 ||
+        selection.focusNode !== text || selection.focusOffset !== 64 ||
+        range.toString() !== expected || selection.toString() !== expected) return report("failed", "range");
+    window.__md2TestCopy = {document, target, range, url: page, start: range.startContainer,
+        startOffset: range.startOffset, end: range.endContainer, endOffset: range.endOffset,
+        text, parent: target.parentElement};
+    return report("ready", "geometry");
+    """#
+
+    static let probe = fixtureSerialization + "\n" + codeSelectionGeometry + "\n" + #"""
     const detailed = typeof diagnoseDetails === "boolean" && diagnoseDetails;
     const fixture = typeof offscreenFixture === "boolean" && offscreenFixture;
+    const hostedCode = typeof hostedCodeProof === "boolean" && hostedCodeProof && sample === "code" && !fixture;
     const mode = typeof binding === "string" ? binding : "audit";
     const modelReference = fixture && typeof fixtureReference === "string" ? fixtureReference : null;
     const failure = (phase, predicate, detail) => {
         if (fixture && mode === "check") window.__md2InvalidateFixtureProof?.();
         if (typeof diagnose !== "boolean" || !diagnose) return null;
+        if (hostedCode) {
+            const reason = predicate?.toLowerCase().includes("font") ? "font" :
+                ["sheetStructure", "sheetOrder", "sheetRules", "sheetIdentity", "author"].includes(phase) ? "sheets" :
+                phase === "wrap" ? "geometry" :
+                phase === "pageRange" && ["viewportWidth", "documentWidth", "bodyWidth"].includes(predicate) ? "viewport" :
+                phase === "pageRange" && ["readyState", "pageIdentity", "savedDocument", "topLevel"].includes(predicate) ? "navigation" :
+                ["pageRange", "rangeIdentity", "parent"].includes(phase) ? "range" :
+                phase === "computed" && predicate?.includes("Color") ? "theme" : phase === "html" ? "model" : "other";
+            return {failure: phase, reason};
+        }
         if (!detailed || !predicate) return { failure: phase };
         return detail ? { failure: phase, predicate, detail } : { failure: phase, predicate };
     };
@@ -260,12 +361,13 @@ enum PreviewCopyDOM {
     const text = target.firstChild, body = document.body, root = document.documentElement;
     const isLink = sample === "link", isCode = sample === "code";
     const leafTag = isLink ? "A" : isCode ? "CODE" : "P";
+    const endpointNode = hostedCode ? text : target, endOffset = hostedCode ? 64 : 1;
     if (!p || p.parentElement !== main || target.tagName !== leafTag ||
         target !== saved.target || text !== saved.text || target.parentElement !== saved.parent ||
         target.childNodes.length !== 1 || text?.nodeType !== Node.TEXT_NODE ||
         target.isContentEditable || p.isContentEditable || target.matches(":hover, :active, :focus, [dir], [style]") ||
-        p.matches("[dir], [style]") || range.startContainer !== target || range.endContainer !== target ||
-        range.startOffset !== 0 || range.endOffset !== 1 || range.startContainer !== saved.start ||
+        p.matches("[dir], [style]") || range.startContainer !== endpointNode || range.endContainer !== endpointNode ||
+        range.startOffset !== 0 || range.endOffset !== endOffset || range.startContainer !== saved.start ||
         range.endContainer !== saved.end || range.startOffset !== saved.startOffset || range.endOffset !== saved.endOffset ||
         text.data !== expected || range.toString() !== expected || selection.toString() !== expected) return failure("rangeIdentity");
     if (isLink && (target.parentElement !== p || target.getAttribute("href") !== expected ||
@@ -276,6 +378,12 @@ enum PreviewCopyDOM {
         selection.anchorNode !== target || selection.anchorOffset !== 0 ||
         selection.focusNode !== target || selection.focusOffset !== 1)) return failure("rangeIdentity");
     if (isCode && target.parentElement !== p) return failure("parent");
+    if (hostedCode) {
+        if (!fixedCodeParagraph(target, text, expected) || saved.range !== range ||
+            selection.anchorNode !== text || selection.anchorOffset !== 0 ||
+            selection.focusNode !== text || selection.focusOffset !== 64) return failure("rangeIdentity");
+        if (!codeGeometry(target, text)) return failure("wrap", "selectionHorizontalBounds");
+    }
     const lines = [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0);
     if (new Set(lines.map(r => r.top)).size <= 1) return failure("wrap", "selectionLineCount");
     if (lines.some(r => r.left < 0 || r.right > innerWidth)) return failure("wrap", "selectionHorizontalBounds");
@@ -370,7 +478,7 @@ enum PreviewCopyDOM {
     if (bc.backgroundColor !== paper) return failure("computed", "bodyBackgroundColor");
     if (rc.backgroundColor !== paper) return failure("computed", "rootBackgroundColor");
     if (tc.color !== (isLink ? accent : ink)) return failure("computed", "targetColor");
-    if (tc.fontFamily !== (isCode ? mono : system) && !(fixture && isCode && sameCodeFamily(tc.fontFamily)))
+    if (tc.fontFamily !== (isCode ? mono : system) && !((fixture && isCode || hostedCode) && sameCodeFamily(tc.fontFamily)))
         return failure("computed", fixture && isCode ? "targetFontFamily:" + codeFamilyShape(tc.fontFamily) : "targetFontFamily");
     if (tc.fontSize !== (isCode ? "14.4px" : "16px")) return failure("computed", "targetFontSize");
     if (tc.textDecorationLine !== "none") return failure("computed", "targetTextDecoration");
@@ -439,6 +547,10 @@ enum PreviewCopyDOM {
     };
     const out = makeOutput();
     let modelHTML = out.outerHTML;
+    if (hostedCode) {
+        modelHTML = normalizeFixedFont(modelHTML, true);
+        if (modelHTML === null) return failure("html");
+    }
     let controlHTML;
     const ancestors = [];
     if (fixture) {
@@ -478,7 +590,7 @@ enum PreviewCopyDOM {
         const establishesSheet = node =>
             node.nodeType === Node.ELEMENT_NODE &&
                 (node.matches(sheetSelector) || node.querySelector(sheetSelector) !== null);
-        const altersLinkParagraph = entry => isLink &&
+        const altersSelectedParagraph = entry => (isLink || hostedCode) &&
             (p.contains(entry.target) || (entry.type === "childList" &&
              [...entry.addedNodes, ...entry.removedNodes].some(node => node.contains(p))));
         const altersAncestry = entry => fixture && (
@@ -488,7 +600,7 @@ enum PreviewCopyDOM {
         const inspectMutations = records => {
             if (records.some(entry =>
                 altersAncestry(entry) ||
-                altersLinkParagraph(entry) ||
+                altersSelectedParagraph(entry) ||
                 owners.some(node => node === entry.target || node.contains(entry.target)) ||
                 (entry.type === "childList" &&
                  [...entry.addedNodes, ...entry.removedNodes].some(establishesSheet))))

@@ -233,16 +233,98 @@ final class ReadingImprovementsGUITests: XCTestCase {
     @MainActor func testOutlineFollowsPreviewBeyondVisibleSidebarRows() throws {
         let paragraph = String(repeating: "This section has enough text to occupy the reading viewport. ", count: 30)
         let markdown = (1...55).map { "# Section \($0)\n\n\(paragraph)" }.joined(separator: "\n\n")
-        let host = ReadingWindow(markdown, mode: .read)
+        let contentState = DocumentWindowContentState()
+        let host = ReadingWindow(markdown, mode: .read, contentState: contentState)
         defer { host.close() }
         let webView = try renderedPreview(host)
+        let coordinator = try XCTUnwrap(webView.navigationDelegate as? MarkdownPreviewView.Coordinator)
+        let page = try XCTUnwrap(coordinator.documentLoader.documentPageURL)
+        let navigation = try XCTUnwrap(coordinator.documentLoader.currentNavigation)
         let list = try XCTUnwrap(host.find(NSTableView.self))
         XCTAssertEqual(list.numberOfRows, 55)
 
+        func waitForPreview(_ message: String, predicate: () throws -> Bool) throws {
+            var satisfied = false
+            var failure: Error?
+            host.spin(until: {
+                do {
+                    _ = try XCTUnwrap(webView.url == page && webView.window === host.window &&
+                        webView.navigationDelegate === coordinator &&
+                        coordinator.documentLoader.currentNavigation === navigation ? webView : nil,
+                        "The outline check lost the original preview")
+                    satisfied = try predicate()
+                    return satisfied
+                } catch {
+                    failure = error
+                    return true
+                }
+            })
+            if let failure { throw failure }
+            _ = try XCTUnwrap(satisfied ? true : nil, message)
+        }
+
+        let first = try XCTUnwrap(host.store.rendered.outline.first)
+        try waitForPreview("The initial document and outline anchor did not become ready") {
+            coordinator.viewportIsReady && !coordinator.hasContentInFlight &&
+                host.store.jumpHeadingID == nil && host.store.jumpFraction == nil && host.store.previewJumpAnchor == nil &&
+                contentState.previewAnchor?.fallbackHeadingID == first.id && list.selectedRow == 0
+        }
+        _ = try evaluate("""
+            (() => {
+                let previous = "", steady = 0;
+                const deadline = performance.now() + 5000;
+                window.__md2TestOutlineReady = false;
+                function sample() {
+                    const headings = [...document.querySelectorAll('main h1')];
+                    const ready = document.readyState === "complete" && document.fonts.status === "loaded" &&
+                        headings.length === 55 && Math.abs(window.scrollY) < 2 &&
+                        window.__md2CaptureAnchor?.().id === '\(first.id)';
+                    const positions = ready ? JSON.stringify(headings.map(heading => heading.offsetTop)) : "";
+                    steady = positions && previous === positions ? steady + 1 : 0;
+                    previous = positions;
+                    window.__md2TestOutlineReady = steady >= 10;
+                    if (!window.__md2TestOutlineReady && performance.now() < deadline) requestAnimationFrame(sample);
+                }
+                requestAnimationFrame(sample);
+            })()
+            """, in: webView)
+        try waitForPreview("The initial preview restoration and heading layout did not settle") {
+            try evaluate("window.__md2TestOutlineReady === true", in: webView) as? Bool == true
+        }
+
+        func assertPriorScrollHeld() throws {
+            let held = try evaluate("window.__md2TestOutlineScroll?.stop() ?? true", in: webView) as? Bool
+            _ = try XCTUnwrap(held == true ? true : nil, "The preview jumped after following the previous row")
+        }
         for targetRow in [20, 45, 5] {
             let target = host.store.rendered.outline[targetRow]
-            _ = try evaluate("window.dispatchEvent(new WheelEvent('wheel', {deltaY: 500, bubbles: true})); window.scrollTo(0, document.getElementById('\(target.id)').offsetTop + 30);", in: webView)
-            host.spin(0.45)
+            try assertPriorScrollHeld()
+            let scrolled = try evaluate("""
+                (() => {
+                    const heading = document.getElementById('\(target.id)');
+                    if (!heading) return false;
+                    const difference = () => Math.abs(window.scrollY - (heading.offsetTop + 30));
+                    let jumped = false;
+                    const observe = () => { if (difference() >= 2) jumped = true; };
+                    window.addEventListener('scroll', observe, {passive: true});
+                    window.__md2TestOutlineScroll = {
+                        read: () => ({jumped, difference: difference()}),
+                        stop: () => { observe(); window.removeEventListener('scroll', observe); return !jumped; }
+                    };
+                    window.dispatchEvent(new WheelEvent('wheel', {deltaY: 500, bubbles: true}));
+                    window.scrollTo(0, heading.offsetTop + 30);
+                    observe();
+                    return !jumped;
+                })()
+                """, in: webView) as? Bool
+            _ = try XCTUnwrap(scrolled == true ? true : nil, "The one scroll to row \(targetRow) did not land")
+            try waitForPreview("The outline did not select and reveal row \(targetRow) after its scroll") {
+                let observation = try XCTUnwrap(evaluate("window.__md2TestOutlineScroll.read()", in: webView) as? [String: Any])
+                let jumped = try XCTUnwrap(observation["jumped"] as? Bool)
+                _ = try XCTUnwrap(!jumped ? true : nil, "Following row \(targetRow) moved the preview")
+                let difference = try XCTUnwrap(observation["difference"] as? Double)
+                return list.selectedRow == targetRow && list.visibleRect.contains(list.rect(ofRow: targetRow)) && difference < 2
+            }
 
             let rowFrame = list.rect(ofRow: targetRow)
             XCTAssertEqual(list.selectedRow, targetRow)
@@ -250,6 +332,7 @@ final class ReadingImprovementsGUITests: XCTestCase {
             let scrollDifference = try XCTUnwrap(evaluate("Math.abs(window.scrollY - (document.getElementById('\(target.id)').offsetTop + 30))", in: webView) as? Double)
             XCTAssertLessThan(scrollDifference, 2, "Following the outline must not jump the preview")
         }
+        try assertPriorScrollHeld()
 
         // Browsing the outline is independent of preview scroll following.
         // A deliberate row selection must still navigate the preview.

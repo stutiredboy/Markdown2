@@ -47,7 +47,6 @@ struct DedicatedContentPlan: Equatable {
     let href: String?
     let wMain: Data
     let h: Data
-    private let declarations: [String: String]
     private static let archiveOpening = "<!DOCTYPE html><body dir=\"ltr\">"
     private static let archiveClosing = "</body>"
 
@@ -67,35 +66,11 @@ struct DedicatedContentPlan: Equatable {
         if sample != .link {
             declarations += [("text-decoration", "none"), ("display", "inline !important"), ("float", "none")]
         }
-        self.declarations = Dictionary(uniqueKeysWithValues: declarations)
         let style = declarations.map { "\($0): \($1);" }.joined(separator: " ")
         let opening = href.map { "<a href=\"\($0)\"" } ?? "<span"
         let element = opening + " style=\"" + style + "\">" + text + (href == nil ? "</span>" : "</a>")
         h = Data(element.utf8)
         wMain = Data((Self.archiveOpening + element + Self.archiveClosing).utf8)
-    }
-
-    func matchesHostedLinkMarkup(_ bytes: Data, archive: Bool) -> Bool {
-        guard sample == .link, text == Self.link, href == text,
-              (1...131_072).contains(bytes.count), bytes.utf8IsPrintableASCII else { return false }
-        let opening = (archive ? Self.archiveOpening : "") + "<a href=\"\(text)\" style=\""
-        let closing = "\">\(text)</a>" + (archive ? Self.archiveClosing : "")
-        let markup = String(decoding: bytes, as: UTF8.self)
-        guard markup.hasPrefix(opening), markup.hasSuffix(closing),
-              bytes.count >= opening.utf8.count + closing.utf8.count else { return false }
-        let trim = CharacterSet(charactersIn: " ")
-        let style = markup.dropFirst(opening.count).dropLast(closing.count).trimmingCharacters(in: trim)
-        let body = style.last == ";" ? style.dropLast() : style[...]
-        var seen = Set<String>()
-        for declaration in body.split(separator: ";", omittingEmptySubsequences: false) {
-            let pair = declaration.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-            guard pair.count == 2 else { return false }
-            let key = pair[0].trimmingCharacters(in: trim)
-            let value = pair[1].trimmingCharacters(in: trim)
-            guard seen.insert(key).inserted, let expected = declarations[key],
-                  value == expected || (key == "color" && value == theme.accent) else { return false }
-        }
-        return seen.count == declarations.count
     }
 
     func evidenceMatches(text: String, href: String?, page: URL) -> Bool {

@@ -22,11 +22,13 @@ REPLACEMENT = "LiteralReplacementPerformanceTests"
 WATCHER = "DispatchSourceFileWatcherTests"
 PASTE_ACCOUNTING = "MarkdownPasteResidualRegressionTests.largePrefixWithManyNodesUsesIncrementalOutputAccounting"
 RELATIVE_LINKS = "WebDocumentLoaderTests.thousandsOfRelativeLinksRewriteWithoutQuadraticGrowth"
+PASTE_BOUNDARY = "MarkdownPasteResidualRegressionTests.finalHTMLBytesAreInclusiveAfterOuterWhitespaceRemoval"
+AUTOSAVE = "DocumentAutosaveTests"
 
 
 def default_command():
     command = ["swift", "test"]
-    for test in (RENDER, SCALING, EXPORT, BLOCK, REPLACEMENT, WATCHER, PASTE_ACCOUNTING, RELATIVE_LINKS):
+    for test in (RENDER, SCALING, EXPORT, BLOCK, REPLACEMENT, WATCHER, PASTE_ACCOUNTING, RELATIVE_LINKS, PASTE_BOUNDARY, AUTOSAVE):
         command.extend(["--skip", test])
     return command
 
@@ -93,7 +95,7 @@ def validate_lanes(workflow):
 
     gates = [(default_index, default)]
     isolated = {}
-    for test in (RENDER, SCALING, EXPORT, BLOCK, REPLACEMENT, WATCHER, PASTE_ACCOUNTING, RELATIVE_LINKS):
+    for test in (RENDER, SCALING, EXPORT, BLOCK, REPLACEMENT, WATCHER, PASTE_ACCOUNTING, RELATIVE_LINKS, PASTE_BOUNDARY, AUTOSAVE):
         isolated[test] = unique_step(
             lambda step: ["swift", "test", "--filter", test] in step.commands,
             f"isolated {test}",
@@ -109,7 +111,7 @@ def validate_lanes(workflow):
         raise AssertionError("Heartbeats must run sequentially with failure propagation")
     if isolated[SCALING][1].commands != [["swift", "test", "--filter", SCALING]]:
         raise AssertionError("Inline scaling must run its exact isolated filter")
-    for test in (WATCHER, PASTE_ACCOUNTING, RELATIVE_LINKS):
+    for test in (WATCHER, PASTE_ACCOUNTING, RELATIVE_LINKS, PASTE_BOUNDARY, AUTOSAVE):
         if isolated[test][1].commands != [["swift", "test", "--filter", test]]:
             raise AssertionError(f"{test} must run its exact isolated filter")
     if isolated[RELATIVE_LINKS][0] != isolated[PASTE_ACCOUNTING][0] + 1:
@@ -120,6 +122,9 @@ def validate_lanes(workflow):
         ["swift", "test", "--filter", REPLACEMENT],
     ]:
         raise AssertionError("Block and replacement scaling must run sequentially with failure propagation")
+    for earlier, later in ((RELATIVE_LINKS, PASTE_BOUNDARY), (PASTE_BOUNDARY, AUTOSAVE)):
+        if isolated[later][0] != isolated[earlier][0] + 1:
+            raise AssertionError(f"{later} must run immediately after {earlier}")
     for index, step in gates:
         if index >= package_index:
             raise AssertionError("Every test gate must precede packaging")
@@ -167,7 +172,7 @@ def validate_local_lanes(script):
                 raise AssertionError("Unexpected local script control layout")
     expected = [default_command()] + [
         ["swift", "test", "--filter", test]
-        for test in (SCALING, BLOCK, REPLACEMENT, RENDER, EXPORT, WATCHER, PASTE_ACCOUNTING, RELATIVE_LINKS)
+        for test in (SCALING, BLOCK, REPLACEMENT, RENDER, EXPORT, WATCHER, PASTE_ACCOUNTING, RELATIVE_LINKS, PASTE_BOUNDARY, AUTOSAVE)
     ]
     if [tokens for _, tokens in commands] != expected:
         raise AssertionError("Local exclusions must have exact executable isolated gates")
@@ -211,12 +216,24 @@ class TestLaneTests(unittest.TestCase):
             validate_local_lanes(self.local.replace(command, "", 1))
 
     def test_single_command_gate_or_exclusion_cannot_be_omitted(self):
-        for test in (WATCHER, PASTE_ACCOUNTING, RELATIVE_LINKS):
+        for test in (WATCHER, PASTE_ACCOUNTING, RELATIVE_LINKS, PASTE_BOUNDARY, AUTOSAVE):
             with self.subTest(test=test):
                 self.reject(self.workflow.replace(f" --skip '{test}'", "", 1))
                 self.reject(self.workflow.replace(f"        run: swift test --filter '{test}'\n", "", 1))
                 with self.assertRaises(AssertionError):
                     validate_local_lanes(self.local.replace(f"swift test --filter '{test}'\n", "", 1))
+        for test in (PASTE_BOUNDARY, AUTOSAVE):
+            command = f"swift test --filter '{test}'"
+            step = next(step for step in read_steps(self.workflow) if ["swift", "test", "--filter", test] in step.commands)
+            package = next(step for step in read_steps(self.workflow) if ["bash", "Scripts/package_app.sh", "--release"] in step.commands)
+            for suffix in (" || true", " &"):
+                self.reject(self.workflow.replace(f"run: {command}\n", f"run: {command}{suffix}\n", 1))
+                with self.assertRaises(AssertionError):
+                    validate_local_lanes(self.local.replace(f"{command}\n", f"{command}{suffix}\n", 1))
+            for prefix in ("        if: false\n", "        continue-on-error: true\n", "        # "):
+                self.reject(self.workflow.replace(f"        run: {command}\n", f"{prefix}        run: {command}\n", 1))
+            reordered = self.workflow.replace(step.raw, "", 1).replace(package.raw, package.raw + step.raw, 1)
+            self.reject(reordered)
 
     def test_block_gate_cannot_be_conditional_or_tolerate_failure(self):
         for field in ("continue-on-error: true", "if: false", "if : false"):

@@ -109,27 +109,47 @@ final class NarrowPreviewGUITests: XCTestCase {
             defer {
                 if !closed { closeFailedPreview(host, sample: .code, gate: gate) }
             }
+            var readyDeadline: ContinuousClock.Instant?
+            let mountCheck: (() throws -> Void)? = launch.map { launch in
+                {
+                    do { try launch.check() } catch {
+                        Self.reportHostedCode(.ready, .launch)
+                        throw error
+                    }
+                    let limit = readyDeadline ?? ContinuousClock.now + .seconds(5)
+                    readyDeadline = limit
+                    guard ContinuousClock.now < limit else {
+                        Self.reportHostedCode(.ready, .viewport)
+                        throw ClipboardFault.expired
+                    }
+                }
+            }
             let web = try mountPreview(source, target: "main p code", in: host, gate: gate,
-                                       activateAfterWindowEvents: true)
-            let geometry = try XCTUnwrap(try host.js("""
-                (() => {
-                    const paragraph = document.querySelector('main p');
-                    const range = document.createRange();
-                    range.selectNodeContents(paragraph);
-                    const proseFits = [...range.getClientRects()].every(r => r.left >= 0 && r.right <= innerWidth);
-                    const target = paragraph.querySelector('code');
-                    range.selectNodeContents(target);
-                    getSelection().removeAllRanges();
-                    getSelection().addRange(range);
-                    \(Self.rememberCopyRange)
-                    return {page: document.documentElement.scrollWidth, lines: range.getClientRects().length,
-                            proseFits: Number(proseFits)};
-                })()
-                """, web) as? [String: Int])
-            XCTAssertEqual(geometry["page"], 420)
-            XCTAssertEqual(geometry["proseFits"], 1)
-            let lines = try XCTUnwrap(geometry["lines"])
-            XCTAssertGreaterThan(lines, 1)
+                                       activateAfterWindowEvents: true, hostedCodeCheck: mountCheck)
+            if let mountCheck {
+                try selectHostedCode(hash, in: web, host: host, deadline: try XCTUnwrap(readyDeadline), checkLaunch: mountCheck)
+            } else {
+                let geometry = try XCTUnwrap(try host.js("""
+                    (() => {
+                        const paragraph = document.querySelector('main p');
+                        const range = document.createRange();
+                        range.selectNodeContents(paragraph);
+                        const proseFits = [...range.getClientRects()].every(r => r.left >= 0 && r.right <= innerWidth);
+                        const target = paragraph.querySelector('code');
+                        range.selectNodeContents(target);
+                        getSelection().removeAllRanges();
+                        getSelection().addRange(range);
+                        \(Self.rememberCopyRange)
+                        return {page: document.documentElement.scrollWidth, lines: range.getClientRects().length,
+                                proseFits: Number(proseFits)};
+                    })()
+                    """, web) as? [String: Int])
+                XCTAssertEqual(geometry["page"], 420)
+                XCTAssertEqual(geometry["proseFits"], 1)
+                let lines = try XCTUnwrap(geometry["lines"])
+                XCTAssertGreaterThan(lines, 1)
+                print("420 CSS px preview: 64-character inline-code hash spans \(lines) lines, page width \(try XCTUnwrap(geometry["page"])) px.")
+            }
             let copied = try copySelection(hash, from: web, in: host, method: #function,
                                            sample: .code, gate: gate, launch: launch)
             XCTAssertTrue(copied, "native copy preserves the exact inline selection")
@@ -155,7 +175,6 @@ final class NarrowPreviewGUITests: XCTestCase {
                 XCTAssertGreaterThan(scrollLeft, 0, selector)
                 XCTAssertEqual(pageScroll, 0, selector)
             }
-            print("420 CSS px preview: 64-character inline-code hash spans \(lines) lines, page width \(try XCTUnwrap(geometry["page"])) px.")
             closed = true
             try closePreview(host, sample: .code, method: #function, gate: gate, launch: launch)
         }
@@ -330,7 +349,8 @@ final class NarrowPreviewGUITests: XCTestCase {
     }
 
     @MainActor private func mountPreview(_ source: String, target: String, in host: InteractionTestWindow,
-                                         gate: PreviewHostGate? = nil, activateAfterWindowEvents: Bool = false) throws -> WKWebView {
+                                         gate: PreviewHostGate? = nil, activateAfterWindowEvents: Bool = false,
+                                         hostedCodeCheck: (() throws -> Void)? = nil) throws -> WKWebView {
         let document = MarkdownRenderer().render(source, assetMode: .appScheme)
         let preview = MarkdownPreviewView(
             html: document.html, bodyHTML: document.body, baseURL: nil,
@@ -355,13 +375,95 @@ final class NarrowPreviewGUITests: XCTestCase {
             if shouldActivate { activate() }
             let sample = PreviewCopySample.allCases.first { $0.selector == target }
             try host.waitForPage(predicate, in: web, context: "420 CSS px preview and 16 px body in the key test window",
-                                 requireKeyWindow: true, activateOrdinaryWindow: activateAfterWindowEvents ? activate : nil,
-                                 observation: sample.map { .narrow($0, activationRequested: shouldActivate) })
+                                 requireKeyWindow: true, supervisedCheck: hostedCodeCheck,
+                                 activateOrdinaryWindow: activateAfterWindowEvents ? activate : nil,
+                                 observation: hostedCodeCheck == nil
+                                    ? sample.map { .narrow($0, activationRequested: shouldActivate) } : nil)
         }
         try Self.setPreviewResponder(authorize: gate.map { $0.authorizeWindow },
                                      request: { host.window.makeFirstResponder(web) },
                                      ownsFocus: { ownsCopyFocus(web, window: host.window) })
         return web
+    }
+
+    private enum HostedCodeStage: String { case ready, native, context, pin, bound }
+    private enum HostedCodeReason: String {
+        case launch, focus, navigation, viewport, range, geometry, font, sheets, theme, bridge, model, other
+    }
+
+    private static func reportHostedCode(_ stage: HostedCodeStage, _ reason: HostedCodeReason) {
+        print("MD2_PREVIEW_HOSTED_CONTEXT sample=code stage=\(stage.rawValue) reason=\(reason.rawValue)")
+    }
+
+    @MainActor static func waitForHostedCode(check: () throws -> Void, measure: () throws -> Bool,
+                                             yield: () -> Void) throws {
+        while true {
+            try check()
+            let ready = try measure()
+            try check()
+            if ready { return }
+            yield()
+        }
+    }
+
+    @MainActor private func selectHostedCode(_ hash: String, in web: WKWebView, host: InteractionTestWindow,
+                                             deadline: ContinuousClock.Instant, checkLaunch: () throws -> Void) throws {
+        func fail(_ reason: HostedCodeReason, fault: ClipboardFault = .context) throws -> Never {
+            Self.reportHostedCode(.ready, reason)
+            throw fault
+        }
+        guard let coordinator = web.navigationDelegate as? MarkdownPreviewView.Coordinator,
+              let navigation = coordinator.documentLoader.currentNavigation, let page = web.url,
+              PreviewCopyRepresentations.isPreviewPage(page) else { try fail(.navigation) }
+        var waiting: HostedCodeReason = .viewport
+        func check() throws {
+            guard ContinuousClock.now < deadline else { try fail(waiting, fault: .expired) }
+            try checkLaunch()
+            guard web.window === host.window, web.navigationDelegate === coordinator,
+                  coordinator.documentLoader.currentNavigation === navigation,
+                  coordinator.documentLoader.documentPageURL == page, web.url == page
+            else { try fail(.navigation) }
+        }
+        func nativePending() -> HostedCodeReason? {
+            if !ForegroundTestWindow.isReady(host.window, target: web) || !ownsCopyFocus(web, window: host.window) {
+                return .focus
+            }
+            if !coordinator.resourceContextIsActive || !coordinator.viewportIsReady || coordinator.hasContentInFlight {
+                return .viewport
+            }
+            return nil
+        }
+        func measure(select: Bool) throws -> Bool {
+            if let reason = nativePending() {
+                if select { try fail(reason) }
+                waiting = reason
+                return false
+            }
+            var reply: Result<Any, Error>?
+            web.callAsyncJavaScript(PreviewCopyDOM.hostedCodeReadiness, arguments: [
+                "page": page.absoluteString, "expected": hash, "select": select
+            ], in: nil, in: .page) { reply = $0 }
+            while reply == nil {
+                try check()
+                if select, let reason = nativePending() { try fail(reason) }
+                _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            try check()
+            guard case let .success(value)? = reply, let result = value as? [String: String],
+                  let state = result["state"], let reason = result["reason"].flatMap(HostedCodeReason.init(rawValue:))
+            else { try fail(.bridge) }
+            if state == "ready" {
+                if let pending = nativePending() { try fail(pending) }
+                return true
+            }
+            if state != "waiting" || select { try fail(reason) }
+            waiting = reason
+            return false
+        }
+        try Self.waitForHostedCode(check: check, measure: { try measure(select: false) }, yield: {
+            _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        })
+        _ = try measure(select: true)
     }
 
     @MainActor static func setPreviewResponder(authorize: (() throws -> Void)?,
@@ -416,9 +518,10 @@ final class NarrowPreviewGUITests: XCTestCase {
 
     @MainActor private func preparationProbe(_ expected: String, web: WKWebView, host: InteractionTestWindow,
                                               sample: PreviewCopySample, supervised: Bool,
-                                              evidence: PreviewPreparationEvidence?) throws -> PreparationProbe {
+                                              evidence: PreviewPreparationEvidence?, hostedCode: Bool = false) throws -> PreparationProbe {
         guard let page = web.url, PreviewCopyRepresentations.isPreviewPage(page) else {
             evidence?.mark(.page, .rejected)
+            if hostedCode { Self.reportHostedCode(.pin, .navigation) }
             throw ClipboardFault.context
         }
         evidence?.mark(.page, .ok)
@@ -428,27 +531,31 @@ final class NarrowPreviewGUITests: XCTestCase {
         var pinnedOrder: String?
         @MainActor func fail<T>(_ step: PreviewPreparationEvidence.Step,
                                  _ result: PreviewPreparationEvidence.Result = .rejected,
-                                 bound: Bool) throws -> T {
+                                 bound: Bool, reason: HostedCodeReason = .bridge) throws -> T {
             evidence?.mark(step, result, bound: bound)
+            if hostedCode { Self.reportHostedCode(bound ? .bound : .pin, reason) }
             throw ClipboardFault.context
         }
 
         @MainActor func provePlan(check: () throws -> Void) throws -> DedicatedContentPlan {
             let bound = pinned != nil
-            guard web.url == page else { return try fail(.page, bound: bound) }
-            guard ownsCopyFocus(web, window: host.window) else { return try fail(.focus, bound: bound) }
+            guard web.url == page else { return try fail(.page, bound: bound, reason: .navigation) }
+            guard ownsCopyFocus(web, window: host.window) else { return try fail(.focus, bound: bound, reason: .focus) }
             let html = MarkdownRenderer().render(DedicatedContentPlan.markdown(sample), assetMode: .appScheme).html
             guard let author = PreviewCopyDOM.authorCSS(html),
                   let hostStyles = PreviewCopyDOM.hostStyles(gutter: MarkdownPreviewView.lineNumberGutterScript(showsLineNumbers: false),
                                                             search: PreviewTextSearch.script)
-            else { throw ClipboardFault.preparation }
+            else {
+                if hostedCode { Self.reportHostedCode(bound ? .bound : .pin, .sheets) }
+                throw ClipboardFault.preparation
+            }
             let arguments: [String: Any] = [
                 "selector": sample.selector, "sample": sample.rawValue, "page": page.absoluteString,
                 "expected": expected, "keys": DedicatedContentPlan.fontKeys,
                 "asset": BundledWebAsset.katexCSS.url.absoluteString, "author": author,
                 "typography": TypographySettings(fontSize: 16).previewCSS, "hostStyles": hostStyles,
                 "bridgeStyles": [PreviewBridgeStyleContract.tableResize, PreviewBridgeStyleContract.footnote],
-                "binding": bound ? "check" : "pin", "diagnose": true
+                "binding": bound ? "check" : "pin", "diagnose": true, "hostedCodeProof": hostedCode
             ]
             var result: Result<Any, Error>?
             try check()
@@ -460,26 +567,30 @@ final class NarrowPreviewGUITests: XCTestCase {
             try check()
             guard case let .success(value)? = result else { return try fail(.bridge, .jsError, bound: bound) }
             guard let proof = value as? [String: String] else { return try fail(.bridge, .wrongShape, bound: bound) }
+            if hostedCode, proof["failure"] != nil {
+                return try fail(.bridge, bound: bound, reason: proof["reason"].flatMap(HostedCodeReason.init(rawValue:)) ?? .bridge)
+            }
             if let rejected = proof["failure"], let reason = PreviewPreparationEvidence.Result(rawValue: rejected) {
                 return try fail(.bridge, reason, bound: bound)
             }
             guard proof.count == 3, let theme = proof["theme"].flatMap(DedicatedContentPlan.Theme.init(rawValue:)),
                   let h = proof["h"], let order = proof["order"], ["gj", "jg"].contains(order)
             else { return try fail(.bridge, .wrongShape, bound: bound) }
-            guard web.url == page else { return try fail(.page, bound: bound) }
-            guard ownsCopyFocus(web, window: host.window) else { return try fail(.focus, bound: bound) }
+            guard web.url == page else { return try fail(.page, bound: bound, reason: .navigation) }
+            guard ownsCopyFocus(web, window: host.window) else { return try fail(.focus, bound: bound, reason: .focus) }
             guard web.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == (theme == .dark ? .darkAqua : .aqua)
-            else { return try fail(.theme, bound: bound) }
+            else { return try fail(.theme, bound: bound, reason: .theme) }
             evidence?.mark(.bridge, .ok, bound: bound)
             evidence?.mark(.theme, .ok, bound: bound)
             let plan = DedicatedContentPlan(sample: sample, page: page, theme: theme)
             guard plan.evidenceMatches(text: expected, href: href, page: page), Data(h.utf8) == plan.h
             else {
                 evidence?.mark(.bytePlan, .rejected, bound: bound)
+                if hostedCode { Self.reportHostedCode(bound ? .bound : .pin, .model) }
                 throw ClipboardFault.preparation
             }
             if let pinned {
-                guard pinned == plan, pinnedOrder == order else { return try fail(.bridge, .sheetIdentity, bound: true) }
+                guard pinned == plan, pinnedOrder == order else { return try fail(.bridge, .sheetIdentity, bound: true, reason: .sheets) }
             } else {
                 pinned = plan
                 pinnedOrder = order
@@ -490,12 +601,20 @@ final class NarrowPreviewGUITests: XCTestCase {
 
         @MainActor func sameContext(operation: () -> Int, check: () throws -> Void) throws -> Bool {
             let bound = pinned != nil
-            guard web.url == page else { evidence?.mark(.page, .rejected, bound: bound); return false }
+            guard web.url == page else {
+                if hostedCode { Self.reportHostedCode(.context, .navigation) }
+                evidence?.mark(.page, .rejected, bound: bound)
+                return false
+            }
             guard ownsCopyFocus(web, window: host.window)
-            else { evidence?.mark(.focus, .rejected, bound: bound); return false }
+            else {
+                if hostedCode { Self.reportHostedCode(.context, .focus) }
+                evidence?.mark(.focus, .rejected, bound: bound)
+                return false
+            }
             guard try previewCopyContext(expectedJS, from: web, in: host.window,
                     operation: operation, checkCurrent: check, fixedSelector: sample.selector,
-                    fixedURL: pageJS, expectedHref: href)
+                    fixedURL: pageJS, expectedHref: href, hostedCode: hostedCode)
             else { evidence?.mark(.range, .rejected, bound: bound); return false }
             evidence?.mark(.range, .ok, bound: bound)
             if supervised {
@@ -545,9 +664,10 @@ final class NarrowPreviewGUITests: XCTestCase {
         }
         trace("planned")
         let evidence = admission.supervised ? PreviewPreparationEvidence() : nil
+        let hostedCode = sample == .code && launch != nil
         let probe = try NativeTestClipboard.preparePreview(method) {
             try preparationProbe(expected, web: web, host: host, sample: sample,
-                                 supervised: admission.supervised, evidence: evidence)
+                                 supervised: admission.supervised, evidence: evidence, hostedCode: hostedCode)
         }
         let page = probe.page
         let href = probe.href
@@ -560,14 +680,29 @@ final class NarrowPreviewGUITests: XCTestCase {
 
         @MainActor func checkHostedContext() throws {
             guard let launch else { return }
-            try launch.check()
+            do { try launch.check() } catch {
+                if hostedCode { Self.reportHostedCode(.native, .launch) }
+                throw error
+            }
             guard ForegroundTestWindow.isReady(host.window, target: web), ownsCopyFocus(web, window: host.window),
-                  let coordinator, web.navigationDelegate === coordinator,
-                  coordinator.resourceContextIsActive, coordinator.viewportIsReady, !coordinator.hasContentInFlight,
+                  web.window === host.window else {
+                if hostedCode { Self.reportHostedCode(.native, .focus) }
+                throw ClipboardFault.context
+            }
+            guard let coordinator, web.navigationDelegate === coordinator,
                   let navigation, coordinator.documentLoader.currentNavigation === navigation,
-                  coordinator.documentLoader.documentPageURL == page, web.url == page,
-                  let appearance, web.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == appearance
-            else { throw ClipboardFault.context }
+                  coordinator.documentLoader.documentPageURL == page, web.url == page else {
+                if hostedCode { Self.reportHostedCode(.native, .navigation) }
+                throw ClipboardFault.context
+            }
+            guard coordinator.resourceContextIsActive, coordinator.viewportIsReady, !coordinator.hasContentInFlight else {
+                if hostedCode { Self.reportHostedCode(.native, .viewport) }
+                throw ClipboardFault.context
+            }
+            guard let appearance, web.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == appearance else {
+                if hostedCode { Self.reportHostedCode(.native, .theme) }
+                throw ClipboardFault.context
+            }
         }
 
         return try NativeTestClipboard.run(method, preview: { [self] witness in
@@ -976,8 +1111,10 @@ return true;
     @MainActor private func previewCopyContext(_ expectedJS: String, from web: WKWebView, in window: NSWindow,
                                                operation: () -> Int, checkCurrent: () throws -> Void,
                                                fixedSelector: String? = nil, fixedURL: String? = nil,
-                                               expectedHref: String? = nil, reportFailure: Bool = false) throws -> Bool {
+                                               expectedHref: String? = nil, reportFailure: Bool = false,
+                                               hostedCode: Bool = false) throws -> Bool {
         guard ownsCopyFocus(web, window: window) else {
+            if hostedCode { Self.reportHostedCode(.context, .focus) }
             if reportFailure { print("MD2_GUI_RANGE stage=initialFocus sameWindow=\(web.window === window) keyWindow=\(window.isKeyWindow) loading=\(web.isLoading)") }
             return false
         }
@@ -990,10 +1127,11 @@ return true;
         var reason = "notReached"
         web.evaluateJavaScript("""
             (() => {
-                const report = \(reportFailure);
+                const report = \(reportFailure || hostedCode);
                 const reject = reason => report ? {matches: false, reason} : false;
                 const w = window.__md2TestCopy, s = window.getSelection();
                 if (!w || w.document !== document || document.readyState !== 'complete') return reject('document');
+                if (\(hostedCode) && !document.hasFocus()) return reject('focus');
                 if (!w.target.isConnected) return reject('targetDisconnected');
                 if (s.rangeCount !== 1) return reject('rangeCount');
                 const selector = \(selector), page = \(url), href = \(href);
@@ -1001,6 +1139,9 @@ return true;
                     (page !== null && (document.URL !== page || w.url !== page)) ||
                     (href !== null && w.target.getAttribute('href') !== href)) return reject('targetIdentity');
                 const r = s.getRangeAt(0);
+                if (\(hostedCode) && (r !== w.range || s.anchorNode !== w.start || s.anchorOffset !== w.startOffset ||
+                    s.focusNode !== w.end || s.focusOffset !== w.endOffset || r.toString() !== \(expectedJS)))
+                    return reject('rangeEndpoints');
                 if (r.startContainer !== w.start || r.endContainer !== w.end) return reject('rangeEndpoints');
                 if (r.startOffset !== w.startOffset || r.endOffset !== w.endOffset) return reject('rangeOffsets');
                 if (!w.target.contains(r.startContainer) || !w.target.contains(r.endContainer)) return reject('rangeOutsideTarget');
@@ -1008,10 +1149,10 @@ return true;
                 return report ? {matches: true, reason: 'none'} : true;
             })()
             """) { value, error in
-            if reportFailure {
+            if reportFailure || hostedCode {
                 let fields = value as? [String: Any]
                 matches = error == nil && fields?["matches"] as? Bool == true
-                let allowed = ["document", "targetDisconnected", "rangeCount", "targetIdentity",
+                let allowed = ["document", "focus", "targetDisconnected", "rangeCount", "targetIdentity",
                                "rangeEndpoints", "rangeOffsets", "rangeOutsideTarget", "textMismatch", "none"]
                 reason = error != nil ? "javascript" : ((fields?["reason"] as? String).flatMap {
                     allowed.contains($0) ? $0 : nil
@@ -1028,10 +1169,21 @@ return true;
         try checkCurrent()
         let sameOperation = operation() == started
         guard sameOperation && matches else {
+            if hostedCode {
+                let failure: HostedCodeReason
+                switch reason {
+                case "javascript", "responseShape": failure = .bridge
+                case "document": failure = .navigation
+                case "focus": failure = .focus
+                default: failure = .range
+                }
+                Self.reportHostedCode(.context, failure)
+            }
             if reportFailure { print("MD2_GUI_RANGE stage=measurement reason=\(reason) sameOperation=\(sameOperation)") }
             return false
         }
         let focused = ownsCopyFocus(web, window: window)
+        if hostedCode && !focused { Self.reportHostedCode(.context, .focus) }
         if reportFailure && !focused { print("MD2_GUI_RANGE stage=finalFocus") }
         return focused
     }

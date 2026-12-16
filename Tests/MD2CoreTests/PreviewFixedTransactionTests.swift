@@ -338,10 +338,21 @@ final class PreviewFixedTransactionTests: XCTestCase {
         let archive = try XCTUnwrap(policy.hosted?.archives.first)
         let styled = Data(String(decoding: plan.h, as: UTF8.self)
             .replacingOccurrences(of: "var(--accent)", with: plan.theme.accent).utf8)
+        func wrapArchive(_ markup: String, wrongPage: Bool = false, attachments: Bool = false) throws -> Data {
+            var root = try XCTUnwrap(PropertyListSerialization.propertyList(from: archive, format: nil) as? [String: Any])
+            var resource = try XCTUnwrap(root["WebMainResource"] as? [String: Any])
+            resource["WebResourceData"] = Data(("<!DOCTYPE html><body dir='ltr'>" + markup + "</body>").utf8)
+            if wrongPage { resource["WebResourceURL"] = "md2-doc://document/BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB/index.html" }
+            root["WebMainResource"] = resource
+            if attachments { root["WebSubresources"] = ["synthetic-sentinel"] }
+            return try PropertyListSerialization.data(fromPropertyList: root, format: .binary, options: 0)
+        }
+        let wrapped = "<span><a href='\(plan.text)'><span>\(plan.text)</span></a></span>"
+        let equivalentArchive = try wrapArchive(wrapped)
         func transaction(_ setup: (ArchiveMemoryBoard) -> Void = { _ in }) throws
             -> (ControlledPasteboard, ArchiveMemoryBoard) {
             let board = ArchiveMemoryBoard(info)
-            board.bytes[0] = archive
+            board.bytes[0] = equivalentArchive
             board.bytes[1] = service
             board.bytes[2] = styled
             setup(board)
@@ -379,6 +390,31 @@ final class PreviewFixedTransactionTests: XCTestCase {
         XCTAssertEqual(reports, [.init(sample: .link, stage: .recheck, field: .html, reason: .drift)])
         assertStopped(drift, oldBoard)
         let oldCounts = counters(oldBoard)
+        let (archiveDrift, archiveBoard) = try transaction()
+        reports.removeAll()
+        XCTAssertTrue(try archiveDrift.pollPreviewCopy())
+        archiveBoard.bytes[0] = archive
+        expect(.representationBytes, try archiveDrift.observeCopy(context: { true }))
+        XCTAssertEqual(reports, [.init(sample: .link, stage: .recheck, field: .archive, reason: .drift)])
+        assertStopped(archiveDrift, archiveBoard)
+
+        for bad in [
+            try wrapArchive(wrapped, wrongPage: true), try wrapArchive(wrapped, attachments: true),
+            try wrapArchive("<a style='color: var(--accent)'>\(plan.text)</a>"),
+            try wrapArchive("<a href='\(plan.text)' hidden>\(plan.text)</a>"),
+            try wrapArchive("<a href='\(plan.text)'>\(plan.text)x</a>")
+        ] {
+            let (wrongArchive, badBoard) = try transaction { $0.bytes[0] = bad }
+            expect(.incomplete, try wrongArchive.pollPreviewCopy())
+            XCTAssertEqual(badBoard.dataReads, [0])
+            XCTAssertEqual(badBoard.stringReads, 0)
+            assertStopped(wrongArchive, badBoard)
+        }
+        let (wrongHTML, htmlBoard) = try transaction { $0.bytes[2] = Data("<span>\(plan.text)</span>".utf8) }
+        expect(.incomplete, try wrongHTML.pollPreviewCopy())
+        XCTAssertEqual(htmlBoard.dataReads, [0, 1, 2])
+        XCTAssertEqual(htmlBoard.stringReads, 0)
+        assertStopped(wrongHTML, htmlBoard)
 
         let sentinel = "https://wrong.test/synthetic-sentinel"
         let (wrong, wrongBoard) = try transaction {

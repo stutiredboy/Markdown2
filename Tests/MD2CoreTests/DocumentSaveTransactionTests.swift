@@ -289,16 +289,19 @@ struct DocumentAutosaveTests {
         store.text = initial + "First draft"
         try #require(store.isDirty)
         var polls = 0
+        var firstEvaluation: ContinuousClock.Instant?
         var firstResumption: ContinuousClock.Instant?
         let saved = await SaveTestFixture.wait {
             polls += 1
+            if polls == 1 { firstEvaluation = .now }
             if polls == 2 { firstResumption = .now }
             return attempts == 1 && committed == 1 && !store.isDirty
         }
         func elapsed(_ instant: ContinuousClock.Instant?) -> String {
             instant.map { String(describing: edit.duration(to: $0)) } ?? "none"
         }
-        print("MD2_AUTOSAVE_FIRST binding=\(binding) large=\(large) ready=true resumption=\(elapsed(firstResumption))",
+        print("MD2_AUTOSAVE_FIRST binding=\(binding) large=\(large) ready=true firstEvaluation=\(elapsed(firstEvaluation))",
+              "resumption=\(elapsed(firstResumption))",
               "stage=\(elapsed(firstStage)) attempt=\(elapsed(firstAttempt)) published=\(elapsed(firstPublication))",
               "clean=\(elapsed(firstClean)) polls=\(polls) attempts=\(attempts) committed=\(committed)",
               "dirty=\(store.isDirty) conflict=\(store.hasExternalConflict) missing=\(store.backingFileMissing)",

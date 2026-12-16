@@ -50,7 +50,7 @@ jobs:
       # HTML paste test keeps the production one-second conversion budget.
       # Every exclusion below has a mandatory isolated gate before packaging.
       - name: Run default tests (GUI suites run in gui-tests)
-        run: swift test --skip 'P1RegressionTests.renderingYieldsMainActorAndLatestRevisionWins' --skip 'InlineRenderingPerformanceTests' --skip 'SelfContainedHTMLExportTests.exportImageBuilderRunsOffMainActorWhileInputCanContinue' --skip 'BlockRenderingPerformanceTests' --skip 'LiteralReplacementPerformanceTests' --skip 'DispatchSourceFileWatcherTests' --skip 'MarkdownPasteResidualRegressionTests.largePrefixWithManyNodesUsesIncrementalOutputAccounting' --skip 'WebDocumentLoaderTests.thousandsOfRelativeLinksRewriteWithoutQuadraticGrowth'
+        run: swift test --skip 'P1RegressionTests.renderingYieldsMainActorAndLatestRevisionWins' --skip 'InlineRenderingPerformanceTests' --skip 'SelfContainedHTMLExportTests.exportImageBuilderRunsOffMainActorWhileInputCanContinue' --skip 'BlockRenderingPerformanceTests' --skip 'LiteralReplacementPerformanceTests' --skip 'DispatchSourceFileWatcherTests' --skip 'MarkdownPasteResidualRegressionTests.largePrefixWithManyNodesUsesIncrementalOutputAccounting' --skip 'WebDocumentLoaderTests.thousandsOfRelativeLinksRewriteWithoutQuadraticGrowth' --skip 'MarkdownPasteResidualRegressionTests.finalHTMLBytesAreInclusiveAfterOuterWhitespaceRemoval' --skip 'DocumentAutosaveTests'
 
       - name: Verify inline scaling ratios in isolation
         run: swift test --filter 'InlineRenderingPerformanceTests'
@@ -75,6 +75,12 @@ jobs:
 
       - name: Verify relative link rewriting in isolation
         run: swift test --filter 'WebDocumentLoaderTests.thousandsOfRelativeLinksRewriteWithoutQuadraticGrowth'
+
+      - name: Verify inclusive HTML paste output boundary in isolation
+        run: swift test --filter 'MarkdownPasteResidualRegressionTests.finalHTMLBytesAreInclusiveAfterOuterWhitespaceRemoval'
+
+      - name: Verify autosave in isolation
+        run: swift test --filter 'DocumentAutosaveTests'
 
       - name: Build and package without installing or publishing
         env:

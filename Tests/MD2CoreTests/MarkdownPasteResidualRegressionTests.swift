@@ -43,11 +43,24 @@ struct MarkdownPasteResidualRegressionTests {
         for bytes in [2_097_151, 2_097_152, 2_097_153] {
             // '[' expands to the five ASCII bytes of &#91;, below raw-rich cap.
             let literal = String(repeating: "[", count: 419_430) + String(repeating: "x", count: bytes - 2_097_150)
-            let result = MarkdownPaste.convert(.markdown, payload: .init(plainText: "fallback sentinel", html: Data(("<p>" + literal + "</p>").utf8)))
+            let payload = MarkdownPaste.Payload(plainText: "fallback sentinel", html: Data(("<p>" + literal + "</p>").utf8))
+            let start = ContinuousClock.now
+            let result = MarkdownPaste.convert(.markdown, payload: payload)
+            let elapsed = start.duration(to: .now)
+            let category: String
+            switch result {
+            case .success: category = "success"
+            case .failure(.limit): category = elapsed >= .seconds(1) ? "limitCauseUnconfirmed" : "limit"
+            case .failure: category = "otherFailure"
+            }
+            print("MD2_PASTE_BOUNDARY target=\(bytes) elapsed=\(elapsed) result=\(category)")
             if bytes <= 2_097_152 {
                 let output = try result.get()
                 #expect(output.fallbackReason == nil)
                 #expect(output.text.utf8.count == bytes)
+                let expected = String(repeating: "&#91;", count: 419_430)
+                    + String(repeating: "x", count: bytes - 2_097_150)
+                #expect(output.text.utf8.elementsEqual(expected.utf8))
             } else {
                 #expect(result == .failure(.limit))
             }
@@ -55,6 +68,18 @@ struct MarkdownPasteResidualRegressionTests {
     }
 
     @Test func nestedHTMLScratchWhitespaceDoesNotChangeTheFinalCap() throws {
+        for cap in [5, 6, 7] {
+            var limits = MarkdownPaste.Limits()
+            limits.outputBytes = cap
+            let result = MarkdownPaste.convert(.markdown, payload: .init(html: Data("<p>[x</p>".utf8)), limits: limits)
+            if cap == 5 {
+                #expect(result == .failure(.limit))
+            } else {
+                let output = try result.get()
+                #expect(output.text == "&#91;x")
+                #expect(output.fallbackReason == nil)
+            }
+        }
         for html in ["<p>A<br>B</p>", "<div><p>A<br>B</p></div>", " \n<!--one--> <span><p>A<br>B</p></span> <!--two--> "] {
             for byteLimit in [5, 6, 7] {
                 var limits = MarkdownPaste.Limits(); limits.outputBytes = byteLimit

@@ -333,6 +333,38 @@ final class PreviewFactoryTests: XCTestCase {
                         XCTAssertTrue(policy.matches(.init(type: archiveType, bytes: validArchive)))
                         let withResource = try webArchive(alternateMain, extras: ["WebSubresources": ["synthetic"]])
                         XCTAssertFalse(policy.matches(.init(type: archiveType, bytes: withResource)))
+                        let wrapped = "<span dir='ltr'><a href='\(plan.text)'><span>\(plan.text)</span></a></span>"
+                        XCTAssertTrue(policy.matches(.init(type: .html, bytes: Data(wrapped.utf8))))
+                        let wrappedArchive = try webArchive(Data(("<!DOCTYPE html>" + wrapped).utf8))
+                        XCTAssertTrue(policy.matches(.init(type: archiveType, bytes: wrappedArchive)))
+                        let badFragments = [
+                            "<span style=\"color: var(--accent)\">\(plan.text)</span>",
+                            "<a style=\"color: var(--accent)\">\(plan.text)</a>",
+                            "<a href='\(plan.text)' hidden>\(plan.text)</a>",
+                            "<a href='\(plan.text)' style='color: transparent'>\(plan.text)</a>",
+                            "<a href='\(plan.text)' style='color: \(theme.ink); background-color: \(theme.ink)'>\(plan.text)</a>",
+                            "<a href='\(plan.text)'>\(plan.text)</a><span></span>",
+                            "<a href='\(plan.text)'><a href='\(plan.text)'>\(plan.text)</a></a>",
+                            "<a href='/relative'>\(plan.text)</a>",
+                            wrapped + "!", wrapped + "<!--tail-->"
+                        ]
+                        for invalid in badFragments {
+                            XCTAssertFalse(policy.matches(.init(type: .html, bytes: Data(invalid.utf8))))
+                        }
+                    } else if sample == .code {
+                        XCTAssertTrue(policy.matches(.init(type: .rtf, bytes: different)))
+                        XCTAssertFalse(policy.matches(.init(type: .rtf, bytes: AutolinkRTFFixture.service(plan.text))))
+                        XCTAssertFalse(policy.matches(.init(type: .rtf, bytes: Data("{\\rtf1 Prefix \(plan.text)}".utf8))))
+                        let wrapped = "<span><code style=\"font-family: &quot;SF Mono&quot;, Menlo, Consolas, monospace; font-size: 14.4px;\">\(plan.text)</code></span>"
+                        XCTAssertTrue(policy.matches(.init(type: .html, bytes: Data(wrapped.utf8))))
+                        let wrappedArchive = try webArchive(Data(("<!DOCTYPE html><body dir='ltr'>" + wrapped + "</body>").utf8))
+                        XCTAssertTrue(policy.matches(.init(type: PreviewCopyRepresentations.row166[0], bytes: wrappedArchive)))
+                        for invalid in ["prefix" + wrapped, wrapped + "suffix",
+                                        "<code style='font-size: 0px'>\(plan.text)</code>",
+                                        "<code style='background-image: url(x)'>\(plan.text)</code>",
+                                        "<a href='\(DedicatedContentPlan.link)'>\(plan.text)</a>"] {
+                            XCTAssertFalse(policy.matches(.init(type: .html, bytes: Data(invalid.utf8))))
+                        }
                     } else {
                         XCTAssertFalse(policy.matches(.init(type: .rtf, bytes: different)))
                     }
@@ -352,6 +384,47 @@ final class PreviewFactoryTests: XCTestCase {
     func testHostedReferenceFailsBeforeTheBoardEntry() throws {
         let sample = PreviewCopySample.link
         let original = DedicatedContentPlan(sample: sample, page: page, theme: .light)
+        for failedPhase in ["native", "context", "pin", "binding"] {
+            var plans = 0
+            var references = 0
+            var listens = 0
+            var boardEntries = 0
+            XCTAssertThrowsError(try NativeTestClipboard.enterPreview(prepare: {
+                try PreviewPolicyFactory.makeHosted(sample: sample, text: original.text, href: original.href, page: self.page,
+                    check: { if failedPhase == "native" { throw ClipboardFault.context } },
+                    context: { failedPhase != "context" }, plan: {
+                        plans += 1
+                        if failedPhase == "pin" || (failedPhase == "binding" && plans == 2) {
+                            throw ClipboardFault.context
+                        }
+                        return original
+                    }, reference: { _, _ in
+                        references += 1
+                        throw ClipboardFault.preparation
+                    }, install: { listens += 1; return true })
+            }, hasWitness: false) { _ in boardEntries += 1 }) {
+                XCTAssertEqual($0 as? ClipboardFault, .context)
+            }
+            XCTAssertEqual([references, listens, boardEntries], [0, 0, 0], failedPhase)
+            XCTAssertEqual(plans, failedPhase == "binding" ? 2 : failedPhase == "pin" ? 1 : 0)
+        }
+        var polls = 0
+        try NarrowPreviewGUITests.waitForHostedCode(check: {}, measure: {
+            polls += 1
+            return polls == 2
+        }, yield: {})
+        XCTAssertEqual(polls, 2)
+        for fault in [ClipboardFault.expired, .context] {
+            var checks = 0
+            polls = 0
+            XCTAssertThrowsError(try NarrowPreviewGUITests.waitForHostedCode(check: {
+                checks += 1
+                if checks == 2 { throw fault }
+            }, measure: { polls += 1; return false }, yield: {})) {
+                XCTAssertEqual($0 as? ClipboardFault, fault)
+            }
+            XCTAssertEqual(polls, 1)
+        }
         let fixture = HostedRTFFixture(sample: sample, theme: original.theme)
         let valid = hostedAttributedSample(fixture)
         let wrongLink = NSMutableAttributedString(attributedString: valid)
