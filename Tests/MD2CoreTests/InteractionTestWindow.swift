@@ -736,8 +736,33 @@ final class PreviewInteraction: NSObject, WKScriptMessageHandler {
             let marker = String(decoding: try JSONEncoder().encode(mount.marker), as: UTF8.self)
             let context = "mode=\(mount.mode) sequence=\(mount.sequence) nativeReady=true nativeMs=\(Self.milliseconds(since: nativeStart))"
             let result = try request(.mount, until: deadline, bind: true, early: true, mountContext: context, script: """
-                const ready = () => usableDocument() && doc.querySelector('main')?.textContent.includes(\(marker));
-                return ready() ? true : await observe(() => ready() ? true : null);
+                const containsMarker = () => doc.querySelector('main')?.textContent.includes(\(marker)) === true;
+                if (!sameDocument() || doc.readyState !== 'complete' || !containsMarker()) throw Error();
+                if (!usableDocument()) {
+                    window.webkit.messageHandlers.\(Self.message).postMessage({token, frames: 0});
+                    await new Promise((resolve, reject) => {
+                        const cancel = request => { if (request === token) fail(); };
+                        let timer;
+                        function stop() {
+                            doc.removeEventListener('visibilitychange', check);
+                            window.removeEventListener('resize', check);
+                            window.removeEventListener('pagehide', fail);
+                            clearTimeout(timer);
+                            if (page.cancel === cancel) delete page.cancel;
+                        }
+                        function fail() { stop(); reject(Error()); }
+                        function check() {
+                            if (!sameDocument() || doc.readyState !== 'complete' || !containsMarker()) { fail(); return; }
+                            if (usableDocument()) { stop(); resolve(); }
+                        }
+                        page.cancel = cancel;
+                        doc.addEventListener('visibilitychange', check);
+                        window.addEventListener('resize', check);
+                        window.addEventListener('pagehide', fail);
+                        timer = setTimeout(fail, milliseconds);
+                    });
+                }
+                const value = containsMarker() ? true : null;
                 """)
             guard result as? Bool == true else { throw Issue.document }
             return
@@ -883,6 +908,7 @@ final class PreviewInteraction: NSObject, WKScriptMessageHandler {
             }
         }
         let remaining = start.duration(to: deadline).components
+        let evaluate = mountContext == nil ? "const value = await (async () => { \(script) })();" : script
         sent = true
         web.callAsyncJavaScript("""
             const doc = document;
@@ -923,7 +949,7 @@ final class PreviewInteraction: NSObject, WKScriptMessageHandler {
                 });
             }
             if (!bind && !usableDocument()) throw Error();
-            const value = await (async () => { \(script) })();
+            \(evaluate)
             if (!usableDocument() || value == null) throw Error();
             const packet = {token, value, frames};
             if (early) window.webkit.messageHandlers.\(Self.message).postMessage(packet);

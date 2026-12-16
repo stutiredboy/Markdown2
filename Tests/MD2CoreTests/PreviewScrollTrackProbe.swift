@@ -330,9 +330,27 @@ final class PreviewScrollTrackProbe {
                 }
             }
             if trial.role == .hidden {
-                let widths = try evaluate(Self.hideTrackScript, at: .initial, step: "hideTrack") as? [[Double]]
-                if let widths, widths.count == 2 {
+                if trial.observingFault && trial.input == .stopped {
+                    let messages = web.configuration.userContentController
+                    messages.add(snapshotReplies, contentWorld: .page, name: PreviewTrackSnapshotReplies.name)
+                    defer { messages.removeScriptMessageHandler(forName: PreviewTrackSnapshotReplies.name, contentWorld: .page) }
+                    let reply = snapshotReplies.request("return JSON.stringify(\(Self.hideTrackScript));")
+                    let value = try requireEvaluation(reply.map { $0.map { $0 as Any? } }, at: .initial, step: "hideTrack")
+                    guard web.window === window, window.windowNumber == windowNumber, web.url == pageURL, !web.isLoading else {
+                        throw fail(.initial, .pageChanged)
+                    }
+                    guard let value = value as? String,
+                          let widths = try? JSONDecoder().decode([[Double]].self, from: Data(value.utf8)),
+                          widths.count == 2, widths.allSatisfy({ $0.count == 6 && $0.allSatisfy(\.isFinite) }) else {
+                        sampleDetails += " javascript=invalid javascriptStep=hideTrack"
+                        throw fail(.initial, .javascript)
+                    }
                     hiddenViewportChange = PreviewScrollTrackGroup.viewportDifference(widths[1], widths[0])
+                } else {
+                    let widths = try evaluate(Self.hideTrackScript, at: .initial, step: "hideTrack") as? [[Double]]
+                    if let widths, widths.count == 2 {
+                        hiddenViewportChange = PreviewScrollTrackGroup.viewportDifference(widths[1], widths[0])
+                    }
                 }
             }
         }

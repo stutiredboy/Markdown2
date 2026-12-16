@@ -44,7 +44,20 @@ final class FindBarLayoutGUITests: XCTestCase {
                 let closeButtons = buttons.filter { $0.accessibilityIdentifier() == "findClose" }
                 let close = try XCTUnwrap(closeButtons.count == 1 ? closeButtons.first : nil)
                 let closeTitle = harness.settings.text(.closeFind)
-                XCTAssertEqual(close.accessibilityRole(), .button)
+                _ = try XCTUnwrap(close.window === harness.window ? close : nil, "Find close must be in the fixture window")
+                let exposed = NSAccessibility.unignoredChildrenForOnlyChild(from: close)
+                let context = "closeIsElement=\(close.isAccessibilityElement()) exposed=\(exposed.count)"
+                let element = try XCTUnwrap(exposed.count == 1 ? exposed.first as? any NSAccessibilityProtocol : nil, context)
+                let isCell = (element as AnyObject) === close.cell
+                let role = element.accessibilityRole()
+                let detail = "\(context) originalCell=\(isCell) role=\(role?.rawValue ?? "missing")"
+                XCTAssertTrue((element as AnyObject) === close || isCell, detail)
+                XCTAssertTrue(element.isAccessibilityElement(), detail)
+                XCTAssertTrue((element.accessibilityWindow() as AnyObject?) === harness.window, detail)
+                XCTAssertEqual(role, .button, detail)
+                XCTAssertEqual(element.accessibilityLabel(), closeTitle, detail)
+                XCTAssertEqual(element.accessibilityHelp(), closeTitle, detail)
+                XCTAssertTrue(element.isAccessibilityEnabled(), detail)
                 XCTAssertEqual(close.accessibilityLabel(), closeTitle)
                 XCTAssertEqual(close.accessibilityHelp(), closeTitle)
                 XCTAssertEqual(close.toolTip, closeTitle)
