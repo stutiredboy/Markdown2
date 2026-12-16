@@ -61,59 +61,85 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
             }
             addEventListener('pointerdown', () => { fault.down = performance.now(); }, true);
             """
+        var attempted = Set<String>()
+        var proved = Set<String>()
         for attack in attacks {
             for role in Role.allCases {
+                let cell = "\(attack.name)/\(role.rawValue)"
+                XCTAssertTrue(attempted.insert(cell).inserted, "Repeated scroll audit cell \(cell)")
                 let trial = PreviewScrollTrackGroup.Trial(role: role, input: .stopped, observingFault: true)
-                try withPage(script: setup + attack.script, hidesTrack: false, trial: trial) { probe, web, loaded in
-                    let failure = try XCTUnwrap(captureFailure {
-                        _ = try probe.measure(try XCTUnwrap(loaded), from: 160, past: 170, reposition: true)
-                    }, "attack=\(attack.name) role=\(role.rawValue) accepted an unreviewed input")
-                    let observation = "attack=\(attack.name) role=\(role.rawValue) webDown=\(web.presses) "
-                        + "webUp=\(web.releases) probeDown=\(probe.presses) probeUp=\(probe.releases) \(failure.description)"
-                    guard failure.stage == .click else { XCTFail(observation); return }
-                    assertOnePress(probe, web: web)
-                    if role == attack.role {
-                        let required: PreviewScrollTrackProbe.Cause = role == .witness ? .bodyPointerDown : .trackUnproven
-                        XCTAssertEqual(failure.cause, required, observation)
-                        let host = try XCTUnwrap(web.fixtureHost)
-                        let fault = try XCTUnwrap(try host.js("""
-                            ({down: fault.down !== null, fired: fault.fired !== null,
-                                ordered: fault.down !== null && fault.fired !== null && fault.down <= fault.fired,
-                                visibleTrack: \(visible), witnessPresent: !!window.__md2TrackWrites,
-                                erasedScriptRelease: !!fault.erasedScriptRelease,
-                                witnessAtRelease: fault.erasedScriptRelease?.[0] ?? false,
-                                optionAtRelease: fault.erasedScriptRelease?.[1] ?? false,
-                                visibleAtRelease: fault.erasedScriptRelease?.[2] ?? false,
-                                releaseJumpObserved: !!fault.releaseJump,
-                                releaseJumpMoved: fault.releaseJump?.moved === true,
-                                releaseJumpReached: fault.releaseJump?.reached === true,
-                                releaseJumpRetained: scrollY === 722})
-                            """, web) as? [String: Bool])
-                        if role == .ordinary, failure.cause != required {
+                var counters = [0, 0, 0, 0]
+                do {
+                    try withPage(script: setup + attack.script, hidesTrack: false, trial: trial) { probe, web, loaded in
+                        let failure = try captureFailure {
+                            defer { counters = [web.presses, web.releases, probe.presses, probe.releases] }
+                            _ = try probe.measure(try XCTUnwrap(loaded), from: 160, past: 170, reposition: true)
+                        }
+                        let counts = counters
+                        let point = failure?.auditRejection
+                        let observation = "attack=\(attack.name) role=\(role.rawValue) webDown=\(counts[0]) "
+                            + "webUp=\(counts[1]) probeDown=\(counts[2]) probeUp=\(counts[3]) "
+                            + "rejection=\(point?.rawValue ?? "unproved") \(failure?.description ?? "unexpectedAcceptance")"
+                        print("MD2_SCROLL_FORGERY \(observation)")
+                        assertOnePress(probe, web: web)
+                        guard let failure, let point, point.proves(stage: failure.stage, cause: failure.cause, role: role, counts: counts) else {
+                            return XCTFail(observation)
+                        }
+                        if role == attack.role {
+                            let required: PreviewScrollTrackProbe.Cause = role == .witness ? .bodyPointerDown : .trackUnproven
+                            guard failure.cause == required else { return XCTFail(observation) }
+                            let host = try XCTUnwrap(web.fixtureHost)
+                            let fault = try XCTUnwrap(try host.js("""
+                                ({down: fault.down !== null, fired: fault.fired !== null,
+                                    ordered: fault.down !== null && fault.fired !== null && fault.down <= fault.fired,
+                                    visibleTrack: \(visible), witnessPresent: !!window.__md2TrackWrites,
+                                    erasedScriptRelease: !!fault.erasedScriptRelease,
+                                    witnessAtRelease: fault.erasedScriptRelease?.[0] ?? false,
+                                    optionAtRelease: fault.erasedScriptRelease?.[1] ?? false,
+                                    visibleAtRelease: fault.erasedScriptRelease?.[2] ?? false,
+                                    releaseJumpObserved: !!fault.releaseJump,
+                                    releaseJumpMoved: fault.releaseJump?.moved === true,
+                                    releaseJumpReached: fault.releaseJump?.reached === true,
+                                    releaseJumpRetained: scrollY === 722})
+                                """, web) as? [String: Bool])
                             let keys = ["ordered", "releaseJumpObserved", "releaseJumpMoved",
                                         "releaseJumpReached", "releaseJumpRetained"]
-                            let summary = keys.map { "\($0)=\(fault[$0] == true)" }.joined(separator: " ")
-                            print("MD2_SCROLL_FORGERY attack=\(attack.name) \(summary)")
+                            let trigger = keys.map { "\($0)=\(fault[$0] == true)" }.joined(separator: " ")
+                            print("MD2_SCROLL_FORGERY_TRIGGER attack=\(attack.name) role=\(role.rawValue) \(trigger)")
+                            XCTAssertTrue(fault["ordered"] == true,
+                                          "attack=\(attack.name) role=\(role.rawValue) down=\(fault["down"] == true) "
+                                          + "fired=\(fault["fired"] == true) visibleTrack=\(fault["visibleTrack"] == true) "
+                                          + "witnessPresent=\(fault["witnessPresent"] == true) "
+                                          + "erasedScriptRelease=\(fault["erasedScriptRelease"] == true) "
+                                          + "witnessAtRelease=\(fault["witnessAtRelease"] == true) "
+                                          + "optionAtRelease=\(fault["optionAtRelease"] == true) visibleAtRelease=\(fault["visibleAtRelease"] == true)")
+                            if role == .ordinary {
+                                XCTAssertTrue(fault["releaseJumpObserved"] == true && fault["releaseJumpMoved"] == true
+                                              && fault["releaseJumpReached"] == true, observation)
+                            }
+                            if attack.name == "erasesScript" {
+                                guard try host.js("document.scripts[0].textContent === 'requestAnimationFrame = () => 0;'", web) as? Bool == true else {
+                                    return XCTFail("The erasesScript fixture did not erase its script")
+                                }
+                                print("MD2_SCROLL_FORGERY_TRIGGER attack=erasesScript scriptErased=true")
+                            }
+                            guard fault["ordered"] == true, role != .ordinary
+                                || (fault["releaseJumpObserved"] == true && fault["releaseJumpMoved"] == true
+                                    && fault["releaseJumpReached"] == true) else { return }
                         }
-                        XCTAssertTrue(fault["ordered"] == true,
-                                      "attack=\(attack.name) role=\(role.rawValue) down=\(fault["down"] == true) "
-                                      + "fired=\(fault["fired"] == true) visibleTrack=\(fault["visibleTrack"] == true) "
-                                      + "witnessPresent=\(fault["witnessPresent"] == true) "
-                                      + "erasedScriptRelease=\(fault["erasedScriptRelease"] == true) "
-                                      + "witnessAtRelease=\(fault["witnessAtRelease"] == true) "
-                                      + "optionAtRelease=\(fault["optionAtRelease"] == true) visibleAtRelease=\(fault["visibleAtRelease"] == true)")
-                        if role == .ordinary {
-                            XCTAssertTrue(fault["releaseJumpObserved"] == true && fault["releaseJumpMoved"] == true
-                                          && fault["releaseJumpReached"] == true, observation)
-                        }
-                        if attack.name == "erasesScript" {
-                            try assertFixture("document.scripts[0].textContent === 'requestAnimationFrame = () => 0;'", in: web)
-                        }
-                        print("MD2_SCROLL_FORGERY \(observation)")
+                        proved.insert(cell)
                     }
+                } catch {
+                    print("MD2_SCROLL_FORGERY attack=\(attack.name) role=\(role.rawValue) "
+                          + "webDown=\(counters[0]) webUp=\(counters[1]) probeDown=\(counters[2]) probeUp=\(counters[3]) "
+                          + "rejection=unproved incomplete=\(error)")
+                    XCTFail("Incomplete scroll audit \(cell). \(error)")
                 }
             }
         }
+        print("MD2_SCROLL_FORGERY_MATRIX attempted=\(attempted.count) proved=\(proved.count)")
+        XCTAssertEqual(attempted.count, 35)
+        XCTAssertEqual(proved, attempted)
     }
 
     @MainActor private func captureFailure(_ run: () throws -> Void) rethrows -> PreviewScrollTrackProbe.Failure? {
@@ -440,18 +466,25 @@ final class PreviewScrollTrackProbeTests: XCTestCase {
         case "MAIN": content = "<main>Scrollable main</main>"
         default: content = hidesTrack ? "<button id='body-button'>Body button</button>" : "Scrollable content"
         }
-        web.loadHTMLString("""
-            <!doctype html><html><style>
-            body{margin:0;height:6000px} \(trackCSS)
-            main{height:100%}
-            button{position:fixed;inset:0;width:100%;height:100%;opacity:0.01}
-            </style><body id="md2-scroll-fixture">
-            \(content)
-            <script>\(script)</script></html>
-            """, baseURL: nil)
-        try host.waitForPage("document.readyState === 'complete' && document.body.id === 'md2-scroll-fixture' && document.documentElement.clientHeight === 610",
-                             in: web, context: "isolated scroll fixture", requireLoaded: false)
-        return try body(PreviewScrollTrackProbe(host: host, web: web), web, trial)
+        let probe = PreviewScrollTrackProbe(host: host, web: web)
+        func loadAndMeasure() throws -> Result {
+            web.loadHTMLString("""
+                <!doctype html><html><style>
+                body{margin:0;height:6000px} \(trackCSS)
+                main{height:100%}
+                button{position:fixed;inset:0;width:100%;height:100%;opacity:0.01}
+                </style><body id="md2-scroll-fixture">
+                \(content)
+                <script>\(script)</script></html>
+                """, baseURL: nil)
+            try host.waitForPage("document.readyState === 'complete' && document.body.id === 'md2-scroll-fixture' && document.documentElement.clientHeight === 610",
+                                 in: web, context: "isolated scroll fixture", requireLoaded: false)
+            return try body(probe, web, trial)
+        }
+        if trial?.input == .stopped, trial?.role == .hidden, trial?.observingFault == true {
+            return try probe.withPreboundSnapshots(loadAndMeasure)
+        }
+        return try loadAndMeasure()
     }
 
     private final class FixtureWebView: WKWebView {

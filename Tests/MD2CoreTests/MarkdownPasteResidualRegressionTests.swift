@@ -39,32 +39,119 @@ struct MarkdownPasteResidualRegressionTests {
         }
     }
 
-    @Test func finalHTMLBytesAreInclusiveAfterOuterWhitespaceRemoval() throws {
-        for bytes in [2_097_151, 2_097_152, 2_097_153] {
-            // '[' expands to the five ASCII bytes of &#91;, below raw-rich cap.
-            let literal = String(repeating: "[", count: 419_430) + String(repeating: "x", count: bytes - 2_097_150)
-            let payload = MarkdownPaste.Payload(plainText: "fallback sentinel", html: Data(("<p>" + literal + "</p>").utf8))
-            let start = ContinuousClock.now
-            let result = MarkdownPaste.convert(.markdown, payload: payload)
-            let elapsed = start.duration(to: .now)
-            let category: String
-            switch result {
-            case .success: category = "success"
-            case .failure(.limit): category = elapsed >= .seconds(1) ? "limitCauseUnconfirmed" : "limit"
-            case .failure: category = "otherFailure"
-            }
-            print("MD2_PASTE_BOUNDARY target=\(bytes) elapsed=\(elapsed) result=\(category)")
-            if bytes <= 2_097_152 {
-                let output = try result.get()
-                #expect(output.fallbackReason == nil)
-                #expect(output.text.utf8.count == bytes)
-                let expected = String(repeating: "&#91;", count: 419_430)
-                    + String(repeating: "x", count: bytes - 2_097_150)
-                #expect(output.text.utf8.elementsEqual(expected.utf8))
-            } else {
-                #expect(result == .failure(.limit))
+    @Test func finalHTMLBytesAreInclusiveAfterOuterWhitespaceRemoval() {
+        for controlled in [false, true] {
+            for bytes in [2_097_151, 2_097_152, 2_097_153] {
+                // '[' expands to the five ASCII bytes of &#91;, below raw-rich cap.
+                let suffix = String(repeating: "x", count: bytes - 2_097_150)
+                let html = Data(("<p>" + String(repeating: "[", count: 419_430) + suffix + "</p>").utf8)
+                let payload = MarkdownPaste.Payload(plainText: "fallback sentinel", html: html)
+                let start = ContinuousClock.now
+                let budget = controlled ? PasteBudget(.init(), now: { start }) : PasteBudget(.init())
+                let result = MarkdownPaste.convert(.markdown, payload: payload, budget: budget)
+                let elapsed = start.duration(to: .now)
+                let hit = budget.firstLimit
+                let category: String
+                switch result {
+                case .success(let output):
+                    category = output.fallbackReason == nil ? "success" : "fallback"
+                    #expect(bytes <= budget.limits.outputBytes)
+                    #expect(hit == nil)
+                    #expect(output.fallbackReason == nil)
+                    #expect(output.text.utf8.count == bytes)
+                    let expected = String(repeating: "&#91;", count: 419_430) + suffix
+                    #expect(output.text.utf8.elementsEqual(expected.utf8))
+                case .failure(let failure):
+                    category = String(describing: failure)
+                    #expect(bytes == 2_097_153)
+                    #expect(failure == .limit)
+                    #expect(hit?.reason == .effectiveBytes)
+                    #expect(hit?.actual == 2_097_153)
+                    #expect(hit?.cap == 2_097_152)
+                }
+                let actual = hit?.actual.map { String($0) } ?? hit?.elapsed.map { String(describing: $0) } ?? "none"
+                let cap = hit?.cap.map { String($0) } ?? (hit?.reason == .deadline ? "\(budget.limits.seconds)s" : "none")
+                print("MD2_PASTE_BOUNDARY mode=\(controlled ? "bytes" : "real") target=\(bytes) inputBytes=\(html.count) "
+                      + "elapsed=\(elapsed) result=\(category) firstLimit=\(hit?.reason.rawValue ?? "none") "
+                      + "stage=\(hit?.stage ?? "none") actual=\(actual) cap=\(cap)")
             }
         }
+    }
+
+    @Test func pasteBudgetFirstLimit() async throws {
+        let payload = MarkdownPaste.Payload(plainText: "fallback sentinel", html: Data("<p>[</p>".utf8))
+        let start = ContinuousClock.now
+        #expect(MarkdownPaste.Limits().seconds == 1)
+        let publicOutput = try MarkdownPaste.convert(.markdown, payload: payload).get()
+        #expect(publicOutput.text == "&#91;")
+        #expect(publicOutput.fallbackReason == nil)
+
+        for ms in [999, 1000, 1001] {
+            var reads = 0
+            let budget = PasteBudget(.init(), now: {
+                reads += 1
+                return reads == 1 ? start : start + .milliseconds(ms)
+            })
+            let result = MarkdownPaste.convert(.markdown, payload: payload, budget: budget)
+            if ms < 1000 { #expect(result == .success(publicOutput)); #expect(budget.firstLimit == nil) }
+            else {
+                #expect(result == .failure(.limit))
+                #expect(budget.firstLimit?.reason == .deadline)
+                #expect(budget.firstLimit?.stage == "start")
+                #expect(budget.firstLimit?.elapsed == .milliseconds(ms))
+            }
+        }
+
+        typealias Limits = MarkdownPaste.Limits
+        let caps: [(WritableKeyPath<Limits, Int>, Int, PasteBudget.Reason, Int)] = [
+            (\.depth, 0, .depth, 1), (\.tokens, 2, .tokens, 3), (\.richBytes, 7, .rawHTML, 8),
+            (\.plainBytes, 1, .plain, 17), (\.outputBytes, 4, .effectiveBytes, 5),
+            (\.outputBytes, -1, .invalidBudget, -1), (\.tokens, .max, .overflow, 0),
+            (\.richBytes, .max, .overflow, 0),
+        ]
+        for (key, cap, reason, actual) in caps {
+            var limits = Limits()
+            limits[keyPath: key] = cap
+            let budget = PasteBudget(limits, now: { start })
+            #expect(MarkdownPaste.convert(.markdown, payload: payload, budget: budget) == .failure(.limit))
+            #expect(budget.firstLimit?.reason == reason)
+            if reason != .overflow { #expect(budget.firstLimit?.actual == actual) }
+            _ = budget.limit(.finalBytes, stage: "later")
+            #expect(budget.firstLimit?.reason == reason)
+        }
+
+        var expired = Limits()
+        expired.seconds = 0
+        expired.depth = -1
+        expired.tokens = -1
+        expired.plainBytes = 0
+        let deadline = PasteBudget(expired, now: { start })
+        #expect(MarkdownPaste.convert(.markdown, payload: payload, budget: deadline) == .failure(.limit))
+        #expect(deadline.firstLimit?.reason == .deadline)
+        var reads = 0
+        let later = PasteBudget(.init(), now: {
+            reads += 1
+            return reads < 3 ? start : start + .seconds(1)
+        })
+        #expect(MarkdownPaste.convert(.markdown, payload: payload, budget: later) == .failure(.limit))
+        #expect(later.firstLimit?.reason == .deadline)
+        #expect(later.firstLimit?.stage == "htmlParse")
+
+        await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            let budget = PasteBudget(expired)
+            #expect(MarkdownPaste.convert(.markdown, payload: payload, budget: budget) == .failure(.cancelled))
+            #expect(budget.firstLimit == nil)
+        }.value
+    }
+
+    @Test func htmlCollapsePreservesScalars() throws {
+        let html = "<div><p>A \t\n\u{C}\r  B\u{B} C\u{A0}  D中文e\u{301}&nbsp;[x]</p><p><b>Y\t\r Z</b></p></div>"
+        // Each adjacent paragraph contributes its own pair of boundary LFs.
+        let expected = "A B\u{B} C\u{A0} D中文e\u{301}\u{A0}&#91;x&#93;\n\n\n\n**Y Z**"
+        let output = try MarkdownPaste.convert(.markdown, payload: .init(plainText: "fallback", html: Data(html.utf8))).get()
+        #expect(output.fallbackReason == nil)
+        #expect(output.text.utf8.elementsEqual(expected.utf8))
     }
 
     @Test func nestedHTMLScratchWhitespaceDoesNotChangeTheFinalCap() throws {

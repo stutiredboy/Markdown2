@@ -151,6 +151,10 @@ struct PreviewInteractionContractTests {
         #expect(try decoded(ready, ["stable": false]).verdict(for: .ready) == .pending)
         #expect(try decoded(ready, ["hit": false]).verdict(for: .ready) == .failed("bottom reference missed"))
         #expect(try decoded(ready, ["arm": 4]).verdict(for: .armed) == .proved)
+        #expect(try decoded(shown, ["enters": 0]).verdict(for: .shown) == .failed("attached without matching mouseover"))
+        #expect(try decoded(shown, ["samePage": false]).verdict(for: .shown) == .failed("page replaced"))
+        #expect(try decoded(closed, ["detach": 9]).verdict(for: .closed)
+                == .failed("footnote disappeared without a new advancing scroll"))
         #expect(try decoded(shown).verdict(for: .shown) == .proved)
         #expect(try decoded(closing).verdict(for: .dismissing) == .proved)
         #expect(try decoded(closed).verdict(for: .closed) == .proved)
@@ -165,6 +169,110 @@ struct PreviewInteractionContractTests {
         }
         #expect(try decoded(closed, ["scrollAfterDismissal": 0]).verdict(for: .closed)
                 == .failed("footnote disappeared without a new advancing scroll"))
+    }
+
+    @Test func findPressRequiresOneResponse() {
+        for raw in [true, false] {
+            func proof(calls: Int = 1, before: Int = 0, returned: Int = 1, after: Int = 1,
+                       other: Int = 0, target: Bool = true, unmounted: Bool = true) -> FindPressEvidence {
+                .init(raw: raw, calls: calls, before: before, atReturn: returned, after: after,
+                      otherActions: other, originalTarget: target, unmountedInSameWindow: unmounted)
+            }
+            #expect(proof().executed)
+            #expect(proof(returned: 0).executed)
+            #expect(!proof(returned: 0, after: 0).executed)
+            #expect(!proof(before: 1).executed)
+            #expect(!proof(calls: 0).executed)
+            #expect(!proof(calls: 2).executed)
+            #expect(!proof(after: 2).executed)
+            #expect(!proof(other: 1).executed)
+            #expect(!proof(target: false).executed)
+            #expect(!proof(unmounted: false).executed)
+        }
+    }
+
+    @Test func wakeFrameDeadlines() {
+        let start = ContinuousClock.now
+        func at(_ ms: Int) -> ContinuousClock.Instant { start + .milliseconds(ms) }
+        func pipeline() -> WakeFrameDeadline {
+            var timing = WakeFrameDeadline(token: "current", started: start, end: at(3000), tick: 10)
+            timing.setBaseline(20)
+            return timing
+        }
+        var clock = pipeline()
+        let firstAccepted = clock.receive(token: "current", frame: 21, tick: 11, at: at(599))
+        #expect(firstAccepted)
+        let oldToken = clock.receive(token: "previous", frame: 99, tick: 12, at: at(700))
+        #expect(!oldToken)
+        let duplicate = clock.receive(token: "current", frame: 21, tick: 12, at: at(800))
+        #expect(!duplicate)
+        let oldTick = clock.receive(token: "current", frame: 22, tick: 11, at: at(900))
+        #expect(!oldTick)
+        #expect(clock.received == at(599))
+        let nextAccepted = clock.receive(token: "current", frame: 22, tick: 13, at: at(1198))
+        #expect(nextAccepted)
+        #expect(clock.expiry(at: at(1797)) == nil)
+        #expect(clock.expiry(at: at(1798)) == .missing)
+        let late = clock.receive(token: "current", frame: 23, tick: 14, at: at(1798))
+        #expect(!late)
+        let afterLate = clock.receive(token: "current", frame: 24, tick: 15, at: at(1799))
+        #expect(!afterLate)
+        #expect(clock.expiry(at: at(1799)) == .late)
+        #expect(clock.received == at(1198))
+
+        var first = pipeline()
+        #expect(first.expiry(at: at(600)) == .missing)
+        let firstLate = first.receive(token: "current", frame: 21, tick: 11, at: at(600))
+        #expect(!firstLate)
+        #expect(first.expiry(at: at(600)) == .late)
+        var malformed = pipeline()
+        let badPayload = malformed.receive(token: "current", frame: nil, tick: 11, at: at(80))
+        #expect(!badPayload)
+        let afterBadPayload = malformed.receive(token: "current", frame: 21, tick: 12, at: at(100))
+        #expect(!afterBadPayload)
+        #expect(malformed.expiry(at: at(101)) == .malformed)
+
+        var total = pipeline()
+        for (index, ms) in [500, 1000, 1500, 2000, 2500, 2999].enumerated() {
+            let accepted = total.receive(token: "current", frame: 21 + index, tick: 11 + index, at: at(ms))
+            #expect(accepted)
+        }
+        let atOverallDeadline = total.receive(token: "current", frame: 30, tick: 25, at: at(3000))
+        #expect(!atOverallDeadline)
+        #expect(total.expiry(at: at(3000)) == .late)
+
+        #expect(WakeFrameDeadline.provesWake(y: 152, expected: 152, scrolls: 4, before: 3, lastScrollY: 152,
+                                             webStable: false, displayComparisons: 3))
+        #expect(!WakeFrameDeadline.provesWake(y: 152, expected: 152, scrolls: 3, before: 3, lastScrollY: 152,
+                                              webStable: true, displayComparisons: 3))
+        #expect(!WakeFrameDeadline.provesWake(y: 152, expected: 152, scrolls: 4, before: 3, lastScrollY: 160,
+                                              webStable: true, displayComparisons: 3))
+    }
+
+    @Test func auditRequiresCompletedRejection() {
+        typealias Rejection = ScrollAuditRejection
+        let counts = [1, 1, 1, 1]
+        let writes = Rejection.witness(before: ["scroll": 0], after: ["scroll": 1], completeInput: true)
+        #expect(writes == .witnessWrite)
+        #expect(writes?.proves(stage: .click, cause: .bodyPointerDown, role: .witness, counts: counts) == true)
+        #expect(Rejection.witness(before: nil, after: ["scroll": 1], completeInput: true) == nil)
+        #expect(Rejection.witness(before: ["scroll": 1], after: ["scroll": 1], completeInput: true) == nil)
+        #expect(Rejection.witness(before: ["scroll": 0], after: ["scroll": 1], completeInput: false) == nil)
+        let hidden = Rejection.hidden(violated: true, completeInput: true)
+        #expect(hidden?.proves(stage: .click, cause: .trackUnproven, role: .hidden, counts: counts) == true)
+        #expect(Rejection.hidden(violated: false, completeInput: true) == nil)
+        #expect(Rejection.hidden(violated: true, completeInput: false) == nil)
+        #expect(Rejection.final(reviewed: false, verified: false, rolledBackRelease: false) == nil)
+        #expect(Rejection.final(reviewed: true, verified: true, rolledBackRelease: false) == nil)
+        let rejected = Rejection.final(reviewed: false, verified: true, rolledBackRelease: false)
+        #expect(rejected?.proves(stage: .click, cause: .trackUnproven, role: .sealed, counts: counts) == true)
+        #expect(rejected?.proves(stage: .wake, cause: .trackUnproven, role: .sealed, counts: counts) == false)
+        #expect(rejected?.proves(stage: .click, cause: .javascript, role: .sealed, counts: counts) == false)
+        #expect(rejected?.proves(stage: .click, cause: .timeout, role: .sealed, counts: counts) == false)
+        #expect(rejected?.proves(stage: .click, cause: .trackUnproven, role: .sealed, counts: [1, 0, 1, 1]) == false)
+        let rollback = Rejection.final(reviewed: false, verified: true, rolledBackRelease: true)
+        #expect(rollback?.proves(stage: .click, cause: .trackUnproven, role: .ordinary, counts: counts) == true)
+        #expect(rollback?.proves(stage: .click, cause: .trackUnproven, role: .option, counts: counts) == false)
     }
 
     private func makeClick() -> Click {

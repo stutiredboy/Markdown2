@@ -133,6 +133,83 @@ struct DirectTrackClick {
     }
 }
 
+/// Receipt times belong to the handler, while the wait only consumes samples on new display ticks.
+struct WakeFrameDeadline {
+    enum Problem: String { case late, missing, malformed }
+    let token: String
+    let started: ContinuousClock.Instant
+    let end: ContinuousClock.Instant
+    private(set) var frame: Int?
+    private(set) var received: ContinuousClock.Instant?
+    private(set) var problem: Problem?
+    private var tick: Int
+
+    init(token: String, started: ContinuousClock.Instant, end: ContinuousClock.Instant, tick: Int) {
+        self.token = token
+        self.started = started
+        self.end = end
+        self.tick = tick
+    }
+
+    mutating func setBaseline(_ frame: Int) { self.frame = frame }
+
+    mutating func receive(token: String, frame next: Int?, tick nextTick: Int, at time: ContinuousClock.Instant) -> Bool {
+        guard token == self.token, problem == nil else { return false }
+        guard time < min((received ?? started) + TrackSnapshotReplyPolicy.limit, end) else {
+            problem = .late
+            return false
+        }
+        guard let next else { problem = .malformed; return false }
+        guard let frame, next > frame, nextTick > tick else { return false }
+        received = time
+        self.frame = next
+        tick = nextTick
+        return true
+    }
+
+    func expiry(at time: ContinuousClock.Instant) -> Problem? {
+        if let problem { return problem }
+        if time >= (received ?? started) + TrackSnapshotReplyPolicy.limit { return .missing }
+        if time >= end, received == nil { return .missing }
+        return nil
+    }
+
+    static func provesWake(y: Double, expected: Double, scrolls: Int, before: Int, lastScrollY: Double?,
+                           webStable: Bool, displayComparisons: Int) -> Bool {
+        abs(y - expected) <= 1 && scrolls > before
+            && lastScrollY.map { abs($0 - expected) <= 1 } == true && (webStable || displayComparisons >= 3)
+    }
+}
+
+enum ScrollAuditRejection: String {
+    case witnessWrite, hiddenMovement, unreviewedInput, releaseRollback
+
+    static func witness(before: [String: Int]?, after: [String: Int]?, completeInput: Bool) -> Self? {
+        guard completeInput, let before, let after, before != after else { return nil }
+        return .witnessWrite
+    }
+
+    static func hidden(violated: Bool, completeInput: Bool) -> Self? {
+        violated && completeInput ? .hiddenMovement : nil
+    }
+
+    static func final(reviewed: Bool, verified: Bool, rolledBackRelease: Bool) -> Self? {
+        guard !reviewed, verified else { return nil }
+        return rolledBackRelease ? .releaseRollback : .unreviewedInput
+    }
+
+    func proves(stage: PreviewScrollTrackProbe.Stage, cause: PreviewScrollTrackProbe.Cause,
+                role: PreviewScrollTrackGroup.Role, counts: [Int]) -> Bool {
+        guard stage == .click, counts == [1, 1, 1, 1] else { return false }
+        switch self {
+        case .witnessWrite: return role == .witness && cause == .bodyPointerDown
+        case .hiddenMovement: return role == .hidden && (cause == .bodyPointerDown || cause == .trackUnproven)
+        case .unreviewedInput: return cause == .trackUnproven
+        case .releaseRollback: return role == .ordinary && cause == .trackUnproven
+        }
+    }
+}
+
 /// Delivers live snapshots from the main frame through a private test handler.
 @MainActor
 final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
@@ -143,11 +220,15 @@ final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
     private var reply: Result<String, Error>?
     private var requestNumber = 0
     private var directRequest = false
+    private var requestLabel: String?
+    private var evaluationError: String?
     private var lastRejection = "none"
     private(set) var receivedAt: ContinuousClock.Instant?
     private(set) var requestDetail = ""
     private var frameToken: String?
     private var frameReply: Result<String, Error>?
+    private var wakeFrames: WakeFrameDeadline?
+    private var wakeTick: (() -> Int)?
 
     init(web: WKWebView) { self.web = web }
 
@@ -155,6 +236,35 @@ final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
         let token = UUID().uuidString
         frameToken = token
         return token
+    }
+
+    func beginWakeFrames(start: ContinuousClock.Instant, end: ContinuousClock.Instant,
+                         tick: @escaping () -> Int) -> String {
+        let token = beginFrames()
+        frameReply = nil
+        wakeFrames = WakeFrameDeadline(token: token, started: start, end: end, tick: tick())
+        wakeTick = tick
+        return token
+    }
+
+    func wakeFrameProblem(at time: ContinuousClock.Instant) -> String? {
+        wakeFrames?.expiry(at: time)?.rawValue
+    }
+
+    var wakeDetail: String {
+        guard let frames = wakeFrames else { return "noFrameChannel" }
+        let elapsed = frames.started.duration(to: frames.received ?? .now)
+        return "channel=wakeFrames elapsed=\(elapsed) lastReceivedFrame=\(frames.frame.map(String.init) ?? "none") "
+            + "receivedFrame=\(frames.received != nil) startRequest={\(requestDetail)}"
+    }
+
+    private static func frameNumber(_ result: Result<String, Error>) -> Int? {
+        guard case .success(let payload) = result,
+              let envelope = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
+              let page = envelope["value"] as? [String: Any],
+              let geometry = page["geometry"] as? [Double], geometry.count == 6, geometry.allSatisfy(\.isFinite),
+              page["stable"] is Int, page["scrolls"] is Int, page["downs"] is Int else { return nil }
+        return page["frames"] as? Int
     }
 
     func takeFrame() -> Result<String, Error>? {
@@ -165,10 +275,12 @@ final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
     func endFrames() {
         frameToken = nil
         frameReply = nil
+        wakeFrames = nil
+        wakeTick = nil
     }
 
     func request(_ script: String, afterGeometryChange: Bool = false,
-                 before outerDeadline: ContinuousClock.Instant? = nil) -> Result<String, Error>? {
+                 before outerDeadline: ContinuousClock.Instant? = nil, diagnose label: String? = nil) -> Result<String, Error>? {
         guard let web, pending == nil else { return .failure(CocoaError(.coderInvalidValue)) }
         let token = UUID().uuidString
         let start = ContinuousClock.now
@@ -178,8 +290,10 @@ final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
             requestDetail = "notSent=deadline"
             return nil
         }
-        directRequest = outerDeadline != nil
-        if directRequest {
+        directRequest = outerDeadline != nil && label == nil
+        requestLabel = label
+        evaluationError = nil
+        if directRequest || label != nil {
             requestNumber += 1
             receivedAt = nil
             lastRejection = "none"
@@ -187,11 +301,15 @@ final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
         pending = (token, deadline)
         defer {
             let cancel = afterGeometryChange && reply == nil
-            if directRequest {
+            if directRequest || label != nil {
                 requestDetail = "request=\(requestNumber) elapsed=\(start.duration(to: receivedAt ?? .now)) "
                     + "received=\(receivedAt != nil) lastRejected=\(lastRejection)"
+                if let label {
+                    requestDetail += " channel=request step=\(label) evaluationError=\(evaluationError ?? "none")"
+                }
             }
             directRequest = false
+            requestLabel = nil
             pending = nil
             reply = nil
             if cancel {
@@ -208,12 +326,21 @@ final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
                 deliver(payload);
             }
             """
-        web.evaluateJavaScript("""
+        let source = """
             (() => {
                 \(send)
                 \(afterGeometryChange ? Self.snapshotAfterGeometryChange(token: token) : "sample();")
             })();
-            """, completionHandler: nil)
+            """
+        if label != nil {
+            web.evaluateJavaScript(source) { [weak self] _, error in
+                guard let self, self.pending?.token == token, self.reply == nil, let error else { return }
+                let underlying = error as NSError
+                self.evaluationError = "\(underlying.domain)/\(underlying.code)"
+            }
+        } else {
+            web.evaluateJavaScript(source, completionHandler: nil)
+        }
         while reply == nil, ContinuousClock.now < deadline {
             _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
         }
@@ -258,20 +385,34 @@ final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
         guard TrackSnapshotReplyPolicy.matchesSource(web: web != nil && message.webView === web,
                 mainFrame: message.frameInfo.isMainFrame, pageWorld: message.world == .page, name: message.name == Self.name),
               let body = message.body as? [String: Any], let token = body["token"] as? String else {
-            if directRequest { lastRejection = "wrongSourceOrEnvelope" }
+            if directRequest || requestLabel != nil { lastRejection = "wrongSourceOrEnvelope" }
             return
         }
         if token == frameToken {
             if case .failure? = frameReply { return }
-            frameReply = (body["payload"] as? String).map(Result.success) ?? .failure(CocoaError(.coderInvalidValue))
+            let payload: Result<String, Error> = (body["payload"] as? String).map(Result.success)
+                ?? .failure(CocoaError(.coderInvalidValue))
+            if let wakeTick {
+                guard wakeFrames?.receive(token: token, frame: Self.frameNumber(payload), tick: wakeTick(), at: received) == true,
+                      frameReply == nil else { return }
+            }
+            frameReply = payload
         } else if let pending {
             if let rejection = TrackSnapshotReplyPolicy.rejection(token: token, expected: pending.token,
                     received: received, deadline: pending.deadline, alreadyReceived: reply != nil) {
-                if directRequest { lastRejection = rejection }
+                if directRequest || requestLabel != nil { lastRejection = rejection }
                 return
             }
-            if directRequest { receivedAt = received }
-            reply = TrackSnapshotReplyPolicy.payload(body["payload"], requireNonempty: directRequest)
+            if directRequest || requestLabel != nil { receivedAt = received }
+            let payload = TrackSnapshotReplyPolicy.payload(body["payload"], requireNonempty: directRequest || requestLabel != nil)
+            if requestLabel == "wakeStart" {
+                guard let frame = Self.frameNumber(payload) else {
+                    reply = .failure(CocoaError(.coderInvalidValue))
+                    return
+                }
+                wakeFrames?.setBaseline(frame)
+            }
+            reply = payload
         }
     }
 }
@@ -293,6 +434,7 @@ final class PreviewScrollTrackProbe {
         let stage: Stage
         let cause: Cause
         let description: String
+        var auditRejection: ScrollAuditRejection? = nil
     }
 
     enum Clock: String { case web, display, nativeScroller }
@@ -432,6 +574,18 @@ final class PreviewScrollTrackProbe {
     private var window: NSWindow { host.window }
     private let display: DisplayTicks = DisplayTicks()
     private lazy var snapshotReplies = PreviewTrackSnapshotReplies(web: web)
+    private var snapshotsPrebound = false
+
+    func withPreboundSnapshots<T>(_ body: () throws -> T) rethrows -> T {
+        let messages = web.configuration.userContentController
+        messages.add(snapshotReplies, contentWorld: .page, name: PreviewTrackSnapshotReplies.name)
+        snapshotsPrebound = true
+        defer {
+            snapshotsPrebound = false
+            messages.removeScriptMessageHandler(forName: PreviewTrackSnapshotReplies.name, contentWorld: .page)
+        }
+        return try body()
+    }
     private let pageToken = UUID().uuidString
     private var pageURL: URL?
     private var screenNumber: NSNumber?
@@ -511,10 +665,9 @@ final class PreviewScrollTrackProbe {
             }
             if trial.role == .hidden {
                 if trial.observingFault && trial.input == .stopped {
-                    let messages = web.configuration.userContentController
-                    messages.add(snapshotReplies, contentWorld: .page, name: PreviewTrackSnapshotReplies.name)
-                    defer { messages.removeScriptMessageHandler(forName: PreviewTrackSnapshotReplies.name, contentWorld: .page) }
-                    let reply = snapshotReplies.request("return JSON.stringify(\(Self.hideTrackScript));")
+                    guard snapshotsPrebound else { throw fail(.initial, .javascript) }
+                    let reply = snapshotReplies.request("return JSON.stringify(\(Self.hideTrackScript));", diagnose: "hideTrack")
+                    sampleDetails = "hideTrack={\(snapshotReplies.requestDetail)}"
                     let value = try requireEvaluation(reply.map { $0.map { $0 as Any? } }, at: .initial, step: "hideTrack")
                     guard web.window === window, window.windowNumber == windowNumber, web.url == pageURL, !web.isLoading else {
                         throw fail(.initial, .pageChanged)
@@ -540,8 +693,14 @@ final class PreviewScrollTrackProbe {
             throw fail(.initial, .javascript)
         }
         let messages = web.configuration.userContentController
-        messages.add(snapshotReplies, contentWorld: .page, name: PreviewTrackSnapshotReplies.name)
-        defer { messages.removeScriptMessageHandler(forName: PreviewTrackSnapshotReplies.name, contentWorld: .page) }
+        if !snapshotsPrebound {
+            messages.add(snapshotReplies, contentWorld: .page, name: PreviewTrackSnapshotReplies.name)
+        }
+        defer {
+            if !snapshotsPrebound {
+                messages.removeScriptMessageHandler(forName: PreviewTrackSnapshotReplies.name, contentWorld: .page)
+            }
+        }
         let link = screen.displayLink(target: display, selector: #selector(DisplayTicks.tick(_:)))
         link.add(to: .main, forMode: .common)
         defer { link.invalidate() }
@@ -551,16 +710,8 @@ final class PreviewScrollTrackProbe {
         let usesFrames = trial?.input.markdown != nil
         try positionInitially(from: start, past: target, reposition: reposition, usesFrames: usesFrames)
 
-        let beforeWake = try startPhase(.wake)
-        _ = try evaluate("scrollBy(0,-8); true", at: .wake)
         let expected = max(0, start - 8)
-        var wakeStability = DisplayStability()
-        let awake = try wait(.wake) { sample in
-            wakeStability.observe(sample)
-            return abs(sample.geometry.y - expected) <= 1 && sample.scrolls > beforeWake.scrolls
-                && sample.lastScrollY.map { abs($0 - expected) <= 1 } == true
-                && ((sample.frameGeometry == sample.geometry.dom && sample.stable >= 3) || wakeStability.comparisons >= 3)
-        }
+        let awake = try wake(at: expected, usesFrames: trial?.input == .halfScreen)
         let hover = try waitForHover(initial: awake.geometry, expected: expected, input: trial?.input)
 
         if let trial, let inventory {
@@ -880,6 +1031,12 @@ final class PreviewScrollTrackProbe {
         fresh.hit.mouseUp(with: up)
         clickObservation = "phase=dispatched clock=\(hover.clock.rawValue) routeMatches=true"
 
+        func verifiesRelease(_ sample: Sample, proof: [String: Any], events: [Int]) -> Bool {
+            presses == 1 && releases == 1 && sample.downs == before.downs + 1
+                && events.prefix(4).elementsEqual([1, 1, 1, 1])
+                && proof["layout"] as? String == layout && matchesCoordinates(proof)
+        }
+        var rolledBackRelease = false
         var lastTick = pressTick
         var samples = 0
         var stable = DisplayStability()
@@ -906,7 +1063,10 @@ final class PreviewScrollTrackProbe {
                 if let cause = Self.witnessFailure(before: baseline["writes"] as? [String: Int],
                                                    after: proof["writes"] as? [String: Int]) {
                     self.clickObservation += " witness=\(cause.rawValue)"
-                    throw self.fail(.click, cause)
+                    let proofPoint = trial.observingFault ? ScrollAuditRejection.witness(
+                        before: baseline["writes"] as? [String: Int], after: proof["writes"] as? [String: Int],
+                        completeInput: verifiesRelease(sample, proof: proof, events: events) && (0...1).contains(events[4])) : nil
+                    throw self.fail(.click, cause, audit: proofPoint)
                 }
             }
             if sample.display > lastTick { samples += 1; lastTick = sample.display }
@@ -914,7 +1074,9 @@ final class PreviewScrollTrackProbe {
                 self.clickObservation += " phase=hidden samples=\(samples) geometryMatches=\(sample.geometry == before.geometry) "
                     + "scrollDelta=\(sample.scrolls - before.scrolls) scroll=\(events[5]) scrollEnd=\(events[6])"
                 guard sample.geometry == before.geometry, sample.scrolls == before.scrolls, events[5] == 0, events[6] == 0 else {
-                    throw self.fail(.click, sample.downs > before.downs ? .bodyPointerDown : .trackUnproven)
+                    let proofPoint = trial.observingFault ? ScrollAuditRejection.hidden(violated: true,
+                        completeInput: verifiesRelease(sample, proof: proof, events: events) && events[4] == 1) : nil
+                    throw self.fail(.click, sample.downs > before.downs ? .bodyPointerDown : .trackUnproven, audit: proofPoint)
                 }
                 return samples >= 32
             }
@@ -930,6 +1092,7 @@ final class PreviewScrollTrackProbe {
                 crossedOnRelease: releaseY.map { $0.isFinite && $0 > target } == true
             ), events.prefix(5).elementsEqual([1, 1, 1, 1, 0]), sample.downs == before.downs + 1,
                proof["layout"] as? String == layout, matchesCoordinates(proof) {
+                rolledBackRelease = true
                 self.clickObservation += " unreviewedReleaseCrossedTarget=true"
                 // Take this verified release to the normal final audit. Its
                 // unreviewed input still prevents it from passing that audit.
@@ -944,13 +1107,18 @@ final class PreviewScrollTrackProbe {
               matchesCoordinates(proof) else { throw fail(.click, .trackUnproven) }
         let reviewedAfter = try reviewInput(trial, stage: .click)
         let final = try read(.click, expression: "window.__md2TrackProbe.snapshot()")
-        guard inventory.reviewed, reviewedAfter == inventory, final.geometry == after.geometry,
-              final.scrolls == after.scrolls, final.downs == after.downs,
-              final.proof?["events"] as? [Int] == events,
-              final.proof?["layout"] as? String == layout,
-              final.proof?["track"] as? String == track,
-              final.proof?["writes"] as? [String: Int] == proof["writes"] as? [String: Int]
-        else { throw fail(.click, .trackUnproven) }
+        let finalMatches = reviewedAfter == inventory && final.geometry == after.geometry
+            && final.scrolls == after.scrolls && final.downs == after.downs
+            && final.proof?["events"] as? [Int] == events
+            && final.proof?["layout"] as? String == layout
+            && final.proof?["track"] as? String == track
+            && final.proof?["writes"] as? [String: Int] == proof["writes"] as? [String: Int]
+        guard inventory.reviewed, finalMatches else {
+            let proofPoint = trial.observingFault ? ScrollAuditRejection.final(reviewed: inventory.reviewed,
+                verified: finalMatches && (final.proof?["invalid"] as? Int == 0)
+                    && (final.proof.map(matchesCoordinates) == true), rolledBackRelease: rolledBackRelease) : nil
+            throw fail(.click, .trackUnproven, audit: proofPoint)
+        }
         guard let screenNumber, let token = UUID(uuidString: pageToken), let interaction else {
             throw fail(.click, .pageChanged)
         }
@@ -972,6 +1140,42 @@ final class PreviewScrollTrackProbe {
 
     private func startPhase(_ stage: Stage) throws -> Sample {
         try read(stage, expression: "window.__md2TrackProbe?.start()", step: "phaseStart")
+    }
+
+    private func wake(at expected: Double, usesFrames: Bool) throws -> Sample {
+        var stability = DisplayStability()
+        func provesWake(_ sample: Sample, before: Sample) -> Bool {
+            stability.observe(sample)
+            return WakeFrameDeadline.provesWake(y: sample.geometry.y, expected: expected, scrolls: sample.scrolls,
+                before: before.scrolls, lastScrollY: sample.lastScrollY,
+                webStable: sample.frameGeometry == sample.geometry.dom && sample.stable >= 3,
+                displayComparisons: stability.comparisons)
+        }
+
+        guard usesFrames else {
+            let before = try startPhase(.wake)
+            _ = try evaluate("scrollBy(0,-8); true", at: .wake)
+            return try wait(.wake) { provesWake($0, before: before) }
+        }
+        let bounds = web.bounds
+        let start = ContinuousClock.now
+        let deadline = start + .seconds(3)
+        let token = snapshotReplies.beginWakeFrames(start: start, end: deadline) { [display] in display.count }
+        defer {
+            snapshotReplies.endFrames()
+            web.evaluateJavaScript("window.__md2TrackProbe?.stopFrames('\(token)')", completionHandler: nil)
+        }
+        let before = try read(.wake, expression: """
+            (() => {
+                const before = window.__md2TrackProbe.start('\(token)');
+                scrollBy(0,-8);
+                return before;
+            })()
+            """, step: "wakeStart", before: deadline)
+        guard before.geometry.bounds == bounds else { throw fail(.wake, .hitChanged) }
+        return try wait(.wake, frameBounds: bounds, afterWebFrame: before.frames, wakeDeadline: deadline) {
+            provesWake($0, before: before)
+        }
     }
 
     private func positionInitially(from start: Double, past target: Double, reposition: Bool,
@@ -1005,7 +1209,7 @@ final class PreviewScrollTrackProbe {
     }
 
     private func wait(_ stage: Stage, frameBounds: CGRect? = nil, afterWebFrame: Int? = nil,
-                      firstSnapshotAfterGeometryChange: Bool = false,
+                      firstSnapshotAfterGeometryChange: Bool = false, wakeDeadline: ContinuousClock.Instant? = nil,
                       until isReady: (Sample) throws -> Bool) throws -> Sample {
         var last: Sample?
         var error: Error?
@@ -1014,7 +1218,19 @@ final class PreviewScrollTrackProbe {
         var lastWebFrame = afterWebFrame
         var awaitGeometryChange = firstSnapshotAfterGeometryChange
         host.spin(until: {
-            if frameBounds != nil, ContinuousClock.now >= frameDeadline {
+            if let wakeDeadline {
+                let now = ContinuousClock.now
+                if let problem = snapshotReplies.wakeFrameProblem(at: now) {
+                    sampleDetails = "\(snapshotReplies.wakeDetail) failure=\(problem) lastValid={\(sampleDetails)}"
+                    error = fail(stage, .javascript)
+                    return true
+                }
+                if now >= wakeDeadline {
+                    sampleDetails = "\(snapshotReplies.wakeDetail) lastValid={\(sampleDetails)}"
+                    error = fail(stage, .timeout)
+                    return true
+                }
+            } else if frameBounds != nil, ContinuousClock.now >= frameDeadline {
                 do { _ = try requireEvaluation(nil, at: stage, step: "snapshot") }
                 catch let failure { error = failure }
                 return true
@@ -1027,6 +1243,11 @@ final class PreviewScrollTrackProbe {
                 let sample: Sample
                 if let frameBounds {
                     if observingTrial { host.deliverTrackWindowEvents() }
+                    if wakeDeadline != nil, let problem = snapshotReplies.wakeFrameProblem(at: .now) {
+                        sampleDetails = "\(snapshotReplies.wakeDetail) failure=\(problem) lastValid={\(sampleDetails)}"
+                        throw fail(stage, .javascript)
+                    }
+                    if let wakeDeadline, ContinuousClock.now >= wakeDeadline { throw fail(stage, .timeout) }
                     guard let frame = snapshotReplies.takeFrame() else { return false }
                     let response = try requireEvaluation(frame.map { $0 as Any? }, at: stage, step: "snapshot")
                     sample = try decodeSample(response, at: stage, tick: sampledTick, bounds: frameBounds)
@@ -1063,11 +1284,15 @@ final class PreviewScrollTrackProbe {
             const value = \(expression);
             return JSON.stringify({value, type:typeof window.__md2TrackProbe});
             """
-        if step == "snapshot" {
-            let result = snapshotReplies.request(envelopeScript, afterGeometryChange: afterGeometryChange, before: deadline)
+        if step == "snapshot" || step == "wakeStart" {
+            let result = snapshotReplies.request(envelopeScript, afterGeometryChange: afterGeometryChange, before: deadline,
+                                                 diagnose: step == "wakeStart" ? step : nil)
                 .map { $0.map { $0 as Any? } }
             if button, TrackSnapshotReplyPolicy.failureCause(result) != nil {
                 sampleDetails += " failedRequest={\(snapshotReplies.requestDetail)}"
+            }
+            if step == "wakeStart", TrackSnapshotReplyPolicy.failureCause(result) != nil {
+                sampleDetails = "failedRequest={\(snapshotReplies.requestDetail)} lastValid={\(sampleDetails)}"
             }
             response = try requireEvaluation(result, at: stage, step: step)
         } else {
@@ -1187,12 +1412,13 @@ final class PreviewScrollTrackProbe {
         }
     }
 
-    private func fail(_ stage: Stage, _ cause: Cause) -> Failure {
+    private func fail(_ stage: Stage, _ cause: Cause, audit: ScrollAuditRejection? = nil) -> Failure {
         Failure(stage: stage, cause: cause,
                 description: "stage=\(stage) cause=\(cause.rawValue) input=\(trialInput?.rawValue ?? "direct") "
                     + "role=\(trialRole?.rawValue ?? "none") loading=\(web.isLoading) hit=\(lastHit) "
                     + "presses=\(presses) releases=\(releases) inventory={\(inventoryObservation)} "
-                    + "hover={\(hoverObservation)} click={\(clickObservation)} sample={\(sampleDetails)}")
+                    + "hover={\(hoverObservation)} click={\(clickObservation)} sample={\(sampleDetails)}",
+                auditRejection: audit)
     }
 
     // Passive telemetry is separate from the original window listener and

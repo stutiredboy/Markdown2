@@ -187,25 +187,59 @@ final class PreviewFootnoteGUITests: XCTestCase {
     @MainActor
     func testNearBottomAppearsAboveLinkAndScrollDismissesIt() throws {
         let h = InteractionTestWindow()
-        defer { h.close() }
-        let filler = String(repeating: "Paragraph.\n\n", count: 14)
-        let web = try mount(filler + "Reference[^x]\n\n" + filler + "[^x]: Cost $x^2$ today", h)
-        let observation = try BottomFootnoteObserver(web: web, window: h.window)
-        defer { observation.stop() }
         let clock = ContinuousClock()
-        let ready = clock.now + .seconds(5)
-        try observation.install(by: ready)
-        _ = try observation.wait(for: .ready, by: ready)
-        let point = try observation.read("arm", by: ready)
-        try observation.require(point, for: .armed)
-        let show = clock.now + .seconds(5)
-        try h.moveMouse(to: NSPoint(x: point.x, y: point.y), in: web)
-        let shown = try observation.wait(for: .shown, by: show)
-        let dismiss = clock.now + .seconds(5)
-        try observation.require(observation.read("dismiss", by: dismiss), for: .dismissing)
-        let closed = try observation.wait(for: .closed, by: dismiss)
-        print("MD2_FOOTNOTE_BOTTOM moves=1 at=(\(point.x),\(point.y)) enter=\(shown.enter) attach=\(shown.attach) "
-              + "dismissScroll=\(closed.scrollAfterDismissal) detach=\(closed.detach)")
+        let started = clock.now
+        var sequence = 0
+        var phase = "mount"
+        var moves = 0
+        var observation: BottomFootnoteObserver?
+        func log(_ kind: String, _ detail: String) {
+            sequence += 1
+            let line = "\(kind) seq=\(sequence) phase=\(phase) elapsed=\(started.duration(to: clock.now)) moves=\(moves) \(detail)\n"
+            FileHandle.standardError.write(Data(line.utf8))
+        }
+        defer {
+            log("MD2_FOOTNOTE_CLEANUP", "stopWillSend=\(observation != nil)")
+            observation?.stop()
+            log("MD2_FOOTNOTE_CLEANUP", "stopSent=\(observation != nil) orderOutAndDrain=begin")
+            h.close(retainMountedPreview: true)
+            log("MD2_FOOTNOTE_CLEANUP", "orderOutAndDrain=end")
+        }
+
+        do {
+            let filler = String(repeating: "Paragraph.\n\n", count: 14)
+            let web = try mount(filler + "Reference[^x]\n\n" + filler + "[^x]: Cost $x^2$ today", h)
+            phase = "install"
+            let observer = try BottomFootnoteObserver(web: web, window: h.window)
+            observation = observer
+            let ready = clock.now + .seconds(5)
+            try observer.install(by: ready)
+            phase = "ready"
+            _ = try observer.wait(for: .ready, by: ready)
+            phase = "arm"
+            let point = try observer.read("arm", by: ready)
+            try observer.require(point, for: .armed)
+            phase = "move"
+            let show = clock.now + .seconds(5)
+            try h.moveMouse(to: NSPoint(x: point.x, y: point.y), in: web)
+            moves += 1
+            phase = "shown"
+            let shown = try observer.wait(for: .shown, by: show)
+            phase = "dismiss"
+            let dismiss = clock.now + .seconds(5)
+            try observer.require(observer.read("dismiss", by: dismiss), for: .dismissing)
+            phase = "closed"
+            let closed = try observer.wait(for: .closed, by: dismiss)
+            log("MD2_FOOTNOTE_BOTTOM", "at=(\(point.x),\(point.y)) enter=\(shown.enter) attach=\(shown.attach) "
+                + "dismissScroll=\(closed.scrollAfterDismissal) detach=\(closed.detach)")
+        } catch {
+            let web = h.descendants(WKWebView.self).first
+            let detail = "type=\(type(of: error)) error=\(error) visible=\(h.window.isVisible) "
+                + "sameWindow=\(web?.window === h.window) loading=\(web?.isLoading.description ?? "noWebView") "
+                + "lastValid={\(observation?.last?.diagnostic ?? "none")}"
+            log("MD2_FOOTNOTE_FIRST", detail)
+            XCTFail("Bottom footnote \(phase) failed. \(detail)")
+        }
     }
 
     @MainActor
@@ -344,7 +378,7 @@ private final class BottomFootnoteObserver {
     private let coordinator: MarkdownPreviewView.Coordinator
     private let navigation: WKNavigation
     private let page: URL?
-    private var last: BottomFootnoteEvidence?
+    private(set) var last: BottomFootnoteEvidence?
     private var active = true
 
     init(web: WKWebView, window: NSWindow) throws {
@@ -370,6 +404,7 @@ private final class BottomFootnoteObserver {
         while ContinuousClock.now < deadline {
             let sample = try read("snapshot", step: stage.rawValue, by: deadline)
             if try accepted(sample, for: stage) { return sample }
+            InteractionTestWindow.deliverWindowEvents()
         }
         let reason = stage == .shown && last?.validEnter == true
             ? "deadline without attachment after mouseover"
@@ -401,18 +436,31 @@ private final class BottomFootnoteObserver {
 
     private func evaluate(_ script: String, step: String, by deadline: ContinuousClock.Instant) throws -> Any? {
         guard ContinuousClock.now < deadline else { throw failure("deadline before \(step)") }
-        var result: Result<Any, Error>?
+        var result: (Result<Any, Error>, ContinuousClock.Instant)?
         web.evaluateJavaScript(script, in: nil, in: .defaultClient) { [weak self] reply in
-            guard self?.active == true, ContinuousClock.now < deadline else { return }
-            result = reply
+            guard self?.active == true else { return }
+            result = (reply, .now)
         }
         while result == nil, ContinuousClock.now < deadline {
+            InteractionTestWindow.deliverWindowEvents()
             _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
         }
-        guard web.window === window, window.isVisible, web.url == page, !web.isLoading, coordinator.isLoaded,
-              coordinator.documentLoader.currentNavigation === navigation else { throw failure("page changed at \(step)") }
-        guard case .success(let value) = result else { throw failure("no valid JavaScript result at \(step)") }
-        return value
+        guard web.window === window, window.isVisible else { throw failure("window changed at \(step)") }
+        guard web.url == page, !web.isLoading, coordinator.isLoaded, web.navigationDelegate === coordinator else {
+            throw failure("page or readiness changed at \(step)")
+        }
+        guard coordinator.documentLoader.currentNavigation === navigation else {
+            throw failure("navigation changed at \(step)")
+        }
+        guard let (reply, received) = result else { throw failure("no JavaScript reply at \(step)") }
+        guard received < deadline else { throw failure("JavaScript reply past deadline at \(step)") }
+        switch reply {
+        case .success(let value): return value
+        case .failure(let error):
+            let underlying = error as NSError
+            throw failure("JavaScript error at \(step) \(underlying.domain)/\(underlying.code) "
+                          + String(underlying.localizedDescription.prefix(160)))
+        }
     }
 
     private func failure(_ reason: String) -> Failure {
@@ -430,7 +478,7 @@ private final class BottomFootnoteObserver {
             const listen = (type, action) => window.addEventListener(type, action,
                 {capture:true, passive:true, signal:listeners.signal});
             let seq = 0, raf = 0, preY = 0, preScroll = 0, scrolls = 0, lastY = scrollY;
-            let previous, stable, arm = 0, point, enters = 0, enter = 0, enteredAt, validEnter = false, focusEnters = 0;
+            let frameCount = 0, katexWidth = 0, beforeStable, previous, stable, arm = 0, point, enters = 0, enter = 0, enteredAt, validEnter = false, focusEnters = 0;
             let cancel = null, attach = 0, detach = 0, attaches = 0, original;
             let dismissal = 0, dismissY = 0, scrollAfterDismissal = 0;
             const events = [];
@@ -451,7 +499,9 @@ private final class BottomFootnoteObserver {
             function frame() {
                 raf = 0;
                 if (!samePage() || arm) return;
-                if (!preScroll && document.querySelector('section.footnotes .katex')?.getBoundingClientRect().width > 0) {
+                ++frameCount;
+                if (!preScroll) katexWidth = document.querySelector('section.footnotes .katex')?.getBoundingClientRect().width ?? 0;
+                if (!preScroll && katexWidth > 0) {
                     preY = scrollY;
                     preScroll = record('preScroll', preY);
                     scrollBy(0, rect().bottom - innerHeight + 15);
@@ -459,6 +509,7 @@ private final class BottomFootnoteObserver {
                 if (scrolls && lastY > preY) {
                     const next = position();
                     if (equal(previous, next)) {
+                        beforeStable = previous;
                         stable = next;
                         record('stable', ...next);
                         return;
@@ -532,7 +583,9 @@ private final class BottomFootnoteObserver {
                 const linked = ref.hasAttribute('aria-describedby');
                 const t = original?.getBoundingClientRect();
                 const elapsed = enteredAt == null ? null : Math.round(performance.now() - enteredAt);
-                const diagnostic = JSON.stringify({preY, lastY, scrolls, enters, validEnter, cancel, attach, detach,
+                const diagnostic = JSON.stringify({samePage: samePage(), frameCount, katexWidth,
+                    katexPresent: !!document.querySelector('section.footnotes .katex'), preY, lastY, scrolls,
+                    previous, beforeStable, stable, enters, validEnter, cancel, attach, detach,
                     hit, focused: document.activeElement === ref, collapsed: getSelection().isCollapsed,
                     find: !!document.querySelector('.md2-find-outline'), elapsed, events});
                 return JSON.stringify({samePage: samePage(), stable: !!equal(stable,position()),

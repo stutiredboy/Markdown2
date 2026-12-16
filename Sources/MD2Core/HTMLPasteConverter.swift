@@ -26,11 +26,11 @@ enum HTMLPasteConverter {
         var stack = [Frame(name: "root", attributes: [:])]
         var index = 0
         while index < bytes.count {
-            try budget.check(depth: stack.count - 1, token: true)
+            try budget.check(depth: stack.count - 1, token: true, stage: "htmlParse")
             if bytes[index] != 60 {
                 let start = index
                 while index < bytes.count, bytes[index] != 60 {
-                    if index % 1024 == 0 { try budget.check() }
+                    if index % 1024 == 0 { try budget.check(stage: "htmlParse") }
                     index += 1
                 }
                 let value = String(decoding: bytes[start..<index], as: UTF8.self)
@@ -45,7 +45,7 @@ enum HTMLPasteConverter {
                 index += 4
                 var found = false
                 while index + 2 < bytes.count {
-                    if index % 1024 == 0 { try budget.check() }
+                    if index % 1024 == 0 { try budget.check(stage: "htmlParse") }
                     if bytes[index] == 45, bytes[index + 1] == 45, bytes[index + 2] == 62 { index += 3; found = true; break }
                     index += 1
                 }
@@ -56,7 +56,7 @@ enum HTMLPasteConverter {
             index += 1
             var quote: UInt8?
             while index < bytes.count {
-                if index % 1024 == 0 { try budget.check() }
+                if index % 1024 == 0 { try budget.check(stage: "htmlParse") }
                 let byte = bytes[index]
                 if let active = quote { if byte == active { quote = nil } }
                 else if byte == 34 || byte == 39 { quote = byte }
@@ -95,13 +95,13 @@ enum HTMLPasteConverter {
                 } else {
                     guard !tag.selfClosing else { throw MarkdownPaste.Failure.malformed }
                     stack.append(Frame(name: tag.name, attributes: tag.attributes))
-                    try budget.check(depth: stack.count - 1)
+                    try budget.check(depth: stack.count - 1, stage: "htmlParse")
                 }
             }
         }
         guard stack.count == 1 else { throw MarkdownPaste.Failure.malformed }
         let result = try render(stack[0].children, budget: budget).trimmingCharacters(in: .whitespacesAndNewlines)
-        try budget.output(result)
+        try budget.output(result, stage: "htmlOutput")
         return result
     }
 
@@ -196,9 +196,14 @@ enum HTMLPasteConverter {
     private static func collapse(_ value: String) -> String {
         var result = "", inSpace = false
         for scalar in value.unicodeScalars {
-            if [9, 10, 12, 13, 32].contains(scalar.value) {
-                if !inSpace { result += " " }; inSpace = true
-            } else { result.unicodeScalars.append(scalar); inSpace = false }
+            switch scalar.value {
+            case 9, 10, 12, 13, 32:
+                if !inSpace { result += " " }
+                inSpace = true
+            default:
+                result.unicodeScalars.append(scalar)
+                inSpace = false
+            }
         }
         return result
     }
@@ -225,21 +230,32 @@ enum HTMLPasteConverter {
         init(budget: PasteBudget) throws {
             self.budget = budget
             let limits = budget.limits
-            guard limits.outputBytes >= 0, limits.richBytes >= 0, limits.tokens >= 0 else { throw MarkdownPaste.Failure.limit }
+            guard limits.outputBytes >= 0 else {
+                throw budget.limit(.invalidBudget, stage: "htmlOutputCap", actual: limits.outputBytes, cap: 0)
+            }
+            guard limits.richBytes >= 0 else {
+                throw budget.limit(.invalidBudget, stage: "htmlRichCap", actual: limits.richBytes, cap: 0)
+            }
+            guard limits.tokens >= 0 else {
+                throw budget.limit(.invalidBudget, stage: "htmlTokenCap", actual: limits.tokens, cap: 0)
+            }
             // Copied boundary whitespace is bounded by raw input; each parsed
             // block adds at most four boundary LFs. Final output stays capped.
             let (generated, overflow) = limits.tokens.multipliedReportingOverflow(by: 4)
             let (allowance, addedOverflow) = limits.richBytes.addingReportingOverflow(generated)
-            guard !overflow, !addedOverflow else { throw MarkdownPaste.Failure.limit }
+            guard !overflow, !addedOverflow else { throw budget.limit(.overflow, stage: "htmlBoundaryAllowance") }
             boundaryAllowance = allowance
         }
 
         func append(_ fragment: String) throws {
-            try budget.check()
+            try budget.check(stage: "htmlRender")
             let addedBytes = fragment.utf8.count
             let (total, overflow) = bytes.addingReportingOverflow(addedBytes)
-            guard !overflow,
-                  total <= budget.limits.outputBytes || total - budget.limits.outputBytes <= boundaryAllowance else { throw MarkdownPaste.Failure.limit }
+            guard !overflow else { throw budget.limit(.overflow, stage: "htmlBuffer") }
+            guard total <= budget.limits.outputBytes || total - budget.limits.outputBytes <= boundaryAllowance else {
+                throw budget.limit(.scratch, stage: "htmlBuffer", actual: total - budget.limits.outputBytes,
+                                   cap: boundaryAllowance)
+            }
             let whitespace = CharacterSet.whitespacesAndNewlines
             // Scan only the new fragment's edges, never the accumulated output.
             // Pending trailing whitespace becomes interior when content arrives.
@@ -250,7 +266,10 @@ enum HTMLPasteConverter {
                 hasContent = true
             } else if hasContent { trailingBytes += addedBytes }
             else { leadingBytes += addedBytes }
-            guard total - leadingBytes - trailingBytes <= budget.limits.outputBytes else { throw MarkdownPaste.Failure.limit }
+            let effectiveBytes = total - leadingBytes - trailingBytes
+            guard effectiveBytes <= budget.limits.outputBytes else {
+                throw budget.limit(.effectiveBytes, stage: "htmlBuffer", actual: effectiveBytes, cap: budget.limits.outputBytes)
+            }
             bytes = total
             text += fragment
         }
@@ -260,7 +279,7 @@ enum HTMLPasteConverter {
     private static func render(_ nodes: [Node], budget: PasteBudget, bold: Bool = false, italic: Bool = false) throws -> String {
         let output = try RenderBuffer(budget: budget)
         for node in nodes {
-            try budget.check()
+            try budget.check(stage: "htmlRender")
             switch node {
             case .text(let value): try output.append(PasteLiteral.escape(collapse(value)))
             case .element(let name, let attributes, let children):

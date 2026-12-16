@@ -47,9 +47,13 @@ public enum MarkdownPaste {
     }
 
     public static func convert(_ kind: Kind, payload: Payload, limits: Limits = .init()) -> Result<Output, Failure> {
-        let budget = PasteBudget(limits)
+        convert(kind, payload: payload, budget: PasteBudget(limits))
+    }
+
+    static func convert(_ kind: Kind, payload: Payload, budget: PasteBudget) -> Result<Output, Failure> {
+        let limits = budget.limits
         do {
-            try budget.check()
+            try budget.check(stage: "start")
             switch kind {
             case .plainText:
                 return .success(Output(text: try plain(payload, limits), isBlock: false, fallbackReason: nil, limits: limits))
@@ -58,14 +62,18 @@ public enum MarkdownPaste {
                 try budget.output(text)
                 return .success(Output(text: text, isBlock: true, fallbackReason: nil, limits: limits, table: true))
             case .markdown:
-                if let plain = payload.plainText, plain.utf8.count > limits.plainBytes { throw Failure.limit }
+                if let plain = payload.plainText, plain.utf8.count > limits.plainBytes {
+                    throw budget.limit(.plain, stage: "input", actual: plain.utf8.count, cap: limits.plainBytes)
+                }
                 guard payload.html != nil || payload.rtf != nil else {
                     return .success(Output(text: try plain(payload, limits), isBlock: false, fallbackReason: nil, limits: limits))
                 }
                 do {
                     let text: String
                     if let data = payload.html {
-                        guard data.count <= limits.richBytes else { throw Failure.limit }
+                        guard data.count <= limits.richBytes else {
+                            throw budget.limit(.rawHTML, stage: "input", actual: data.count, cap: limits.richBytes)
+                        }
                         guard let html = String(data: data, encoding: .utf8) else { throw Failure.unsupported }
                         text = try HTMLPasteConverter.convert(html, budget: budget)
                     } else if let data = payload.rtf {
@@ -157,21 +165,55 @@ public enum MarkdownPaste {
 /// Each parser consumes at most the captured input size and checks this shared
 /// deadline between tokens/rows and inside long byte scans.
 final class PasteBudget {
+    enum Reason: String {
+        case plain, rawHTML, deadline, depth, tokens, invalidBudget, overflow, scratch, effectiveBytes, finalBytes
+    }
+
+    struct LimitHit {
+        let reason: Reason
+        let stage: String
+        let actual: Int?
+        let cap: Int?
+        let elapsed: Duration?
+    }
+
     let limits: MarkdownPaste.Limits
+    private let now: () -> ContinuousClock.Instant
+    private let start: ContinuousClock.Instant
     private let deadline: ContinuousClock.Instant
     private var tokens = 0
-    init(_ limits: MarkdownPaste.Limits) {
+    private(set) var firstLimit: LimitHit?
+
+    init(_ limits: MarkdownPaste.Limits, now: @escaping () -> ContinuousClock.Instant = { .now }) {
         self.limits = limits
-        deadline = ContinuousClock.now.advanced(by: .seconds(max(0, limits.seconds)))
+        self.now = now
+        start = now()
+        deadline = start.advanced(by: .seconds(max(0, limits.seconds)))
     }
-    func check(depth: Int = 0, token: Bool = false) throws {
+
+    func limit(_ reason: Reason, stage: String, actual: Int? = nil, cap: Int? = nil,
+               elapsed: Duration? = nil) -> MarkdownPaste.Failure {
+        if firstLimit == nil {
+            firstLimit = LimitHit(reason: reason, stage: stage, actual: actual, cap: cap, elapsed: elapsed)
+        }
+        return .limit
+    }
+
+    func check(depth: Int = 0, token: Bool = false, stage: String = "convert") throws {
         if Task.isCancelled { throw MarkdownPaste.Failure.cancelled }
         if token { tokens += 1 }
-        guard ContinuousClock.now < deadline, depth <= limits.depth, tokens <= limits.tokens else { throw MarkdownPaste.Failure.limit }
+        let time = now()
+        guard time < deadline else { throw limit(.deadline, stage: stage, elapsed: start.duration(to: time)) }
+        guard depth <= limits.depth else { throw limit(.depth, stage: stage, actual: depth, cap: limits.depth) }
+        guard tokens <= limits.tokens else { throw limit(.tokens, stage: stage, actual: tokens, cap: limits.tokens) }
     }
-    func output(_ text: String) throws {
-        try check()
-        guard text.utf8.count <= limits.outputBytes else { throw MarkdownPaste.Failure.limit }
+
+    func output(_ text: String, stage: String = "output") throws {
+        try check(stage: stage)
+        let bytes = text.utf8.count
+        guard bytes <= limits.outputBytes else {
+            throw limit(.finalBytes, stage: stage, actual: bytes, cap: limits.outputBytes)
+        }
     }
 }
 

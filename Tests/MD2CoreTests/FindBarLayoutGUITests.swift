@@ -54,13 +54,19 @@ final class FindBarLayoutGUITests: XCTestCase {
         let harness = InteractionTestWindow()
         defer { harness.close() }
         harness.settings.language = .english
-        var closeCalls = 0
-        let bar = makeBar(harness, query: "needle", onAction: { _ in }, onClose: { closeCalls += 1 })
-        harness.host(NativeFindBar(pane: .editor) { bar }.frame(width: DocumentLayoutMetrics.splitEditorMinWidth),
-                     width: 360, height: 150)
+        let update = FindPressHostState()
+        let bar = makeBar(harness, query: "needle", onAction: { _ in update.otherActions += 1 }, onClose: update.close)
+        harness.host(FindPressHost(state: update, bar: bar), width: 360, height: 150)
+        let root = try XCTUnwrap(harness.window.contentView)
         var (close, element) = try checkClose(harness, language: .english, context: "before language update")
         let original = close
         let originalCell = close.cell
+        let query = try XCTUnwrap(harness.queryField)
+        func stillMounted() -> Bool {
+            harness.window.contentView === root && root.window === harness.window && harness.window.isVisible
+                && original.window === harness.window && original.isDescendant(of: root)
+                && query.window === harness.window && query.isDescendant(of: root)
+        }
         for language in [AppLanguage.zhHans, .english] {
             harness.settings.language = language
             let title = closeTitle(language)
@@ -71,13 +77,42 @@ final class FindBarLayoutGUITests: XCTestCase {
                     && publicButton?.accessibilityHelp() == title
             })
             (close, element) = try checkClose(harness, language: language, context: "after language update")
-            XCTAssertTrue(close === original)
-            XCTAssertEqual(closeCalls, 0)
+            XCTAssertTrue(close === original && stillMounted())
+            XCTAssertEqual(update.responses, 0)
+            XCTAssertEqual(update.otherActions, 0)
         }
-        XCTAssertTrue(element.accessibilityPerformPress())
-        harness.spin(until: { closeCalls != 0 })
-        XCTAssertEqual(closeCalls, 1)
-        print("MD2_FIND_AX_UPDATE sameButton=\(close === original) sameCell=\(close.cell === originalCell) closeCalls=\(closeCalls)")
+        let exposed = NSAccessibility.unignoredChildrenForOnlyChild(from: close)
+        let target = element as AnyObject
+        let correctTarget = exposed.count == 1 && exposed.first.map { ($0 as AnyObject) === target } == true
+            && (target === close || target === close.cell) && close === original && stillMounted()
+            && element.isAccessibilityElement() && element.isAccessibilityEnabled()
+            && element.accessibilityRole() == .button
+            && (element.accessibilityWindow() as AnyObject?) === harness.window
+        let before = update.responses
+        guard correctTarget, before == 0, update.otherActions == 0 else {
+            return XCTFail("Find close lost its unique original target or responded before the press")
+        }
+        let sameCell = close.cell === originalCell
+        update.beginPress()
+        let raw = element.accessibilityPerformPress()
+        let atReturn = update.responses
+        func removedFromSameRoot() -> Bool {
+            harness.window.contentView === root && root.window === harness.window && harness.window.isVisible
+                && original.window == nil && !original.isDescendant(of: root)
+                && query.window == nil && !query.isDescendant(of: root)
+                && !harness.descendants(NSButton.self).contains { $0.accessibilityIdentifier() == "findClose" }
+                && !harness.descendants(NSTextField.self).contains(where: \.isEditable)
+        }
+        harness.spin(until: removedFromSameRoot)
+        update.endPress()
+        let proof = FindPressEvidence(raw: raw, calls: update.calls, before: before, atReturn: atReturn,
+                                      after: update.responses, otherActions: update.otherActions,
+                                      originalTarget: correctTarget, unmountedInSameWindow: removedFromSameRoot())
+        let detail = "rawPress=\(proof.raw) calls=\(proof.calls) responses=\(proof.before)/\(proof.atReturn)/\(proof.after) "
+            + "otherActions=\(proof.otherActions) originalTarget=\(proof.originalTarget) sameCell=\(sameCell) "
+            + "unmountedInSameWindow=\(proof.unmountedInSameWindow) executed=\(proof.executed)"
+        print("MD2_FIND_AX_UPDATE \(detail)")
+        XCTAssertTrue(proof.executed, detail)
     }
 
     @MainActor
@@ -133,6 +168,7 @@ final class FindBarLayoutGUITests: XCTestCase {
         XCTAssertEqual(close.accessibilityLabel(), title, detail)
         XCTAssertEqual(close.accessibilityHelp(), title, detail)
         XCTAssertEqual(close.toolTip, title, detail)
+        XCTAssertEqual(close.image?.accessibilityDescription, title, detail)
         XCTAssertTrue(close.isEnabled, detail)
         print("MD2_FIND_AX \(detail)")
         return (close, element)
@@ -365,4 +401,55 @@ final class FindBarLayoutGUITests: XCTestCase {
     }
 
 
+}
+
+struct FindPressEvidence {
+    let raw: Bool
+    let calls: Int
+    let before: Int
+    let atReturn: Int
+    let after: Int
+    let otherActions: Int
+    let originalTarget: Bool
+    let unmountedInSameWindow: Bool
+
+    var executed: Bool {
+        originalTarget && calls == 1 && before == 0 && (0...1).contains(atReturn) && after == 1
+            && otherActions == 0 && unmountedInSameWindow
+    }
+}
+
+@MainActor
+private final class FindPressHostState: ObservableObject {
+    @Published private(set) var showsFind = true
+    private(set) var calls = 0
+    private(set) var responses = 0
+    var otherActions = 0
+    private var pressing = false
+
+    func beginPress() {
+        calls += 1
+        pressing = true
+    }
+
+    func endPress() { pressing = false }
+
+    func close() {
+        responses += 1
+        guard pressing, responses == 1 else {
+            return XCTFail("Find close responded more than once or outside the authorized press")
+        }
+        showsFind = false
+    }
+}
+
+private struct FindPressHost: View {
+    @ObservedObject var state: FindPressHostState
+    let bar: EditorFindBar
+
+    var body: some View {
+        if state.showsFind {
+            NativeFindBar(pane: .editor) { bar }.frame(width: DocumentLayoutMetrics.splitEditorMinWidth)
+        }
+    }
 }
