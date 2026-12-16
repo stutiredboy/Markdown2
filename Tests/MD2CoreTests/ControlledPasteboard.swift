@@ -68,7 +68,7 @@ protocol ClipboardBoard {
     func capturePreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
                         check: () throws -> Void) throws -> ClipboardSample
     func captureHostedPreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
-                              clearedGeneration: Int, check: () throws -> Void) throws -> ClipboardSample
+                              expectedGeneration: Int, check: () throws -> Void) throws -> ClipboardSample
 }
 
 extension ClipboardBoard {
@@ -78,7 +78,7 @@ extension ClipboardBoard {
     }
 
     func captureHostedPreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
-                              clearedGeneration: Int, check: () throws -> Void) throws -> ClipboardSample {
+                              expectedGeneration: Int, check: () throws -> Void) throws -> ClipboardSample {
         throw ClipboardFault.preparation
     }
 }
@@ -92,22 +92,22 @@ struct AppKitClipboardBoard: ClipboardBoard {
 
     func capturePreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
                         check: () throws -> Void) throws -> ClipboardSample {
-        try capturePreview(policy, reference: reference, clearedGeneration: nil, check: check)
+        try capturePreview(policy, reference: reference, expectedGeneration: nil, check: check)
     }
 
     func captureHostedPreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
-                              clearedGeneration: Int, check: () throws -> Void) throws -> ClipboardSample {
-        try capturePreview(policy, reference: reference, clearedGeneration: clearedGeneration, check: check)
+                              expectedGeneration: Int, check: () throws -> Void) throws -> ClipboardSample {
+        try capturePreview(policy, reference: reference, expectedGeneration: expectedGeneration, check: check)
     }
 
     private func capturePreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
-                                clearedGeneration: Int?, check: () throws -> Void) throws -> ClipboardSample {
+                                expectedGeneration: Int?, check: () throws -> Void) throws -> ClipboardSample {
         try policy.capture(reference: reference, generation: { generation }, metadata: {
             () -> ([NSPasteboard.PasteboardType], [NSPasteboardItem])? in
             guard let types = board.types, let items = board.pasteboardItems else { return nil }
             return (types, items)
         }, types: { $0.types }, data: { $0.data(forType: $1) }, check: check,
-                           clearedGeneration: clearedGeneration, diagnose: policy.hosted == nil)
+                           expectedGeneration: expectedGeneration, diagnose: policy.hosted == nil)
     }
 
     // The caller supplies the types of a known, eagerly materialized fixture.
@@ -173,8 +173,16 @@ final class ControlledPasteboard {
     }
 
     private enum State { case untouched, pending, written, awaitingPreviewSignal, dispatched, observed, consumed, restored }
+    private struct HostedCompletion {
+        let operation: Int
+        let clear: Int
+        let generation: Int
+    }
+
     private var previewTiming: PreviewTiming?
     private var previewClearGeneration: Int?
+    private var hostedDispatchAccepted = false
+    private var hostedCompletion: HostedCompletion?
     private let board: any ClipboardBoard
     private let initial: ClipboardRecipe
     private let clock: () -> UInt64
@@ -340,6 +348,7 @@ final class ControlledPasteboard {
             guard send() else { throw ClipboardFault.dispatch }
             if let previewTiming {
                 let original = operation
+                hostedDispatchAccepted = preview?.hosted != nil
                 try check()
                 guard try previewTiming.awaitSignal() else { throw ClipboardFault.context }
                 try check()
@@ -347,8 +356,28 @@ final class ControlledPasteboard {
                     throw ClipboardFault.context
                 }
                 try check()
+                if hostedDispatchAccepted, hostedCompletion?.operation != original { throw ClipboardFault.context }
+                hostedDispatchAccepted = false
                 state = .dispatched
             }
+        }
+    }
+
+    // Called only from the verified native completion callback, before the
+    // wait returns. The pasteboard count itself does not identify a writer.
+    func bindHostedCompletion(operation: Int) throws {
+        do {
+            try check()
+            guard preview?.hosted != nil, stage == .dispatchAfter, state == .awaitingPreviewSignal,
+                  hostedDispatchAccepted, operation == self.operation, let clear = previewClearGeneration,
+                  owned.generation == clear, owned.contents == .empty else { throw ClipboardFault.context }
+            guard hostedCompletion == nil else { throw ClipboardFault.reentry }
+            let generation = board.generation
+            guard generation > clear else { throw ClipboardFault.ownership }
+            hostedCompletion = HostedCompletion(operation: operation, clear: clear, generation: generation)
+        } catch {
+            if firstFault == nil { firstFault = error as? ClipboardFault ?? .context }
+            throw error
         }
     }
 
@@ -409,8 +438,9 @@ final class ControlledPasteboard {
 
     private func capturePreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?) throws -> ClipboardSample {
         guard policy.hosted != nil else { return try board.capturePreview(policy, reference: reference, check: check) }
-        guard let previewClearGeneration else { throw ClipboardFault.context }
-        return try board.captureHostedPreview(policy, reference: reference, clearedGeneration: previewClearGeneration,
+        guard let hostedCompletion, hostedCompletion.operation == operation,
+              hostedCompletion.clear == previewClearGeneration else { throw ClipboardFault.context }
+        return try board.captureHostedPreview(policy, reference: reference, expectedGeneration: hostedCompletion.generation,
             check: requirePreviewTiming)
     }
 

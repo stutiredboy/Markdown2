@@ -114,49 +114,51 @@ final class NativeWritingPolishGUITests: XCTestCase {
     private func settledPreviewScroll(in harness: InteractionTestWindow, web: WKWebView) throws -> Double {
         // The preceding source scroll asynchronously drives the preview. Take
         // the baseline after that follow has settled, before toggling typewriter.
-        var offset: Double?
-        var changedAt = ContinuousClock.now
-        var settled = false
-        let deadline = changedAt + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(5)
         let coordinator = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator)
         let navigation = try XCTUnwrap(coordinator.documentLoader.currentNavigation)
-        var submitted = 0, completed = 0
-        var reply: Result<Any?, Error>?
-        var evaluationFailed = false
-        var sameHost = true
-        harness.spin(until: {
-            guard ContinuousClock.now < deadline else { return true }
-            sameHost = web.window === harness.window && web.navigationDelegate === coordinator
-                && coordinator.documentLoader.currentNavigation === navigation
-            guard sameHost else { return true }
-            if let answer = reply {
-                reply = nil
-                guard case let .success(value) = answer, let current = value as? Double else {
-                    evaluationFailed = true
-                    return true
-                }
-                if offset != current {
-                    offset = current
-                    changedAt = .now
-                }
-                settled = changedAt.duration(to: .now) >= .milliseconds(350)
-            }
-            if settled { return true }
-            // Keep the original absolute wait while a WebKit reply is pending.
-            // A nested synchronous JS wait can overrun the outer deadline.
-            if submitted == completed {
-                submitted += 1
-                web.evaluateJavaScript("scrollY") { value, error in
-                    reply = error.map(Result.failure) ?? .success(value)
-                    completed += 1
-                }
-            }
-            return false
-        })
-        return try XCTUnwrap(settled ? offset : nil, "the split preview never settled after scrolling the source "
-            + "MD2_SPLIT_SETTLE submitted=\(submitted) completed=\(completed) sameHost=\(sameHost) "
-            + "javascriptFailed=\(evaluationFailed) ready=\(coordinator.viewportIsReady) "
-            + "loading=\(web.isLoading) visible=\(harness.window.isVisible) key=\(harness.window.isKeyWindow)")
+        let page = try XCTUnwrap(web.url)
+        var reply: Result<Any, Error>?
+        func sameHost() -> Bool {
+            web.window === harness.window && web.navigationDelegate === coordinator && web.url == page
+                && coordinator.documentLoader.currentNavigation === navigation && coordinator.viewportIsReady
+                && !coordinator.hasContentInFlight
+        }
+        // Observe one sample per rendered frame in WebKit. Native JavaScript
+        // round trips can race the frames that apply source-to-preview follows.
+        web.callAsyncJavaScript("""
+            if (location.href !== page) return null;
+            return await new Promise(resolve => {
+                const doc = document;
+                let previous, stableSince;
+                let frameID, timeoutID;
+                const changed = () => { previous = undefined; };
+                const finish = value => {
+                    cancelAnimationFrame(frameID);
+                    clearTimeout(timeoutID);
+                    removeEventListener('scroll', changed);
+                    resolve(value);
+                };
+                const frame = now => {
+                    if (document !== doc || location.href !== page) { finish(null); return; }
+                    const offset = scrollY;
+                    if (offset !== previous) { previous = offset; stableSince = now; }
+                    if (now - stableSince >= 350) { finish(offset); return; }
+                    frameID = requestAnimationFrame(frame);
+                };
+                addEventListener('scroll', changed, {passive: true});
+                timeoutID = setTimeout(() => finish(null), 5000);
+                frameID = requestAnimationFrame(frame);
+            });
+            """, arguments: ["page": page.absoluteString], in: nil, in: .page) { reply = $0 }
+        harness.spin(until: { ContinuousClock.now >= deadline || !sameHost() || reply != nil })
+        guard ContinuousClock.now < deadline, sameHost(), case let .success(value)? = reply,
+              let offset = value as? Double, offset.isFinite else {
+            return try XCTUnwrap(nil as Double?, "the split preview never settled after scrolling the source "
+                + "MD2_SPLIT_SETTLE completed=\(reply != nil) sameHost=\(sameHost()) "
+                + "loading=\(web.isLoading) visible=\(harness.window.isVisible) key=\(harness.window.isKeyWindow)")
+        }
+        return offset
     }
 
     @MainActor

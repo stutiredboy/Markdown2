@@ -983,12 +983,12 @@ struct ContentView: View {
                     anchor = previewAnchorForEditor(fresh: fresh?.anchor)
                 }
                 deliver(anchor: anchor, to: newMode)
+                Task { await document.flushPendingRender() }
             }
         } else {
             deliver(anchor: editorAnchorForPreview(), to: newMode)
+            Task { await document.flushPendingRender() }
         }
-        // Queue the latest render only after requesting any outgoing capture.
-        Task { await document.flushPendingRender() }
     }
 
     /// Publishes the anchor for the incoming view and flips the mode. The
@@ -1270,6 +1270,7 @@ struct ContentView: View {
                         onUseSelection: { document.editorSession.find.useSelection(in: document.editorSession.textView) }
                     )
                 }
+                .layoutPriority(1)
                 .transition(findDialogTransition)
                 .zIndex(1)
             }

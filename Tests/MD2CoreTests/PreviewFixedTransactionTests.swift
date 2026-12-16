@@ -16,6 +16,7 @@ private final class ArchiveMemoryBoard: ClipboardBoard {
     var candidateCaptures = 0
     var genericCaptures = 0
     var writes = 0
+    var onMetadata: (() -> Void)?
     var onRead: (() -> Void)?
 
     init(_ sample: FixedPreviewVectors.Sample) {
@@ -23,9 +24,9 @@ private final class ArchiveMemoryBoard: ClipboardBoard {
         self.nativeText = sample.text
     }
 
-    func publish(generationChanges: Int = 1) {
+    func publish() {
         writes += 1
-        generation += generationChanges
+        generation += 1
         current = true
     }
 
@@ -49,18 +50,19 @@ private final class ArchiveMemoryBoard: ClipboardBoard {
 
     func capturePreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
                         check: () throws -> Void) throws -> ClipboardSample {
-        try capturePreview(policy, reference: reference, clearedGeneration: nil, check: check)
+        try capturePreview(policy, reference: reference, expectedGeneration: nil, check: check)
     }
 
     func captureHostedPreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
-                              clearedGeneration: Int, check: () throws -> Void) throws -> ClipboardSample {
-        try capturePreview(policy, reference: reference, clearedGeneration: clearedGeneration, check: check)
+                              expectedGeneration: Int, check: () throws -> Void) throws -> ClipboardSample {
+        try capturePreview(policy, reference: reference, expectedGeneration: expectedGeneration, check: check)
     }
 
     private func capturePreview(_ policy: PreviewCopyRepresentations, reference: ClipboardSample?,
-                                clearedGeneration: Int?, check: () throws -> Void) throws -> ClipboardSample {
+                                expectedGeneration: Int?, check: () throws -> Void) throws -> ClipboardSample {
         candidateCaptures += 1
         return try policy.capture(reference: reference, generation: { generation }, metadata: {
+            self.onMetadata?()
             if !self.metadataPresent { return nil }
             return self.current ? (self.boardTypes, [self.itemTypes]) : ([], [])
         }, types: { $0 }, data: { _, key in
@@ -68,7 +70,7 @@ private final class ArchiveMemoryBoard: ClipboardBoard {
             self.dataReads.append(field)
             self.onRead?()
             return self.bytes[field]
-        }, check: check, clearedGeneration: clearedGeneration, diagnose: policy.hosted == nil)
+        }, check: check, expectedGeneration: expectedGeneration, diagnose: policy.hosted == nil)
     }
 }
 
@@ -217,26 +219,73 @@ final class PreviewFixedTransactionTests: XCTestCase {
         let archive = try XCTUnwrap(archives.first)
         let policy = PreviewCopyRepresentations(text: plan.text, href: plan.href, page: plan.page, styles: [:],
             rtf: known.row[1], hosted: .init(plan: plan, archives: archives))
-        func transaction(changeCount: Int = 2) throws -> (ControlledPasteboard, ArchiveMemoryBoard) {
+        func prepare(clock: @escaping () -> UInt64 = { 0 }) throws -> (ControlledPasteboard, ArchiveMemoryBoard) {
             let board = ArchiveMemoryBoard(known)
             board.bytes[0] = archive
-            let scope = try ControlledPasteboard(board: board, initial: .empty)
+            let scope = try ControlledPasteboard(board: board, initial: .empty, clock: clock)
             scope.setPreviewPolicy(policy)
-            try scope.beginCopy(context: { true }, timing: valid)
+            return (scope, board)
+        }
+        func transaction() throws -> (ControlledPasteboard, ArchiveMemoryBoard) {
+            let (scope, board) = try prepare()
+            let operation = scope.operation + 1
+            let timing = ControlledPasteboard.PreviewTiming(arm: { true }, awaitSignal: { [weak scope] in
+                guard let scope else { throw ClipboardFault.context }
+                try scope.bindHostedCompletion(operation: operation)
+                return true
+            }, valid: { true })
+            try scope.beginCopy(context: { true }, timing: timing)
             try scope.dispatchCopy(context: { true }) {
-                board.publish(generationChanges: changeCount)
+                board.publish()
                 return true
             }
             return (scope, board)
         }
-        func assertStopped(_ scope: ControlledPasteboard, _ board: ArchiveMemoryBoard, reads: [Int]) {
+        func assertStopped(_ scope: ControlledPasteboard, _ board: ArchiveMemoryBoard, reads: [Int], writes: Int = 1) {
+            let stringReads = board.stringReads
             expect(.stopped, try scope.pollPreviewCopy())
             expect(.stopped, try scope.finish())
             expect(.stopped, try scope.verifyTeardown())
             XCTAssertEqual(board.dataReads, reads)
-            XCTAssertEqual(board.writes, 1)
+            XCTAssertEqual(board.writes, writes)
             XCTAssertEqual(board.clears, 1)
+            XCTAssertEqual(board.stringReads, stringReads)
+            if reads.isEmpty { XCTAssertEqual(stringReads, 0) }
             XCTAssertFalse(scope.didRestore)
+        }
+        let prematureCompletions: [(String, ClipboardFault)] = [
+            ("declarationOnly", .context), ("expired", .expired), ("duplicate", .reentry),
+            ("unchanged", .ownership), ("empty", .ownership)
+        ]
+        for (caseName, fault) in prematureCompletions {
+            var now: UInt64 = 0
+            let (scope, board) = try prepare(clock: { now })
+            let operation = scope.operation + 1
+            let timing = ControlledPasteboard.PreviewTiming(arm: { true }, awaitSignal: { [weak scope] in
+                guard let scope else { throw ClipboardFault.context }
+                if caseName == "declarationOnly" { return true }
+                if caseName == "expired" { now = 5_000_000_000 }
+                try scope.bindHostedCompletion(operation: operation)
+                if caseName == "duplicate" { try scope.bindHostedCompletion(operation: operation) }
+                return true
+            }, valid: { true })
+            try scope.beginCopy(context: { true }, timing: timing)
+            let dispatch = Result {
+                try scope.dispatchCopy(context: { true }) {
+                    if caseName != "unchanged" { board.publish() }
+                    if caseName == "empty" { board.current = false }
+                    return true
+                }
+            }
+            if caseName == "empty" {
+                try dispatch.get()
+                expect(fault, try scope.pollPreviewCopy())
+            } else {
+                expect(fault, try dispatch.get())
+                XCTAssertEqual(board.candidateCaptures, 0)
+            }
+            expect(.stopped, try scope.bindHostedCompletion(operation: operation))
+            assertStopped(scope, board, reads: [], writes: caseName == "unchanged" ? 0 : 1)
         }
         for index in PreviewCopyRepresentations.row166.indices {
             let prefix = Array(0...index)
@@ -252,9 +301,14 @@ final class PreviewFixedTransactionTests: XCTestCase {
                 assertStopped(scope, board, reads: priorReads + prefix)
             }
         }
-        let (wrongGeneration, changed) = try transaction(changeCount: 3)
+        let (wrongGeneration, changed) = try transaction()
+        changed.publish()
         expect(.ownership, try wrongGeneration.pollPreviewCopy())
-        assertStopped(wrongGeneration, changed, reads: [])
+        assertStopped(wrongGeneration, changed, reads: [], writes: 2)
+        let (duringMetadata, metadataBoard) = try transaction()
+        metadataBoard.onMetadata = { [weak metadataBoard] in metadataBoard?.publish() }
+        expect(.changedDuringRead, try duringMetadata.pollPreviewCopy())
+        assertStopped(duringMetadata, metadataBoard, reads: [], writes: 2)
         let (validScope, validBoard) = try transaction()
         XCTAssertTrue(try validScope.pollPreviewCopy())
         try validScope.observeCopy(context: { true })

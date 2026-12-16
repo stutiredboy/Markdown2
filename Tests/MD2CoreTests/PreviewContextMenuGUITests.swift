@@ -340,6 +340,8 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         for mode in [EditorMode.read, .split] {
             for useMenu in [true, false] {
                 for (text, expectedOffset) in [("XYZ", xyzOffset), ("Mixed HTML", htmlOffset)] {
+                    let foreground = try ForegroundTestWindow()
+                    defer { foreground.restore() }
                     let host = InteractionTestWindow()
                     defer { host.close() }
                     host.settings.newDocumentMode = mode
@@ -347,8 +349,10 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
                     host.settings.showsLineNumbersInPreview = false
                     host.settings.language = .zhHans
                     host.store.text = source
-                    host.host(ContentView(document: host.store, settings: host.settings, onOpen: {}), width: 980)
+                    host.host(ContentView(document: host.store, settings: host.settings, onOpen: {}), width: 980,
+                              orderKey: false)
                     let web = try XCTUnwrap(host.descendants(WKWebView.self).first)
+                    try foreground.prepare(host.window, target: web)
                     try host.waitForPage("""
                         Array.from(document.querySelectorAll('main div')).some(div => div.textContent === 'Mixed HTML')
                             && document.querySelector('main').innerText.includes('Plain after XYZ')
@@ -373,7 +377,8 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
                     let gesture = useMenu ? "context menu" : "Cmd double-click"
                     let stage = "\(mode.rawValue), \(gesture), \(text)"
                     if useMenu {
-                        try useNativeMenu(on: target, in: web, action: .editParagraph("在源码中编辑此段"), copyIdentifiers: [])
+                        try useNativeMenu(on: target, in: web, action: .editParagraph("在源码中编辑此段"),
+                                          copyIdentifiers: [], holdRightClick: true)
                     } else {
                         try commandDoubleClick(on: target, in: web)
                     }
@@ -535,9 +540,13 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         let center = try XCTUnwrap(try evaluate("""
             (() => {
                 const target = (\(element)), bounds = target?.getBoundingClientRect();
-                if (!bounds || !target.isConnected || document.visibilityState !== 'visible') return null;
+                const owner = target instanceof Range
+                    ? (target.commonAncestorContainer instanceof Element
+                        ? target.commonAncestorContainer : target.commonAncestorContainer.parentElement)
+                    : target;
+                if (!bounds || !owner?.isConnected || document.visibilityState !== 'visible') return null;
                 const x = bounds.left + bounds.width / 2, y = bounds.top + bounds.height / 2;
-                return target.contains(document.elementFromPoint(x, y)) ? [x, y] : null;
+                return owner.contains(document.elementFromPoint(x, y)) ? [x, y] : null;
             })()
             """, in: webView) as? [Double])
         InteractionTestWindow.deliverWindowEvents()
@@ -663,6 +672,7 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         guard !performed else { return }
         if case .editParagraph = action {
             guard let item = first,
+                  !waitsForEvaluation || evaluation == .completed,
                   item.isEnabled, item.action != nil, item.target != nil else { return }
             performed = true
             menu.performActionForItem(at: menu.index(of: item))

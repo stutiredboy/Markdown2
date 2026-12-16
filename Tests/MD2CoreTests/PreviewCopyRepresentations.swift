@@ -98,7 +98,7 @@ struct PreviewCopyRepresentations {
     func capture<Item>(reference: ClipboardSample?, generation: () -> Int,
                        metadata: () -> ([PasteType], [Item])?, types: (Item) -> [PasteType],
                        data: (Item, PasteType) -> Data?, check: () throws -> Void,
-                       clearedGeneration: Int? = nil, diagnose: Bool = true) throws -> ClipboardSample {
+                       expectedGeneration: Int? = nil, diagnose: Bool = true) throws -> ClipboardSample {
         let before: Int
         func reject(_ cause: DedicatedContentFailure, index: Int? = nil, requested: Int? = nil,
                     boardShape: Bool? = nil, rowShape: Bool? = nil) {
@@ -112,6 +112,7 @@ struct PreviewCopyRepresentations {
             throw error
         }
         before = generation()
+        if hosted != nil, before != expectedGeneration { throw ClipboardFault.ownership }
         if let reference, reference.generation != before {
             reject(.ownership)
             throw ClipboardFault.ownership
@@ -135,7 +136,7 @@ struct PreviewCopyRepresentations {
         }
         try checkGeneration()
         if top.isEmpty && rows.isEmpty {
-            if hosted != nil, before != clearedGeneration, reference == nil { throw ClipboardFault.ownership }
+            if hosted != nil { throw ClipboardFault.ownership }
             guard reference == nil else {
                 reject(.layout, boardShape: false, rowShape: false)
                 throw ClipboardFault.itemStructure
@@ -158,10 +159,6 @@ struct PreviewCopyRepresentations {
                   + "boardUnique=\(Set(top).count == top.count) firstRowUnique=\(Set(row).count == row.count) "
                   + "firstRowHasString=\(row.contains(.string))" + ordinaryShape) }
             throw ClipboardFault.unapproved
-        }
-        if hosted != nil, reference == nil {
-            guard let clearedGeneration, Self.isNativeCopyGeneration(before, after: clearedGeneration)
-            else { throw ClipboardFault.ownership }
         }
         let previous = reference?.contents.items.first
         if let reference {
@@ -208,13 +205,6 @@ struct PreviewCopyRepresentations {
             captured.append(value)
         }
         return ClipboardSample(generation: before, contents: ClipboardContents(types: top, items: [captured]))
-    }
-
-    // The macOS WebKit path clears, declares the single item, then fills the
-    // declared types without changing ownership for each representation.
-    static func isNativeCopyGeneration(_ generation: Int, after clear: Int) -> Bool {
-        let (expected, overflow) = clear.addingReportingOverflow(2)
-        return !overflow && generation == expected
     }
 
     private func dedicatedMarkup(_ type: PasteType) -> Bool {

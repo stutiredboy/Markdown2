@@ -155,6 +155,9 @@ struct EditorFindBar: View {
 
             Divider()
         }
+        // The native host must reserve the full height of the rows chosen at
+        // this width, even when the split view measures with a short proposal.
+        .fixedSize(horizontal: false, vertical: true)
         .background(.regularMaterial)
         .onExitCommand(perform: onClose)
         .onAppear { focusQuery() }

@@ -48,7 +48,7 @@ enum PreviewPolicyFactory {
         typealias Type = PreviewCopyRepresentations.PasteType
         let row = PreviewCopyRepresentations.row166
         let top = PreviewCopyRepresentations.board166
-        let clear = 10
+        let completionGeneration = 14
         guard let hosted = policy.hosted, let rtf = policy.rtf,
               let archive = hosted.archives.min(by: { $0.lexicographicallyPrecedes($1) }),
               let alternate = hosted.archives.first(where: { $0 != archive }),
@@ -58,7 +58,7 @@ enum PreviewPolicyFactory {
                             [UInt8(truncatingIfNeeded: $0), UInt8(truncatingIfNeeded: $0 >> 8)]
                         })]
         var reads: [Type] = []
-        func capture(_ payloads: [Data], order: [Type] = row, generation: Int = clear + 2,
+        func capture(_ payloads: [Data], order: [Type] = row, generation: Int = 14,
                      reference: ClipboardSample? = nil) throws -> ClipboardSample {
             reads.removeAll()
             try check()
@@ -66,7 +66,7 @@ enum PreviewPolicyFactory {
                 metadata: { (top, [order]) }, types: { $0 }, data: { _, type in
                     reads.append(type)
                     return row.firstIndex(of: type).map { payloads[$0] }
-                }, check: check, clearedGeneration: clear, diagnose: false)
+                }, check: check, expectedGeneration: completionGeneration, diagnose: false)
         }
         func rejecting(_ expected: ClipboardFault, reads expectedReads: [Type],
                        _ attempt: () throws -> ClipboardSample) throws {
@@ -80,7 +80,7 @@ enum PreviewPolicyFactory {
         guard reads == row, try capture(original, reference: frozen) == frozen, reads == row
         else { throw ClipboardFault.preparation }
         try rejecting(.unapproved, reads: []) { try capture(original, order: Array(row.reversed())) }
-        try rejecting(.ownership, reads: []) { try capture(original, generation: clear + 3) }
+        try rejecting(.ownership, reads: []) { try capture(original, generation: 15) }
         for index in original.indices {
             var changed = original
             changed[index][changed[index].startIndex] ^= 1

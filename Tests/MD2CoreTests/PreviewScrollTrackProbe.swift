@@ -4,16 +4,33 @@ import WebKit
 import XCTest
 @testable import MD2App
 
-/// One outstanding read from the real page, delivered by its script message
-/// while AppKit and WebKit are processing the display or pointer events.
+/// Delivers live snapshots from the main frame through a private test handler.
 @MainActor
 final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
     static let name = "md2TrackSnapshotReply"
     private weak var web: WKWebView?
     private var pending: (token: String, deadline: ContinuousClock.Instant)?
     private var reply: Result<String, Error>?
+    private var frameToken: String?
+    private var frameReply: Result<String, Error>?
 
     init(web: WKWebView) { self.web = web }
+
+    func beginFrames() -> String {
+        let token = UUID().uuidString
+        frameToken = token
+        return token
+    }
+
+    func takeFrame() -> Result<String, Error>? {
+        defer { frameReply = nil }
+        return frameReply
+    }
+
+    func endFrames() {
+        frameToken = nil
+        frameReply = nil
+    }
 
     func request(_ script: String) -> Result<String, Error>? {
         guard let web, pending == nil else { return .failure(CocoaError(.coderInvalidValue)) }
@@ -36,10 +53,16 @@ final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let web, message.webView === web, message.frameInfo.isMainFrame, message.world == .page,
-              message.name == Self.name, let pending, ContinuousClock.now < pending.deadline,
-              reply == nil, let body = message.body as? [String: Any], body["token"] as? String == pending.token
-        else { return }
-        reply = (body["payload"] as? String).map(Result.success) ?? .failure(CocoaError(.coderInvalidValue))
+              message.name == Self.name, let body = message.body as? [String: Any],
+              let token = body["token"] as? String else { return }
+        let received: Result<String, Error> = (body["payload"] as? String).map(Result.success)
+            ?? .failure(CocoaError(.coderInvalidValue))
+        if token == frameToken {
+            if case .failure? = frameReply { return }
+            frameReply = received
+        } else if let pending, token == pending.token, ContinuousClock.now < pending.deadline, reply == nil {
+            reply = received
+        }
     }
 }
 
@@ -275,23 +298,10 @@ final class PreviewScrollTrackProbe {
         link.add(to: .main, forMode: .common)
         defer { link.invalidate() }
 
-        let initial = try startPhase(.initial)
-        var needsPositioning = reposition
-        _ = try wait(.initial) { sample in
-            guard !self.observingTrial || sample.visible else { return false }
-            // The reviewed product pages have no outstanding dynamic assets.
-            // Allow their mode-entry pin (eight stable rAFs) and Find to settle
-            // before changing the position, in the original initial deadline.
-            if trial?.input.markdown != nil && (sample.frames - initial.frames < 12 || sample.stable < 10) {
-                return false
-            }
-            if needsPositioning {
-                _ = try self.evaluate("scrollTo(0, \(start)); true", at: .initial, step: "position")
-                needsPositioning = false
-                return false
-            }
-            return abs(sample.geometry.y - start) <= 1 && sample.geometry.height - sample.geometry.viewport > target
-        }
+        // These product pages already require fresh rAFs to prove settled
+        // geometry. Sample them on that same clock during initial positioning.
+        let usesFrames = trial?.input.markdown != nil
+        try positionInitially(from: start, past: target, reposition: reposition, usesFrames: usesFrames)
 
         let beforeWake = try startPhase(.wake)
         _ = try evaluate("scrollBy(0,-8); true", at: .wake)
@@ -630,17 +640,63 @@ final class PreviewScrollTrackProbe {
         try read(stage, expression: "window.__md2TrackProbe?.start()", step: "phaseStart")
     }
 
-    private func wait(_ stage: Stage, until isReady: (Sample) throws -> Bool) throws -> Sample {
+    private func positionInitially(from start: Double, past target: Double, reposition: Bool,
+                                   usesFrames: Bool) throws {
+        let bounds = usesFrames ? web.bounds : nil
+        let token = usesFrames ? snapshotReplies.beginFrames() : nil
+        defer {
+            if token != nil {
+                snapshotReplies.endFrames()
+                web.evaluateJavaScript("window.__md2TrackProbe?.stopFrames()")
+            }
+        }
+        let initial: Sample
+        if let token {
+            initial = try read(.initial, expression: "window.__md2TrackProbe?.start('\(token)')", step: "phaseStart")
+        } else {
+            initial = try startPhase(.initial)
+        }
+        var needsPositioning = reposition
+        _ = try wait(.initial, frameBounds: bounds) { sample in
+            guard !self.observingTrial || sample.visible else { return false }
+            // Wait for the mode-entry pin and Find to finish changing layout.
+            if usesFrames && (sample.frames - initial.frames < 12 || sample.stable < 10) { return false }
+            if needsPositioning {
+                _ = try self.evaluate("scrollTo(0, \(start)); true", at: .initial, step: "position")
+                needsPositioning = false
+                return false
+            }
+            return abs(sample.geometry.y - start) <= 1 && sample.geometry.height - sample.geometry.viewport > target
+        }
+    }
+
+    private func wait(_ stage: Stage, frameBounds: CGRect? = nil,
+                      until isReady: (Sample) throws -> Bool) throws -> Sample {
         var last: Sample?
         var error: Error?
         var sampledTick = display.count
+        var frameDeadline = ContinuousClock.now + .milliseconds(600)
         host.spin(until: {
+            if frameBounds != nil, ContinuousClock.now >= frameDeadline {
+                do { _ = try requireEvaluation(nil, at: stage, step: "snapshot") }
+                catch let failure { error = failure }
+                return true
+            }
             // Multiple WebKit round trips on one display tick cannot add
             // independent observations and compete with input processing.
             guard self.display.count > sampledTick else { return false }
             sampledTick = self.display.count
             do {
-                let sample = try read(stage, expression: "window.__md2TrackProbe?.snapshot()")
+                let sample: Sample
+                if let frameBounds {
+                    if observingTrial { host.deliverTrackWindowEvents() }
+                    guard let frame = snapshotReplies.takeFrame() else { return false }
+                    let response = try requireEvaluation(frame.map { $0 as Any? }, at: stage, step: "snapshot")
+                    sample = try decodeSample(response, at: stage, tick: sampledTick, bounds: frameBounds)
+                    frameDeadline = ContinuousClock.now + .milliseconds(600)
+                } else {
+                    sample = try read(stage, expression: "window.__md2TrackProbe?.snapshot()")
+                }
                 if try isReady(sample) { last = sample }
             } catch let failure { error = failure }
             return last != nil || error != nil
@@ -668,6 +724,10 @@ final class PreviewScrollTrackProbe {
         } else {
             response = try evaluate("(() => {\(envelopeScript)})()", at: stage, step: step)
         }
+        return try decodeSample(response, at: stage, tick: tick, bounds: bounds)
+    }
+
+    private func decodeSample(_ response: Any?, at stage: Stage, tick: Int, bounds: CGRect) throws -> Sample {
         let raw = response as? String
         let envelope = raw.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String: Any]
         let page = envelope?["value"] as? [String: Any]
@@ -909,9 +969,27 @@ final class PreviewScrollTrackProbe {
             visibility: document.visibilityState, scrollEndAPI, proof: proof(),
             scrollEndTrace: scrollEndTrace.snapshot(trial !== null, document, document.scrollingElement)
           });
+          let frameToken = null;
+          function start(token) {
+            stable = 0;
+            frameGeometry = [];
+            if (token) {
+                frameToken = token;
+                const deadline = performance.now() + 3000;
+                const report = now => {
+                    if (frameToken !== token || now >= deadline) return;
+                    window.webkit.messageHandlers.\(PreviewTrackSnapshotReplies.name).postMessage({
+                        token, payload: JSON.stringify({value: snapshot(), type: typeof window.__md2TrackProbe})
+                    });
+                    requestAnimationFrame(report);
+                };
+                requestAnimationFrame(report);
+            }
+            return snapshot();
+          }
           window.__md2TrackProbe = {
             snapshot, arm: role => { trial = role; return snapshot(); },
-            start: () => { stable = 0; frameGeometry = []; return snapshot(); }
+            start, stopFrames: () => { frameToken = null; }
           };
           return true;
         })()

@@ -2201,6 +2201,7 @@ struct MarkdownPreviewView: NSViewRepresentable {
                 }
                 guard let webView, self.acceptsFindHost(webView), self.resourceContextIsActive,
                       !self.hasContentInFlight, self.documentLoader.documentPageURL == page,
+                      webView.url?.absoluteString.split(separator: "#", maxSplits: 1).first == page.absoluteString[...],
                       self.documentLoader.currentNavigation === navigation,
                       self.liveUpdateGeneration == generation, self.textRevision == revision,
                       webView.window.map(ObjectIdentifier.init) == window else {
@@ -2214,22 +2215,24 @@ struct MarkdownPreviewView: NSViewRepresentable {
                 finish(position, as: position.movedFromAnchor ? .moved : .retained)
             })
             DispatchQueue.main.asyncAfter(deadline: deadline, execute: timeout)
-            // Deliver the live result through the viewport message handler.
-            // It can run as soon as the page samples its position, before the
-            // separate JavaScript evaluation completion is dispatched.
-            let pageLiteral = Self.jsStringLiteral(page.absoluteString)
-            webView.evaluateJavaScript("""
-                (() => {
-                    let position = null;
-                    try {
-                        if (location.href.split('#')[0] === \(pageLiteral)) {
-                            position = window.__md2CaptureAnchor?.() ?? null;
-                        }
-                    } catch (_) {}
-                    window.webkit.messageHandlers.\(MarkdownPreviewView.anchorMessageName)
-                        .postMessage({modeCapture: "\(token)", position});
-                })();
-                """, completionHandler: nil)
+            // Sample the outgoing page once. The early viewport message and
+            // the evaluation reply both carry that same sample and token.
+            webView.callAsyncJavaScript("""
+                if (window !== top || location.href.split('#')[0] !== page) return null;
+                const position = window.__md2CaptureAnchor?.() ?? null;
+                const reply = {modeCapture: token, position};
+                window.webkit.messageHandlers.\(MarkdownPreviewView.anchorMessageName)?.postMessage(reply);
+                return reply;
+                """, arguments: ["page": page.absoluteString, "token": token], in: nil, in: .page) {
+                [weak self] result in
+                guard let request = self?.pendingModeCapture, request.token == token else { return }
+                guard case let .success(value) = result, let reply = value as? [String: Any],
+                      reply["modeCapture"] as? String == token else {
+                    request.accept(nil)
+                    return
+                }
+                request.accept(reply["position"])
+            }
         }
 
         private static func captureResult(_ result: Any?) -> PreviewViewportReader.Position? {
@@ -2591,7 +2594,8 @@ struct MarkdownPreviewView: NSViewRepresentable {
                 guard message.world == .page, let webView = message.webView, acceptsFindHost(webView),
                       let body = message.body as? [String: Any] else { return }
                 if let token = body["modeCapture"] as? String {
-                    if messageIsFromCurrentPage(message), let request = pendingModeCapture, request.token == token {
+                    if message.frameInfo.isMainFrame, messageIsFromCurrentPage(message),
+                       let request = pendingModeCapture, request.token == token {
                         request.accept(body["position"])
                     }
                     return

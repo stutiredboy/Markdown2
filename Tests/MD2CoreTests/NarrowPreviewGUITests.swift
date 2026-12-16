@@ -670,13 +670,24 @@ final class NarrowPreviewGUITests: XCTestCase {
                     if admission.supervised { print("MD2_TIMING armed=\(armed)") }
                     return armed
                 }, awaitSignal: { [self] in
+                    if launch != nil {
+                        _ = try callCopyTiming("return await globalThis.__md2TrialCopyTiming?.wait(token) ?? null",
+                                               token: timingToken, web: web, check: checkTimingBoundary,
+                                               beforeCompletion: { result in
+                            guard self.verifyCopyTiming(result, phase: "beforeRead", log: false, requireExited: true)
+                            else { throw ClipboardFault.context }
+                            try scope.bindHostedCompletion(operation: operation)
+                        })
+                        return true
+                    }
                     let result = try callCopyTiming("return await globalThis.__md2TrialCopyTiming?.wait(token) ?? null",
                                                     token: timingToken, web: web, check: checkTimingBoundary)
                     return verifyCopyTiming(result, phase: "beforeRead", log: admission.supervised)
                 }, valid: { [self] in
                     let result = try callCopyTiming("return globalThis.__md2TrialCopyTiming?.peek(token) ?? null",
                                                     token: timingToken, web: web, check: checkTimingBoundary)
-                    guard verifyCopyTiming(result, phase: "recheck", log: admission.supervised) else { return false }
+                    guard verifyCopyTiming(result, phase: "recheck", log: admission.supervised,
+                                           requireExited: launch != nil) else { return false }
                     if launch != nil { return true }
                     return try current()
                 })
@@ -746,7 +757,7 @@ final class NarrowPreviewGUITests: XCTestCase {
     }
 
     @MainActor private func installCopyTiming(token: String, page: URL, expected: String, selector: String,
-                                              web: WKWebView, check: () throws -> Void, strictRange: Bool = false) throws -> Bool {
+                                              web: WKWebView, check: @escaping () throws -> Void, strictRange: Bool = false) throws -> Bool {
         let result = try callCopyTiming(Self.copyTimingListener, token: token, web: web,
                                         arguments: ["page": page.absoluteString, "expected": expected, "selector": selector,
                                                     "strictRange": strictRange],
@@ -755,27 +766,53 @@ final class NarrowPreviewGUITests: XCTestCase {
     }
 
     @MainActor private func callCopyTiming(_ source: String, token: String, web: WKWebView,
-                                           arguments: [String: Any] = [:], check: () throws -> Void) throws -> Any {
+                                           arguments: [String: Any] = [:], check: @escaping () throws -> Void,
+                                           beforeCompletion: ((Any) throws -> Void)? = nil) throws -> Any {
         var completed: Result<Any, Error>?
+        var open = true
+        var handlingCompletion = false
+        defer { open = false }
         try check()
         web.callAsyncJavaScript(source, arguments: arguments.merging(["token": token]) { _, value in value },
-                                in: nil, in: Self.copyWorld, completionHandler: { completed = $0 })
+                                in: nil, in: Self.copyWorld, completionHandler: { reply in
+            guard open else { return }
+            if let beforeCompletion {
+                guard completed == nil, !handlingCompletion else {
+                    completed = .failure(ClipboardFault.reentry)
+                    return
+                }
+                handlingCompletion = true
+                let result = Result {
+                    try check()
+                    guard case let .success(value) = reply else { throw ClipboardFault.context }
+                    try beforeCompletion(value)
+                    return value
+                }
+                handlingCompletion = false
+                if completed == nil { completed = result }
+            } else {
+                completed = reply
+            }
+        })
         while completed == nil {
             try check()
             _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
         }
+        guard let completed else { throw ClipboardFault.context }
+        if beforeCompletion != nil, case let .failure(error) = completed { throw error }
         try check()
-        guard case let .success(value)? = completed else { throw ClipboardFault.context }
+        if beforeCompletion != nil { return try completed.get() }
+        guard case let .success(value) = completed else { throw ClipboardFault.context }
         return value
     }
 
-    private func verifyCopyTiming(_ value: Any, phase: String, log: Bool = true) -> Bool {
+    private func verifyCopyTiming(_ value: Any, phase: String, log: Bool = true, requireExited: Bool = false) -> Bool {
         let result = value as? [String: Any] ?? [:]
         let known = ["none", "early", "duplicate", "untrusted", "cancelled", "context", "blur"]
         let reason = (result["failure"] as? String).flatMap { known.contains($0) ? $0 : nil } ?? "unavailable"
         func bit(_ field: String) -> Bool { result[field] as? Bool == true }
         let valid = bit("ok") && bit("unique") && bit("trusted") && bit("uncancelled") &&
-            bit("context") && bit("signalled") && reason == "none"
+            bit("context") && bit("signalled") && (!requireExited || bit("dispatchExited")) && reason == "none"
         if log { print("MD2_TIMING phase=\(phase) readyAtRequest=\(bit("readyAtRequest")) signal=\(bit("signalled")) " +
               "unique=\(bit("unique")) trusted=\(bit("trusted")) uncancelled=\(bit("uncancelled")) " +
               "context=\(bit("context")) accepted=\(valid) category=\(reason)") }
@@ -834,6 +871,7 @@ function copied(candidate) {
         if (failure !== "none") return;
         if (events !== 1 || event !== candidate) return stop("duplicate");
         if (event.defaultPrevented) return stop("cancelled");
+        if (strictRange && event.eventPhase !== Event.NONE) return stop("context");
         if (!sameContext()) return stop("context");
         signalled = true;
         channel.port1.close();
@@ -848,7 +886,8 @@ function snapshot() {
     const trusted = event?.isTrusted === true;
     const uncancelled = event !== null && !event.defaultPrevented;
     return {ok: failure === "none" && context && events === 1 && trusted && uncancelled && signalled,
-            unique: events === 1, trusted, uncancelled, context, signalled, failure};
+            unique: events === 1, trusted, uncancelled, context, signalled, failure,
+            dispatchExited: event?.eventPhase === Event.NONE};
 }
 window.addEventListener("copy", copied, {capture: true, passive: true});
 window.addEventListener("blur", event => { if (event.target === window) stop("blur"); }, {passive: true});
