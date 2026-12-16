@@ -521,8 +521,20 @@ final class PreviewScrollTrackProbe {
                                   hover: HoverEvidence, past target: Double) throws -> PreviewScrollTrackGroup.Sample {
         let role = trial.role
         let track = role == .hidden ? "reservedHidden" : "visible"
+        let usesFrames = trial.input == .halfScreen && hover.clock == .web
+        let frameBounds = usesFrames ? web.bounds : nil
+        let frameToken = usesFrames ? snapshotReplies.beginFrames() : nil
+        defer {
+            if let frameToken {
+                snapshotReplies.endFrames()
+                web.evaluateJavaScript("window.__md2TrackProbe?.stopFrames('\(frameToken)')")
+            }
+        }
         clickObservation = "phase=arm clock=\(hover.clock.rawValue)"
-        let before = try read(.click, expression: "window.__md2TrackProbe.arm('\(role.rawValue)')")
+        let arm = "window.__md2TrackProbe.arm('\(role.rawValue)')"
+        let before = try read(.click, expression: frameToken.map {
+            "(\(arm), window.__md2TrackProbe.start('\($0)'))"
+        } ?? arm)
         guard before.geometry == hover.sample.geometry, let baseline = before.proof,
               let layout = baseline["layout"] as? String,
               baseline["track"] as? String == track else {
@@ -556,7 +568,7 @@ final class PreviewScrollTrackProbe {
         var lastTick = pressTick
         var samples = 0
         var stable = DisplayStability()
-        let after = try wait(.click) { sample in
+        let after = try wait(.click, frameBounds: frameBounds, afterWebFrame: usesFrames ? before.frames : nil) { sample in
             self.clickObservation = "phase=sample clock=\(hover.clock.rawValue) routeMatches=false"
             guard sample.geometry.hasSameViewport(as: before.geometry), let current = try self.candidate(for: before.geometry),
                   current.matchesRoute(fresh) else { throw self.fail(.click, .hitChanged) }
@@ -566,6 +578,14 @@ final class PreviewScrollTrackProbe {
                   let integrity = proof["invalid"] as? Int, integrity == 0,
                   proof["track"] as? String == track else {
                 throw self.fail(.click, .trackUnproven)
+            }
+            if usesFrames {
+                guard events.prefix(5).allSatisfy({ (0...1).contains($0) }), (0...1).contains(events[6]) else {
+                    throw self.fail(.click, .trackUnproven)
+                }
+                // A report queued before the tracked release cannot supply a
+                // completion sample, even if it reaches the host afterward.
+                guard events.prefix(4).elementsEqual([1, 1, 1, 1]) else { return false }
             }
             if role == .witness {
                 guard let writes = proof["writes"] as? [String: Int],
@@ -670,12 +690,13 @@ final class PreviewScrollTrackProbe {
         }
     }
 
-    private func wait(_ stage: Stage, frameBounds: CGRect? = nil,
+    private func wait(_ stage: Stage, frameBounds: CGRect? = nil, afterWebFrame: Int? = nil,
                       until isReady: (Sample) throws -> Bool) throws -> Sample {
         var last: Sample?
         var error: Error?
         var sampledTick = display.count
         var frameDeadline = ContinuousClock.now + .milliseconds(600)
+        var lastWebFrame = afterWebFrame
         host.spin(until: {
             if frameBounds != nil, ContinuousClock.now >= frameDeadline {
                 do { _ = try requireEvaluation(nil, at: stage, step: "snapshot") }
@@ -693,6 +714,10 @@ final class PreviewScrollTrackProbe {
                     guard let frame = snapshotReplies.takeFrame() else { return false }
                     let response = try requireEvaluation(frame.map { $0 as Any? }, at: stage, step: "snapshot")
                     sample = try decodeSample(response, at: stage, tick: sampledTick, bounds: frameBounds)
+                    if let previousFrame = lastWebFrame {
+                        guard sample.frames > previousFrame else { return false }
+                        lastWebFrame = sample.frames
+                    }
                     frameDeadline = ContinuousClock.now + .milliseconds(600)
                 } else {
                     sample = try read(stage, expression: "window.__md2TrackProbe?.snapshot()")
@@ -989,7 +1014,7 @@ final class PreviewScrollTrackProbe {
           }
           window.__md2TrackProbe = {
             snapshot, arm: role => { trial = role; return snapshot(); },
-            start, stopFrames: () => { frameToken = null; }
+            start, stopFrames: token => { if (!token || token === frameToken) frameToken = null; }
           };
           return true;
         })()

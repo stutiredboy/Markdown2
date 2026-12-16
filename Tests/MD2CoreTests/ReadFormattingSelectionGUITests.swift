@@ -161,12 +161,29 @@ final class ReadFormattingSelectionGUITests: XCTestCase {
             harness.host(ContentView(document: harness.store, settings: harness.settings, onOpen: {}))
             let editor = try XCTUnwrap(harness.store.editorSession.textView)
             let target = (original as NSString).range(of: "Alpha")
+            func search(_ query: String, clearsNotice: Bool = false) throws {
+                harness.store.requestFind(.show)
+                harness.spin(until: { harness.queryField?.window === harness.window })
+                _ = try XCTUnwrap(harness.queryField?.window === harness.window ? harness.queryField : nil,
+                                  "The native Find field must be mounted before typing")
+                try harness.enterQuery(query)
+                let end = NSMaxRange((original as NSString).range(of: query))
+                func applied() -> Bool {
+                    guard let field = harness.queryField, field.window === harness.window else { return false }
+                    let displayed = field.currentEditor()?.string ?? field.stringValue
+                    return displayed == query && harness.store.editorSession.textView === editor
+                        && editor.window === harness.window
+                        && editor.selectedRange() == NSRange(location: end, length: 0)
+                        && editor.layoutManager?.temporaryAttribute(.backgroundColor, atCharacterIndex: end - 1,
+                                                                    effectiveRange: nil) != nil
+                        && (!clearsNotice || !harness.store.showsFormattingTargetNotice)
+                }
+                harness.spin(until: applied)
+                XCTAssertTrue(applied(), "Find must highlight the first \(query) match and land at its end")
+            }
             // A persisted search must not move the revealed formatting target
             // when the editor's new coordinator rebuilds its match index.
-            harness.store.requestFind(.show)
-            harness.spin()
-            try harness.enterQuery("Beta")
-            harness.spin(for: 0.4)
+            try search("Beta")
             try harness.press(.closeFind)
             editor.setSelectedRange(target)
             harness.store.requestMode(.read)
@@ -200,10 +217,7 @@ final class ReadFormattingSelectionGUITests: XCTestCase {
             rect.origin.y += editor.textContainerOrigin.y
             XCTAssertTrue(editor.visibleRect.intersects(rect), "the revealed source target must actually be visible")
             if renderedText == "Beta\n\nBeta" {
-                harness.store.requestFind(.show)
-                harness.spin()
-                try harness.enterQuery("Filler")
-                harness.spin(for: 0.4)
+                try search("Filler", clearsNotice: true)
                 XCTAssertFalse(harness.store.showsFormattingTargetNotice)
                 XCTAssertEqual(editor.selectedRange().location, NSMaxRange((original as NSString).range(of: "Filler")),
                                "a deliberate new search must still reveal its match")

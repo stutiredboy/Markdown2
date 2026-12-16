@@ -228,13 +228,44 @@ final class PreviewFactoryTests: XCTestCase {
         let method = PreviewCopySample.bare.method + "()"
         let ordinary = try PreviewCopyAdmission.prepare(source: source, bundle: bundle, sample: .bare,
                                                         method: method, environment: [:])
-        XCTAssertNil(try PreviewHostedLaunch.open(admission: ordinary, source: source, bundle: bundle, environment: [:]))
+        XCTAssertNil(try PreviewHostedLaunch.open(admission: ordinary, sample: .bare, source: source,
+                                                 bundle: bundle, environment: [:]))
         let marker = ["MD2_HOSTED_COPY_REQUIRED": "1", "MD2_HOSTED_COPY_LAUNCH": "/tmp/synthetic/launch"]
         let missing = ["GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request",
                        "GITHUB_REPOSITORY": "stutiredboy/Markdown2", "GITHUB_REF": "refs/pull/109/merge"]
         for rejected in [marker, missing] {
-            XCTAssertThrowsError(try PreviewHostedLaunch.open(admission: ordinary, source: source, bundle: bundle,
+            XCTAssertThrowsError(try PreviewHostedLaunch.open(admission: ordinary, sample: .bare, source: source, bundle: bundle,
                                                               environment: rejected))
+        }
+        for sample in PreviewCopySample.allCases {
+            let part = sample == .code ? "gui-copy-code" : "gui-copy-link"
+            let samples = sample == .code ? "code" : "bare,link"
+            let command = "swift test --disable-swift-testing --filter ^MD2CoreTests[.]NarrowPreviewGUITests/\(sample.method)$"
+            let valid = missing.merging(marker) { _, marker in marker }.merging([
+                "MD2_GUI_PART": part, "MD2_RUN_GUI_TESTS": "1", "MD2_EXPECT_PANDOC": "1",
+                "MD2_RUNNER_ENVIRONMENT": "github-hosted"
+            ]) { _, value in value }
+            func accepts(_ env: [String: String] = valid, command: String = command,
+                         samples: String = samples, supervised: Bool = false) -> Bool {
+                PreviewHostedLaunch.acceptsSelection(sample: sample, environment: env, supervised: supervised,
+                                                     command: command, samples: samples)
+            }
+            XCTAssertTrue(accepts())
+            XCTAssertFalse(accepts(command: "swift test --disable-swift-testing"))
+            XCTAssertFalse(accepts(samples: "bare,link,code"))
+            XCTAssertFalse(accepts(samples: sample == .code ? "bare,link" : "code"))
+            XCTAssertFalse(accepts(supervised: true))
+            for (key, value) in [
+                ("MD2_HOSTED_COPY_REQUIRED", nil), ("MD2_HOSTED_COPY_LAUNCH", nil),
+                ("MD2_GUI_PART", sample == .code ? "gui-copy-link" : "gui-copy-code"),
+                ("GITHUB_ACTIONS", "false"), ("MD2_RUNNER_ENVIRONMENT", "self-hosted"),
+                (ClipboardWitnessChannel.environmentKey, "synthetic"),
+                (PreviewCopyAdmission.phaseKey, "synthetic"), ("MD2_SYNTHETIC_PASTEBOARD_SEED", "synthetic")
+            ] {
+                var changed = valid
+                changed[key] = value
+                XCTAssertFalse(accepts(changed), key)
+            }
         }
     }
 
@@ -272,11 +303,39 @@ final class PreviewFactoryTests: XCTestCase {
                     XCTAssertEqual(imports, 2)
                     XCTAssertEqual(policy.rtf, expected)
                     XCTAssertTrue(policy.matches(.init(type: .rtf, bytes: expected)))
-                    if sample == .link { XCTAssertFalse(policy.matches(.init(type: .rtf, bytes: raw))) }
                     let other = hostedAttributedSample(fixture, size: 17)
                         .attributedSubstring(from: fixture.selection)
                     let different = try XCTUnwrap(other.rtf(from: NSRange(location: 0, length: other.length)))
-                    XCTAssertFalse(policy.matches(.init(type: .rtf, bytes: different)))
+                    if sample == .link {
+                        XCTAssertTrue(policy.matches(.init(type: .rtf, bytes: raw)))
+                        XCTAssertTrue(policy.matches(.init(type: .rtf, bytes: different)))
+                        let wrongTarget = String(decoding: different, as: UTF8.self).replacingOccurrences(
+                            of: "HYPERLINK \"\(plan.text)\"", with: "HYPERLINK \"https://wrong.test/\"")
+                        for badRTF in [Data(wrongTarget.utf8), Data(raw.dropLast()),
+                                       Data("{\\rtf1 {\\object \(plan.text)}}".utf8), raw + Data([10])] {
+                            XCTAssertFalse(policy.matches(.init(type: .rtf, bytes: badRTF)))
+                        }
+                        let html = String(decoding: plan.h, as: UTF8.self)
+                        let color = "color: var(--accent); "
+                        let style = html.replacingOccurrences(of: color, with: "").replacingOccurrences(
+                            of: ";\">", with: " ; color : \(theme.accent) \">")
+                        XCTAssertTrue(policy.matches(.init(type: .html, bytes: Data(style.utf8))))
+                        for invalid in [
+                            html.replacingOccurrences(of: "href=\"\(plan.text)\"", with: "href=\"https://wrong.test/\""),
+                            html.replacingOccurrences(of: color, with: color + color), String(html.dropLast()),
+                            "<!DOCTYPE html><body dir=\"ltr\">" + html + "</body>"
+                        ] {
+                            XCTAssertFalse(policy.matches(.init(type: .html, bytes: Data(invalid.utf8))))
+                        }
+                        let alternateMain = Data(("<!DOCTYPE html><body dir=\"ltr\">" + style + "</body>").utf8)
+                        let archiveType = PreviewCopyRepresentations.row166[0]
+                        let validArchive = try webArchive(alternateMain)
+                        XCTAssertTrue(policy.matches(.init(type: archiveType, bytes: validArchive)))
+                        let withResource = try webArchive(alternateMain, extras: ["WebSubresources": ["synthetic"]])
+                        XCTAssertFalse(policy.matches(.init(type: archiveType, bytes: withResource)))
+                    } else {
+                        XCTAssertFalse(policy.matches(.init(type: .rtf, bytes: different)))
+                    }
                     // WebKit constructs these as distinct CFMutableArrays.
                     for attachments: [String: Any] in [[:], ["WebSubresources": NSMutableArray()],
                         ["WebSubframeArchives": NSMutableArray()],

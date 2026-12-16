@@ -61,7 +61,8 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         let outerLink = URL(string: "https://example.com/outer-image-link")!
         var opened: [URL] = []
         try withPage("[![Linked image](context-image.png)](\(outerLink.absoluteString))", on: .preview,
-                     baseURL: directory, onOpenWithSystem: { opened.append($0) }) { webView in
+                     baseURL: directory, requiresForegroundWindow: true,
+                     onOpenWithSystem: { opened.append($0) }) { webView in
             let page = webView.url
             XCTAssertTrue(spin(5) {
                 (try? self.evaluate("document.querySelector('main img')?.complete && document.querySelector('main img')?.naturalWidth > 0",
@@ -71,14 +72,16 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             let imageSource = try XCTUnwrap(try evaluate("document.querySelector('main img').currentSrc", in: webView) as? String)
             try recordInput(in: webView)
             try useNativeMenu(on: "document.querySelector('main img')", in: webView,
-                              action: .openImage, copyIdentifiers: ["WKMenuItemIdentifierCopyImage", "WKMenuItemIdentifierCopyLink"])
+                              action: .openImage, copyIdentifiers: ["WKMenuItemIdentifierCopyImage", "WKMenuItemIdentifierCopyLink"],
+                              holdRightClick: true)
             XCTAssertTrue(spin(5) { opened == [image] },
                           "Open Image must resolve the image resource to its file, not the enclosing link")
             try assertContextEvent(in: webView, link: outerLink.absoluteString, image: imageSource)
 
             // The very same linked image also retains its ordinary Open Link.
             try useNativeMenu(on: "document.querySelector('main img')", in: webView,
-                              action: .openLink, copyIdentifiers: ["WKMenuItemIdentifierCopyImage", "WKMenuItemIdentifierCopyLink"])
+                              action: .openLink, copyIdentifiers: ["WKMenuItemIdentifierCopyImage", "WKMenuItemIdentifierCopyLink"],
+                              holdRightClick: true)
             XCTAssertTrue(spin(5) { opened == [image, outerLink] })
             try assertContextEvent(in: webView, link: outerLink.absoluteString, image: imageSource, count: 2)
             XCTAssertEqual(webView.url, page)

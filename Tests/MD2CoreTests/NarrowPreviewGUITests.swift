@@ -27,7 +27,7 @@ final class NarrowPreviewGUITests: XCTestCase {
                 try NativeTestClipboard.requireAvailable()
                 let admission = try copyAdmission(document.sample, method: #function)
                 try admission.requireGate(gate)
-                let launch = try hostedLaunch(admission)
+                let launch = try hostedLaunch(admission, sample: document.sample)
                 try gate?.authorizeWindow()
                 let host = InteractionTestWindow()
                 var closed = false
@@ -87,7 +87,7 @@ final class NarrowPreviewGUITests: XCTestCase {
             try NativeTestClipboard.requireAvailable()
             let gate = try hostGate(sample: .code, method: #function)
             let launch = PreviewHostedLaunch.requested(ProcessInfo.processInfo.environment)
-                ? try hostedLaunch(copyAdmission(.code, method: #function)) : nil
+                ? try hostedLaunch(copyAdmission(.code, method: #function), sample: .code) : nil
             let previousPolicy = try prepareKeyWindowHost()
             defer { _ = NSApp.setActivationPolicy(previousPolicy) }
             let hash = String(repeating: "0123456789abcdef", count: 4)
@@ -582,7 +582,7 @@ final class NarrowPreviewGUITests: XCTestCase {
             }
             if launch != nil {
                 try admission.checkPeer(witness)
-                let policy = try PreviewPolicyFactory.makeHosted(sample: sample, text: expected, href: href, page: page,
+                var policy = try PreviewPolicyFactory.makeHosted(sample: sample, text: expected, href: href, page: page,
                     check: check, context: { try probe.context({ 0 }, check) }, plan: { try probe.plan(check) },
                     reference: { plan, bound in
                         trace("reference-start")
@@ -593,8 +593,10 @@ final class NarrowPreviewGUITests: XCTestCase {
                         try installCopyTiming(token: timingToken, page: page, expected: expected, selector: sample.selector,
                                               web: web, check: check, strictRange: true)
                     })
+                policy.hostedRejection = { print($0.observation) }
+                let content = policy.hosted?.plan
                 validateBeforeBoard = {
-                    guard try probe.context({ 0 }, check), try probe.plan(check) == policy.hosted?.plan
+                    guard try probe.context({ 0 }, check), try probe.plan(check) == content
                     else { throw ClipboardFault.context }
                 }
                 trace("prepared")
@@ -710,8 +712,8 @@ final class NarrowPreviewGUITests: XCTestCase {
     }
 
 
-    private func hostedLaunch(_ admission: PreviewCopyAdmission) throws -> PreviewHostedLaunch? {
-        try PreviewHostedLaunch.open(admission: admission, source: #filePath,
+    private func hostedLaunch(_ admission: PreviewCopyAdmission, sample: PreviewCopySample) throws -> PreviewHostedLaunch? {
+        try PreviewHostedLaunch.open(admission: admission, sample: sample, source: #filePath,
             bundle: Bundle(for: NarrowPreviewGUITests.self).bundleURL, environment: ProcessInfo.processInfo.environment)
     }
 

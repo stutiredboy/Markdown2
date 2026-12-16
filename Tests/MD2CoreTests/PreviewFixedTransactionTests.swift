@@ -70,7 +70,8 @@ private final class ArchiveMemoryBoard: ClipboardBoard {
             self.dataReads.append(field)
             self.onRead?()
             return self.bytes[field]
-        }, check: check, expectedGeneration: expectedGeneration, diagnose: policy.hosted == nil)
+        }, check: check, expectedGeneration: expectedGeneration, diagnose: policy.hosted == nil,
+           hostedReject: policy.hostedRejection)
     }
 }
 
@@ -318,6 +319,109 @@ final class PreviewFixedTransactionTests: XCTestCase {
         XCTAssertTrue(validScope.didRestore)
         XCTAssertEqual(validBoard.clears, 2)
         XCTAssertEqual(validBoard.writes, 1)
+    }
+
+    func testHostedLinkEquivalenceDoesNotReleaseAFaultedBoard() throws {
+        let vectors = try FixedPreviewVectors()
+        let info = try XCTUnwrap(vectors.samples["link"])
+        let plan = info.plan
+        let service = AutolinkRTFFixture.service(plan.text)
+        let native = try XCTUnwrap(PreviewRTFReference.nativeAutolink(from: service, link: plan.text))
+        var reports: [HostedCaptureRejection] = []
+        var policy = try PreviewPolicyFactory.makeHosted(sample: .link, text: plan.text, href: plan.href, page: plan.page,
+            check: {}, context: { true }, plan: { plan }, reference: { _, bound in
+                try bound()
+                return native
+            },
+            install: { true })
+        policy.hostedRejection = { reports.append($0) }
+        let archive = try XCTUnwrap(policy.hosted?.archives.first)
+        let styled = Data(String(decoding: plan.h, as: UTF8.self)
+            .replacingOccurrences(of: "var(--accent)", with: plan.theme.accent).utf8)
+        func transaction(_ setup: (ArchiveMemoryBoard) -> Void = { _ in }) throws
+            -> (ControlledPasteboard, ArchiveMemoryBoard) {
+            let board = ArchiveMemoryBoard(info)
+            board.bytes[0] = archive
+            board.bytes[1] = service
+            board.bytes[2] = styled
+            setup(board)
+            let scope = try ControlledPasteboard(board: board, initial: .empty, clock: { 0 })
+            scope.setPreviewPolicy(policy)
+            let operation = scope.operation + 1
+            let timing = ControlledPasteboard.PreviewTiming(arm: { true }, awaitSignal: { [weak scope] in
+                guard let scope else { throw ClipboardFault.context }
+                try scope.bindHostedCompletion(operation: operation)
+                return true
+            }, valid: { true })
+            try scope.beginCopy(context: { true }, timing: timing)
+            try scope.dispatchCopy(context: { true }) {
+                board.publish()
+                return true
+            }
+            return (scope, board)
+        }
+        func counters(_ board: ArchiveMemoryBoard) -> [Int] {
+            [board.dataReads.count, board.stringReads, board.clears, board.writes, board.candidateCaptures,
+             board.genericCaptures, board.generation]
+        }
+        func assertStopped(_ scope: ControlledPasteboard, _ board: ArchiveMemoryBoard) {
+            let counts = counters(board)
+            expect(.stopped, try scope.pollPreviewCopy())
+            expect(.stopped, try scope.finish())
+            expect(.stopped, try scope.verifyTeardown())
+            XCTAssertEqual(counters(board), counts)
+            XCTAssertFalse(scope.didRestore)
+        }
+        let (drift, oldBoard) = try transaction()
+        XCTAssertTrue(try drift.pollPreviewCopy())
+        oldBoard.bytes[2] = plan.h
+        expect(.representationBytes, try drift.observeCopy(context: { true }))
+        XCTAssertEqual(reports, [.init(sample: .link, stage: .recheck, field: .html, reason: .drift)])
+        assertStopped(drift, oldBoard)
+        let oldCounts = counters(oldBoard)
+
+        let sentinel = "https://wrong.test/synthetic-sentinel"
+        let (wrong, wrongBoard) = try transaction {
+            let wrongTarget = String(decoding: service, as: UTF8.self).replacingOccurrences(
+                of: "HYPERLINK \"\(plan.text)\"", with: "HYPERLINK \"\(sentinel)\"")
+            $0.bytes[1] = Data(wrongTarget.utf8)
+        }
+        reports.removeAll()
+        expect(.incomplete, try wrong.pollPreviewCopy())
+        XCTAssertEqual(wrongBoard.dataReads, [0, 1])
+        XCTAssertEqual(wrongBoard.stringReads, 0)
+        XCTAssertEqual(reports.map(\.observation),
+                       ["MD2_PREVIEW_HOSTED_REJECT sample=link stage=first field=rtf reason=rtfStructure"])
+        assertStopped(wrong, wrongBoard)
+
+        let (wrongText, textBoard) = try transaction { $0.nativeText = sentinel }
+        reports.removeAll()
+        expect(.incomplete, try wrongText.pollPreviewCopy())
+        XCTAssertEqual(textBoard.stringReads, 1)
+        XCTAssertEqual(reports, [.init(sample: .link, stage: .nativeFirst, field: .text, reason: .nativeMismatch)])
+        assertStopped(wrongText, textBoard)
+
+        let (wrongLayout, layoutBoard) = try transaction { $0.itemTypes.reverse() }
+        expect(.unapproved, try wrongLayout.pollPreviewCopy())
+        XCTAssertTrue(layoutBoard.dataReads.isEmpty)
+        assertStopped(wrongLayout, layoutBoard)
+
+        let (newGeneration, generationBoard) = try transaction()
+        generationBoard.publish()
+        expect(.ownership, try newGeneration.pollPreviewCopy())
+        XCTAssertTrue(generationBoard.dataReads.isEmpty)
+        assertStopped(newGeneration, generationBoard)
+
+        let (valid, newBoard) = try transaction()
+        XCTAssertTrue(try valid.pollPreviewCopy())
+        try valid.observeCopy(context: { true })
+        XCTAssertTrue(try valid.consumeCopy(expected: plan.text))
+        try valid.finish()
+        try valid.verifyTeardown()
+        XCTAssertTrue(valid.didRestore)
+        XCTAssertEqual(newBoard.clears, 2)
+        XCTAssertEqual(newBoard.stringReads, 2)
+        XCTAssertEqual(counters(oldBoard), oldCounts)
     }
 
     func testMissingProofTimingProtectionAndCleanupNeverReadOrWrite() throws {

@@ -107,7 +107,8 @@ struct AppKitClipboardBoard: ClipboardBoard {
             guard let types = board.types, let items = board.pasteboardItems else { return nil }
             return (types, items)
         }, types: { $0.types }, data: { $0.data(forType: $1) }, check: check,
-                           expectedGeneration: expectedGeneration, diagnose: policy.hosted == nil)
+                           expectedGeneration: expectedGeneration, diagnose: policy.hosted == nil,
+                           hostedReject: policy.hostedRejection)
     }
 
     // The caller supplies the types of a known, eagerly materialized fixture.
@@ -408,7 +409,11 @@ final class ControlledPasteboard {
             owned = next
             state = .written
             try verify(owned)
-            guard try readPreviewString() == preview.text else { throw ClipboardFault.incomplete }
+            let native = try readPreviewString()
+            guard native == preview.text else {
+                rejectHostedString(native, stage: .nativeFirst)
+                throw ClipboardFault.incomplete
+            }
             try verify(owned)
             return true
         }
@@ -430,7 +435,11 @@ final class ControlledPasteboard {
             try requirePreviewTiming()
         }
         return try consume {
-            guard try readPreviewString() == expected else { throw ClipboardFault.consumer }
+            let native = try readPreviewString()
+            guard native == expected else {
+                rejectHostedString(native, stage: .nativeConsume)
+                throw ClipboardFault.consumer
+            }
             try requirePreviewTiming()
             return true
         }
@@ -452,6 +461,12 @@ final class ControlledPasteboard {
         try requirePreviewTiming()
         guard board.generation == owned.generation else { throw ClipboardFault.ownership }
         return result
+    }
+
+    private func rejectHostedString(_ native: String?, stage: HostedCaptureRejection.Stage) {
+        guard let preview, let hosted = preview.hosted else { return }
+        preview.hostedRejection?(.init(sample: hosted.plan.sample, stage: stage, field: .text,
+                                      reason: native == nil ? .nativeNil : .nativeMismatch))
     }
 
     private func requirePreviewTiming() throws {

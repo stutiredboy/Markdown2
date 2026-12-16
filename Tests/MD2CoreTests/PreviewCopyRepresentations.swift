@@ -37,6 +37,7 @@ struct PreviewCopyRepresentations {
     var dedicatedContent: DedicatedContentPlan? = nil
     var dedicatedRejection: ((DedicatedCaptureRejection) -> Void)? = nil
     var hosted: HostedContent? = nil
+    var hostedRejection: ((HostedCaptureRejection) -> Void)? = nil
     var isDedicated: Bool { rtf != nil && hosted == nil }
     var requiresTiming: Bool { isDedicated || hosted != nil }
 
@@ -63,26 +64,53 @@ struct PreviewCopyRepresentations {
 
     func matches(_ value: ClipboardContents.Representation) -> Bool {
         if isDedicated && dedicatedMarkup(value.type) { return dedicatedFailure(value) == nil }
+        if let hosted { return hostedFailure(value, content: hosted) == nil }
         let bytes = value.bytes
         switch value.type {
         case Self.archive, Self.archiveAlias:
-            if let hosted {
-                return value.type == Self.archive && hosted.archives.contains(bytes)
-                    && (try? dedicatedArchive(bytes)) == hosted.plan.wMain
-            }
             return archiveMatches(bytes)
         case .rtf:
             return rtf == bytes
         case Self.utf16:
-            return requiresTiming && bytes == Data([0xff, 0xfe]) + Data(text.utf16.flatMap {
-                [UInt8(truncatingIfNeeded: $0), UInt8(truncatingIfNeeded: $0 >> 8)]
-            })
+            return requiresTiming && bytes == utf16Bytes
         case Self.custom:
             return requiresTiming && Self.customVectors.contains(bytes)
         default:
-            if let hosted, value.type == .html { return bytes == hosted.plan.h }
             if NativeTestClipboard.textTypes.contains(value.type) { return bytes == Data(text.utf8) }
             return NativeTestClipboard.htmlTypes.contains(value.type) && htmlMatches(bytes, archive: false)
+        }
+    }
+
+    private var utf16Bytes: Data {
+        Data([0xff, 0xfe]) + Data(text.utf16.flatMap {
+            [UInt8(truncatingIfNeeded: $0), UInt8(truncatingIfNeeded: $0 >> 8)]
+        })
+    }
+
+    private func hostedFailure(_ value: ClipboardContents.Representation,
+                               content: HostedContent) -> HostedCaptureRejection.Reason? {
+        let bytes = value.bytes
+        let plan = content.plan
+        let link = plan.sample == .link && plan.href == plan.text && plan.text == DedicatedContentPlan.link
+            && plan.evidenceMatches(text: text, href: href, page: page)
+        switch value.type {
+        case Self.archive, Self.archiveAlias:
+            guard value.type == Self.archive, link || content.archives.contains(bytes),
+                  let main = try? dedicatedArchive(bytes) else { return .archiveEnvelope }
+            return main == plan.wMain || (link && plan.matchesHostedLinkMarkup(main, archive: true)) ? nil : .archiveMain
+        case .rtf:
+            if bytes == rtf { return nil }
+            return link && (PreviewRTFReference.acceptsStructure(bytes, text: plan.text, href: nil)
+                || PreviewRTFReference.acceptsStructure(bytes, text: plan.text, href: plan.href)) ? nil : .rtfStructure
+        case .html:
+            if bytes == plan.h || (link && plan.matchesHostedLinkMarkup(bytes, archive: false)) { return nil }
+            return plan.sample == .link ? .linkMarkup : .html
+        case Self.custom:
+            return Self.customVectors.contains(bytes) ? nil : .custom
+        case Self.utf16:
+            return bytes == utf16Bytes ? nil : .utf16
+        default:
+            return NativeTestClipboard.textTypes.contains(value.type) && bytes == Data(text.utf8) ? nil : .text
         }
     }
 
@@ -98,7 +126,8 @@ struct PreviewCopyRepresentations {
     func capture<Item>(reference: ClipboardSample?, generation: () -> Int,
                        metadata: () -> ([PasteType], [Item])?, types: (Item) -> [PasteType],
                        data: (Item, PasteType) -> Data?, check: () throws -> Void,
-                       expectedGeneration: Int? = nil, diagnose: Bool = true) throws -> ClipboardSample {
+                       expectedGeneration: Int? = nil, diagnose: Bool = true,
+                       hostedReject: ((HostedCaptureRejection) -> Void)? = nil) throws -> ClipboardSample {
         let before: Int
         func reject(_ cause: DedicatedContentFailure, index: Int? = nil, requested: Int? = nil,
                     boardShape: Bool? = nil, rowShape: Bool? = nil) {
@@ -172,19 +201,34 @@ struct PreviewCopyRepresentations {
             }
         }
         var captured: [ClipboardContents.Representation] = []
+        func rejectHosted(_ reason: HostedCaptureRejection.Reason, index: Int) {
+            guard let hosted, let hostedReject else { return }
+            hostedReject(.init(sample: hosted.plan.sample, stage: reference == nil ? .first : .recheck,
+                               field: DedicatedCaptureRejection.Field.allCases[index], reason: reason))
+        }
         for (index, type) in row.enumerated() {
             try checkGeneration(index)
             let result = data(item, type)
             if hosted != nil { try checkGeneration(index, didRead: true) }
             guard let bytes = result else {
+                rejectHosted(.absent, index: index)
                 reject(.missingData, index: index, boardShape: true, rowShape: true)
                 throw ClipboardFault.unreadable
             }
             if hosted == nil { try checkGeneration(index, didRead: true) }
             let value = ClipboardContents.Representation(type: type, bytes: bytes.withUnsafeBytes { Data($0) })
             if let previous, previous[index] != value {
+                rejectHosted(.drift, index: index)
                 reject(.representationDrift, index: index, boardShape: true, rowShape: true)
                 throw ClipboardFault.representationBytes
+            }
+            if let hosted {
+                if let failure = hostedFailure(value, content: hosted) {
+                    rejectHosted(failure, index: index)
+                    throw ClipboardFault.incomplete
+                }
+                captured.append(value)
+                continue
             }
             let checkedMarkup = isDedicated && dedicatedMarkup(type)
             let failure = checkedMarkup ? dedicatedFailure(value) : nil
@@ -588,7 +632,26 @@ struct PreviewHostedLaunch {
             && environment["GITHUB_REF"] == "refs/pull/109/merge"
     }
 
-    static func open(admission: PreviewCopyAdmission, source: String, bundle: URL,
+    static func acceptsSelection(sample: PreviewCopySample, environment: [String: String], supervised: Bool,
+                                 command: String, samples: String) -> Bool {
+        let part = sample == .code ? "gui-copy-code" : "gui-copy-link"
+        let filter = "^MD2CoreTests[.]NarrowPreviewGUITests/\(sample.method)$"
+        return environment["GITHUB_ACTIONS"] == "true" && environment["MD2_HOSTED_COPY_REQUIRED"] == "1"
+            && environment["MD2_HOSTED_COPY_LAUNCH"] != nil
+            && environment["MD2_RUNNER_ENVIRONMENT"] == "github-hosted"
+            && environment["GITHUB_EVENT_NAME"] == "pull_request"
+            && environment["GITHUB_REPOSITORY"] == "stutiredboy/Markdown2"
+            && environment["GITHUB_REF"] == "refs/pull/109/merge"
+            && environment["MD2_RUN_GUI_TESTS"] == "1" && environment["MD2_EXPECT_PANDOC"] == "1"
+            && !supervised && environment[PreviewCopyAdmission.phaseKey] == nil
+            && environment[ClipboardWitnessChannel.environmentKey] == nil
+            && environment["MD2_SYNTHETIC_PASTEBOARD_SEED"] == nil
+            && environment["MD2_GUI_PART"] == part
+            && command == "swift test --disable-swift-testing --filter \(filter)"
+            && samples == (sample == .code ? "code" : "bare,link")
+    }
+
+    static func open(admission: PreviewCopyAdmission, sample: PreviewCopySample, source: String, bundle: URL,
                      environment: [String: String]) throws -> Self? {
         guard requested(environment) else { return nil }
         #if arch(arm64)
@@ -598,14 +661,6 @@ struct PreviewHostedLaunch {
         #endif
         let files = FileManager.default
         guard arm64, ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 26,
-              environment["GITHUB_ACTIONS"] == "true", environment["MD2_HOSTED_COPY_REQUIRED"] == "1",
-              environment["GITHUB_EVENT_NAME"] == "pull_request",
-              environment["GITHUB_REPOSITORY"] == "stutiredboy/Markdown2",
-              environment["GITHUB_REF"] == "refs/pull/109/merge",
-              environment["MD2_RUN_GUI_TESTS"] == "1", environment["MD2_EXPECT_PANDOC"] == "1",
-              !admission.supervised, environment[PreviewCopyAdmission.phaseKey] == nil,
-              environment[ClipboardWitnessChannel.environmentKey] == nil,
-              environment["MD2_SYNTHETIC_PASTEBOARD_SEED"] == nil,
               let temp = environment["RUNNER_TEMP"].flatMap(PreviewCopyAdmission.canonical),
               let work = environment["GITHUB_WORKSPACE"].flatMap(PreviewCopyAdmission.canonical),
               let actualSource = PreviewCopyAdmission.canonical(source),
@@ -628,7 +683,8 @@ struct PreviewHostedLaunch {
         guard fields.count == 11, fields[0] == environment["GITHUB_RUN_ID"],
               fields[1] == environment["GITHUB_RUN_ATTEMPT"], fields[2] == environment["GITHUB_SHA"],
               fields[3] == work, let stepPID = pid_t(fields[4]), let runnerPID = pid_t(fields[5]),
-              fields[9] == "swift test --disable-swift-testing", fields[10] == "bare,link,code",
+              acceptsSelection(sample: sample, environment: environment, supervised: admission.supervised,
+                               command: fields[9], samples: fields[10]),
               let step = PreviewProcesses.link(stepPID), step.parent == runnerPID,
               step.stamp.executable == "/bin/bash", step.stamp.uid == getuid(),
               let runner = PreviewProcesses.link(runnerPID), runner.stamp.uid == step.stamp.uid,
@@ -680,6 +736,24 @@ enum DedicatedContentFailure: String, Error {
     case unprovenProfile, envelope, decode, rawKeys, dictionaryType, attachments
     case url, mime, encoding, frame, data, archiveMain, htmlBytes, order, stopped
     case metadata, layout, ownership, generation, missingData, emptyRepresentation, representationDrift, representationContent
+}
+
+struct HostedCaptureRejection: Equatable {
+    enum Stage: String { case first, recheck, nativeFirst, nativeConsume }
+    enum Reason: String {
+        case archiveEnvelope, archiveMain, linkMarkup, rtfStructure, html, text, custom, utf16
+        case absent, drift, nativeNil, nativeMismatch
+    }
+
+    let sample: PreviewCopySample
+    let stage: Stage
+    let field: DedicatedCaptureRejection.Field
+    let reason: Reason
+
+    var observation: String {
+        "MD2_PREVIEW_HOSTED_REJECT sample=\(sample.rawValue) stage=\(stage.rawValue) "
+            + "field=\(field.rawValue) reason=\(reason.rawValue)"
+    }
 }
 
 struct DedicatedCaptureRejection: Equatable {

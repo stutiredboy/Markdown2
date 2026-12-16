@@ -50,7 +50,7 @@ jobs:
       # HTML paste test keeps the production one-second conversion budget.
       # Every exclusion below has a mandatory isolated gate before packaging.
       - name: Run default tests (GUI suites run in gui-tests)
-        run: swift test --skip 'P1RegressionTests.renderingYieldsMainActorAndLatestRevisionWins' --skip 'InlineRenderingPerformanceTests' --skip 'SelfContainedHTMLExportTests.exportImageBuilderRunsOffMainActorWhileInputCanContinue' --skip 'BlockRenderingPerformanceTests' --skip 'LiteralReplacementPerformanceTests' --skip 'DispatchSourceFileWatcherTests' --skip 'MarkdownPasteResidualRegressionTests.largePrefixWithManyNodesUsesIncrementalOutputAccounting'
+        run: swift test --skip 'P1RegressionTests.renderingYieldsMainActorAndLatestRevisionWins' --skip 'InlineRenderingPerformanceTests' --skip 'SelfContainedHTMLExportTests.exportImageBuilderRunsOffMainActorWhileInputCanContinue' --skip 'BlockRenderingPerformanceTests' --skip 'LiteralReplacementPerformanceTests' --skip 'DispatchSourceFileWatcherTests' --skip 'MarkdownPasteResidualRegressionTests.largePrefixWithManyNodesUsesIncrementalOutputAccounting' --skip 'WebDocumentLoaderTests.thousandsOfRelativeLinksRewriteWithoutQuadraticGrowth'
 
       - name: Verify inline scaling ratios in isolation
         run: swift test --filter 'InlineRenderingPerformanceTests'
@@ -72,6 +72,9 @@ jobs:
 
       - name: Verify large HTML paste accounting in isolation
         run: swift test --filter 'MarkdownPasteResidualRegressionTests.largePrefixWithManyNodesUsesIncrementalOutputAccounting'
+
+      - name: Verify relative link rewriting in isolation
+        run: swift test --filter 'WebDocumentLoaderTests.thousandsOfRelativeLinksRewriteWithoutQuadraticGrowth'
 
       - name: Build and package without installing or publishing
         env:
@@ -145,6 +148,13 @@ jobs:
           compression-level: 0
 
   gui-tests:
+    name: ${{ matrix.part == 'all' && 'gui-tests' || matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON((github.event_name == 'pull_request' && github.repository == 'stutiredboy/Markdown2' && github.ref == 'refs/pull/109/merge') && '["gui-tests","gui-copy-link","gui-copy-code"]' || '["all"]') }}
+    env:
+      MD2_GUI_PART: ${{ matrix.part }}
     # The MD2_RUN_GUI_TESTS suites guard failures that throw nothing: dark or
     # clipped PDFs, a Settings window that opens itself at launch, gutters that
     # stop drawing, undo that crashes after a mode switch. GitHub's macOS
@@ -184,6 +194,7 @@ jobs:
         run: defaults write -g AppleKeyboardUIMode -int 2
 
       - name: Verify the export menu without Pandoc
+        if: ${{ matrix.part == 'all' || matrix.part == 'gui-tests' }}
         env:
           MD2_RUN_GUI_TESTS: "1"
           MD2_EXPECT_PANDOC: "0"
@@ -191,6 +202,10 @@ jobs:
           set -euo pipefail
           swift test --disable-swift-testing --filter 'MenuLanguageGUITests.testExportMenuInvokesWordAndEPUBConversion' 2>&1 | tee "$RUNNER_TEMP/conversion-menu-without-pandoc.log"
           grep -F "MenuLanguageGUITests testExportMenuInvokesWordAndEPUBConversion]' passed" "$RUNNER_TEMP/conversion-menu-without-pandoc.log"
+
+      - name: Build the isolated clipboard suites
+        if: ${{ matrix.part == 'gui-copy-link' || matrix.part == 'gui-copy-code' }}
+        run: swift build --build-tests
 
       - name: Install Pandoc for the conversion acceptance tests
         run: brew install pandoc
@@ -215,8 +230,18 @@ jobs:
           MD2_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -o pipefail
+          a='^MD2CoreTests[.]NarrowPreviewGUITests/testBareHashAndAutomaticLinkWrapAndCopyWithoutPageOverflow$'
+          b='^MD2CoreTests[.]NarrowPreviewGUITests/testLongInlineHashWrapsAndCopiesExactlyWhileWideBlocksScrollLocally$'
+          case "$MD2_GUI_PART" in
+            all)           args=() ;;
+            gui-tests)     args=(--skip "$a" --skip "$b") ;;
+            gui-copy-link) args=(--filter "$a"); samples=bare,link ;;
+            gui-copy-code) args=(--filter "$b"); samples=code ;;
+            *) exit 1 ;;
+          esac
           if [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_REPOSITORY" == stutiredboy/Markdown2 &&
                 "$GITHUB_REF" == refs/pull/109/merge ]]; then
+            [[ "$MD2_GUI_PART" != all ]] || exit 1
             export NSUnbufferedIO=YES
             export MD2_HOSTED_COPY_REQUIRED=1
             prepare_hosted_copy() {
@@ -244,22 +269,33 @@ jobs:
               [[ "$swift" == "$developer/"* && "$xctest" == "$developer/"* ]] || return 1
 
               # The managed runner dedicates its logged-in VM to this serial
-              # synthetic job. The preflight has exited and the remaining
-              # GUI command is the only desktop workload this launcher starts.
+              # synthetic job. This is the only desktop workload the
+              # isolated job starts.
               lock="$(cd "$RUNNER_TEMP" && pwd -P)/md2-preview-copy-$(id -u).lock"
               mkdir -m 700 "$lock" || return 1
               md2_copy_lock="$lock"
               trap 'rm -f "$md2_copy_lock/launch"; rmdir "$md2_copy_lock"' EXIT
               (umask 077; printf '%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" \
                 "$workspace" "$$" "$PPID" "$developer" "$swift" "$xctest" \
-                'swift test --disable-swift-testing' 'bare,link,code' > "$lock/launch") || return 1
+                "swift test --disable-swift-testing --filter ${args[1]}" "$samples" > "$lock/launch") || return 1
               export MD2_HOSTED_COPY_LAUNCH="$lock/launch"
             }
-            if ! prepare_hosted_copy; then
+            swift test list --skip-build --disable-swift-testing > "$RUNNER_TEMP/gui-all.txt" || exit 1
+            python3 Scripts/gui_test_partition.py plan "$MD2_GUI_PART" "$RUNNER_TEMP/gui-all.txt" "$RUNNER_TEMP/gui-part.txt" || exit 1
+            if [[ "$MD2_GUI_PART" != gui-tests ]] && ! prepare_hosted_copy; then
               echo "::error::Hosted synthetic clipboard preparation failed"
+              exit 1
             fi
+          elif [[ "$MD2_GUI_PART" != all ]]; then
+            exit 1
           fi
-          swift test --disable-swift-testing 2>&1 | tee "$RUNNER_TEMP/gui-tests.log"
+          if swift test --disable-swift-testing "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/gui-tests.log"; then
+            rc=("${PIPESTATUS[@]}")
+          else
+            rc=("${PIPESTATUS[@]}")
+          fi
+          if [[ "${rc[0]}" -ne 0 ]]; then exit "${rc[0]}"; fi
+          exit "${rc[1]}"
 
       # A skipped GUI test passes green, so every skip must be one the
       # allowlist expects on this runner.
@@ -269,10 +305,19 @@ jobs:
           set -euo pipefail
           # Missing optional Pandoc is allowed only for developer runs.
           sed '/| Pandoc not installed\./d' .github/gui-expected-skips.txt > "$RUNNER_TEMP/gui-expected-skips.txt"
-          python3 Scripts/check_test_skips.py "$RUNNER_TEMP/gui-tests.log" "$RUNNER_TEMP/gui-expected-skips.txt"
+          if [[ "$MD2_GUI_PART" == all ]]; then
+            python3 Scripts/check_test_skips.py "$RUNNER_TEMP/gui-tests.log" "$RUNNER_TEMP/gui-expected-skips.txt"
+          else
+            skip_rc=0
+            partition_rc=0
+            python3 Scripts/check_test_skips.py "$RUNNER_TEMP/gui-tests.log" "$RUNNER_TEMP/gui-expected-skips.txt" --expected-tests "$RUNNER_TEMP/gui-part.txt" || skip_rc=$?
+            python3 Scripts/gui_test_partition.py verify "$MD2_GUI_PART" "$RUNNER_TEMP/gui-part.txt" "$RUNNER_TEMP/gui-tests.log" || partition_rc=$?
+            if [[ "$skip_rc" -ne 0 ]]; then exit "$skip_rc"; fi
+            exit "$partition_rc"
+          fi
 
   # This read-only consumer runs in PRs and tags. It verifies job output and
-  # artifact handoff only after both test jobs succeed.
+  # artifact handoff only after the build and all GUI jobs succeed.
   artifact-handoff:
     needs: [build-test-package, gui-tests]
     runs-on: ubuntu-latest

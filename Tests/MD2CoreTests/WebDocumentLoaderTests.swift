@@ -59,8 +59,8 @@ struct WebDocumentLoaderTests {
                                   count: count)
             let start = ContinuousClock.now
             let result = LocalLinkHTMLRewriter.rewrite(html, baseURL: directory)
-            #expect(result.components(separatedBy: "file:///tmp/md2-links/chapter.md").count == count + 1)
             let elapsed = start.duration(to: .now)
+            #expect(result.components(separatedBy: "file:///tmp/md2-links/chapter.md").count == count + 1)
             #expect(result.utf8.elementsEqual(expected.utf8))
             return elapsed
         }
