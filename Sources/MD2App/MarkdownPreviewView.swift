@@ -336,6 +336,9 @@ struct MarkdownPreviewView: NSViewRepresentable {
             var target = event.target;
             var link = target && target.closest ? target.closest('a') : null;
             if (!link) { return; }
+            // AppKit may deliver the Control-click release after menu tracking.
+            // That release belongs to the context gesture, including on links.
+            if (event.ctrlKey) { event.preventDefault(); return; }
             var href = link.getAttribute('href') || link.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
             if (!href) { return; }
             var url;
@@ -2157,6 +2160,7 @@ struct MarkdownPreviewView: NSViewRepresentable {
         private var pendingCaptureID = 0
         private var pendingCaptureCompletion: ((PreviewViewportReader.Position?) -> Void)?
         private var captureTimeoutWorkItem: DispatchWorkItem?
+        private var pendingModeCapture: (token: String, accept: (Any?) -> Void)?
 
         enum ModeCaptureOutcome: String {
             case unavailable, pending, timedOut, stale, unavailableReply, retained, moved
@@ -2168,6 +2172,7 @@ struct MarkdownPreviewView: NSViewRepresentable {
         /// the mode switch return the old editor bookmark prematurely.
         fileprivate func capturePositionForModeSwitch(in webView: WKWebView,
                                                       completion: @escaping (PreviewViewportReader.Position?) -> Void) {
+            guard pendingModeCapture == nil else { completion(nil); return }
             guard resourceContextIsActive, !hasContentInFlight, acceptsFindHost(webView),
                   let page = documentLoader.documentPageURL else {
                 modeCaptureOutcome = .unavailable
@@ -2177,23 +2182,18 @@ struct MarkdownPreviewView: NSViewRepresentable {
             let generation = liveUpdateGeneration
             let revision = textRevision
             let window = webView.window.map(ObjectIdentifier.init)
+            let navigation = documentLoader.currentNavigation
+            let token = UUID().uuidString
             let deadline = DispatchTime.now() + Self.captureTimeout
-            var answered = false
             modeCaptureOutcome = .pending
             func finish(_ result: PreviewViewportReader.Position?, as outcome: ModeCaptureOutcome) {
-                guard !answered else { return }
-                answered = true
+                guard pendingModeCapture?.token == token else { return }
+                pendingModeCapture = nil
                 modeCaptureOutcome = outcome
                 completion(result)
             }
             let timeout = DispatchWorkItem { finish(nil, as: .timedOut) }
-            DispatchQueue.main.asyncAfter(deadline: deadline, execute: timeout)
-
-            let pageLiteral = Self.jsStringLiteral(page.absoluteString)
-            webView.evaluateJavaScript("""
-                location.href.split('#')[0] === \(pageLiteral) ? window.__md2CaptureAnchor?.() : null
-                """) { [weak webView] result, error in
-                guard !answered else { return }
+            pendingModeCapture = (token, { [weak webView] result in
                 timeout.cancel()
                 guard DispatchTime.now() < deadline else {
                     finish(nil, as: .timedOut)
@@ -2201,17 +2201,35 @@ struct MarkdownPreviewView: NSViewRepresentable {
                 }
                 guard let webView, self.acceptsFindHost(webView), self.resourceContextIsActive,
                       !self.hasContentInFlight, self.documentLoader.documentPageURL == page,
+                      self.documentLoader.currentNavigation === navigation,
                       self.liveUpdateGeneration == generation, self.textRevision == revision,
                       webView.window.map(ObjectIdentifier.init) == window else {
                     finish(nil, as: .stale)
                     return
                 }
-                guard error == nil, let position = Self.captureResult(result) else {
+                guard let position = Self.captureResult(result) else {
                     finish(nil, as: .unavailableReply)
                     return
                 }
                 finish(position, as: position.movedFromAnchor ? .moved : .retained)
-            }
+            })
+            DispatchQueue.main.asyncAfter(deadline: deadline, execute: timeout)
+            // Deliver the live result through the viewport message handler.
+            // It can run as soon as the page samples its position, before the
+            // separate JavaScript evaluation completion is dispatched.
+            let pageLiteral = Self.jsStringLiteral(page.absoluteString)
+            webView.evaluateJavaScript("""
+                (() => {
+                    let position = null;
+                    try {
+                        if (location.href.split('#')[0] === \(pageLiteral)) {
+                            position = window.__md2CaptureAnchor?.() ?? null;
+                        }
+                    } catch (_) {}
+                    window.webkit.messageHandlers.\(MarkdownPreviewView.anchorMessageName)
+                        .postMessage({modeCapture: "\(token)", position});
+                })();
+                """, completionHandler: nil)
         }
 
         private static func captureResult(_ result: Any?) -> PreviewViewportReader.Position? {
@@ -2572,6 +2590,12 @@ struct MarkdownPreviewView: NSViewRepresentable {
             case MarkdownPreviewView.anchorMessageName:
                 guard message.world == .page, let webView = message.webView, acceptsFindHost(webView),
                       let body = message.body as? [String: Any] else { return }
+                if let token = body["modeCapture"] as? String {
+                    if messageIsFromCurrentPage(message), let request = pendingModeCapture, request.token == token {
+                        request.accept(body["position"])
+                    }
+                    return
+                }
                 if body["interaction"] as? Bool == true {
                     if holdsReadingPosition && (messageIsFromCurrentPage(message) || messageIsFromOutgoingPage(message, in: webView)) {
                         onPausedInteraction()

@@ -6,6 +6,37 @@ import XCTest
 @testable import MD2App
 
 final class PreviewGUIDiagnosticTests: XCTestCase {
+    @MainActor private final class SnapshotPageLoad: NSObject, WKNavigationDelegate {
+        var finished = false
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finished = true }
+    }
+
+    @MainActor func testTrackSnapshotsUseTheBoundMainFrameReply() throws {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        let web = WKWebView(frame: .zero, configuration: configuration)
+        let snapshots = PreviewTrackSnapshotReplies(web: web)
+        let messages = configuration.userContentController
+        messages.add(snapshots, contentWorld: .page, name: PreviewTrackSnapshotReplies.name)
+        defer { messages.removeScriptMessageHandler(forName: PreviewTrackSnapshotReplies.name, contentWorld: .page) }
+        let load = SnapshotPageLoad()
+        web.navigationDelegate = load
+        web.loadHTMLString("<!doctype html><p>snapshot fixture</p>", baseURL: nil)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !load.finished, ContinuousClock.now < deadline {
+            _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        _ = try XCTUnwrap(load.finished ? web : nil)
+        XCTAssertNil(web.window)
+        let result = try XCTUnwrap(snapshots.request("""
+            window.webkit.messageHandlers.\(PreviewTrackSnapshotReplies.name)
+                .postMessage({token: "different request", payload: "wrong"});
+            return document.querySelector('p').textContent;
+            """))
+        XCTAssertEqual(try result.get(), "snapshot fixture")
+        XCTAssertThrowsError(try XCTUnwrap(snapshots.request("throw new Error('read failed');")).get())
+    }
+
     @MainActor func testModeSwitchOwnsItsCaptureAndRejectsLateOrReplacedPages() throws {
         let source = (1...100).map { "Ordinary draft paragraph \($0)." }.joined(separator: "\n\n")
         let rendered = MarkdownRenderer().render(source, assetMode: .appScheme)
@@ -283,6 +314,13 @@ final class PreviewGUIDiagnosticTests: XCTestCase {
             XCTAssertEqual(requested, expectedRequests == 1)
             XCTAssertEqual(order, ["events", "sample"] + (expectedRequests == 1 ? ["activate"] : []))
         }
+        var activation = InteractionTestWindow.OrdinaryWindowActivation()
+        var attempts = 0
+        for key in [true, false, false] {
+            activation.update(deliverEvents: {}, windowState: { (true, key) }, activate: { attempts += 1 })
+            XCTAssertEqual(activation.requested, !key)
+        }
+        XCTAssertEqual(attempts, 1, "Only a later loss of this fixture's key window needs activation")
     }
 
     @MainActor func testReviewedNativeInventoryHasExactWireBytesIndependentOfJSONFormatting() throws {

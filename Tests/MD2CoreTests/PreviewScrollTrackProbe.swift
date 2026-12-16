@@ -4,6 +4,45 @@ import WebKit
 import XCTest
 @testable import MD2App
 
+/// One outstanding read from the real page, delivered by its script message
+/// while AppKit and WebKit are processing the display or pointer events.
+@MainActor
+final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
+    static let name = "md2TrackSnapshotReply"
+    private weak var web: WKWebView?
+    private var pending: (token: String, deadline: ContinuousClock.Instant)?
+    private var reply: Result<String, Error>?
+
+    init(web: WKWebView) { self.web = web }
+
+    func request(_ script: String) -> Result<String, Error>? {
+        guard let web, pending == nil else { return .failure(CocoaError(.coderInvalidValue)) }
+        let token = UUID().uuidString
+        let deadline = ContinuousClock.now + .milliseconds(600)
+        pending = (token, deadline)
+        defer { pending = nil; reply = nil }
+        web.evaluateJavaScript("""
+            (() => {
+                let payload = null;
+                try { payload = (() => { \(script) })(); } catch (_) {}
+                window.webkit.messageHandlers.\(Self.name).postMessage({token:"\(token)", payload});
+            })();
+            """, completionHandler: nil)
+        while reply == nil, ContinuousClock.now < deadline {
+            _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        return reply
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let web, message.webView === web, message.frameInfo.isMainFrame, message.world == .page,
+              message.name == Self.name, let pending, ContinuousClock.now < pending.deadline,
+              reply == nil, let body = message.body as? [String: Any], body["token"] as? String == pending.token
+        else { return }
+        reply = (body["payload"] as? String).map(Result.success) ?? .failure(CocoaError(.coderInvalidValue))
+    }
+}
+
 @MainActor
 final class PreviewScrollTrackProbe {
     enum Stage: String {
@@ -154,6 +193,7 @@ final class PreviewScrollTrackProbe {
     private let web: WKWebView
     private var window: NSWindow { host.window }
     private let display: DisplayTicks = DisplayTicks()
+    private lazy var snapshotReplies = PreviewTrackSnapshotReplies(web: web)
     private let pageToken = UUID().uuidString
     private var pageURL: URL?
     private var screenNumber: NSNumber?
@@ -228,13 +268,16 @@ final class PreviewScrollTrackProbe {
         guard try evaluate(observerScript, at: .initial, step: "installObserver") as? Bool == true else {
             throw fail(.initial, .javascript)
         }
+        let messages = web.configuration.userContentController
+        messages.add(snapshotReplies, contentWorld: .page, name: PreviewTrackSnapshotReplies.name)
+        defer { messages.removeScriptMessageHandler(forName: PreviewTrackSnapshotReplies.name, contentWorld: .page) }
         let link = screen.displayLink(target: display, selector: #selector(DisplayTicks.tick(_:)))
         link.add(to: .main, forMode: .common)
         defer { link.invalidate() }
 
         let initial = try startPhase(.initial)
         var needsPositioning = reposition
-        _ = try wait(.initial, newDisplayTicksOnly: trial != nil) { sample in
+        _ = try wait(.initial) { sample in
             guard !self.observingTrial || sample.visible else { return false }
             // The reviewed product pages have no outstanding dynamic assets.
             // Allow their mode-entry pin (eight stable rAFs) and Find to settle
@@ -503,7 +546,7 @@ final class PreviewScrollTrackProbe {
         var lastTick = pressTick
         var samples = 0
         var stable = DisplayStability()
-        let after = try wait(.click, newDisplayTicksOnly: true) { sample in
+        let after = try wait(.click) { sample in
             self.clickObservation = "phase=sample clock=\(hover.clock.rawValue) routeMatches=false"
             guard sample.geometry.hasSameViewport(as: before.geometry), let current = try self.candidate(for: before.geometry),
                   current.matchesRoute(fresh) else { throw self.fail(.click, .hitChanged) }
@@ -587,13 +630,14 @@ final class PreviewScrollTrackProbe {
         try read(stage, expression: "window.__md2TrackProbe?.start()", step: "phaseStart")
     }
 
-    private func wait(_ stage: Stage, newDisplayTicksOnly: Bool = false,
-                      until isReady: (Sample) throws -> Bool) throws -> Sample {
+    private func wait(_ stage: Stage, until isReady: (Sample) throws -> Bool) throws -> Sample {
         var last: Sample?
         var error: Error?
         var sampledTick = display.count
         host.spin(until: {
-            guard !newDisplayTicksOnly || self.display.count > sampledTick else { return false }
+            // Multiple WebKit round trips on one display tick cannot add
+            // independent observations and compete with input processing.
+            guard self.display.count > sampledTick else { return false }
             sampledTick = self.display.count
             do {
                 let sample = try read(stage, expression: "window.__md2TrackProbe?.snapshot()")
@@ -612,12 +656,18 @@ final class PreviewScrollTrackProbe {
         if observingTrial { host.deliverTrackWindowEvents() }
         let tick = display.count
         let bounds = web.bounds
-        let response = try evaluate("""
-          (() => {
+        let response: Any?
+        let envelopeScript = """
             const value = \(expression);
             return JSON.stringify({value, type:typeof window.__md2TrackProbe});
-          })()
-          """, at: stage, step: step)
+            """
+        if step == "snapshot" {
+            response = try requireEvaluation(snapshotReplies.request(envelopeScript).map { result in
+                result.map { $0 as Any? }
+            }, at: stage, step: step)
+        } else {
+            response = try evaluate("(() => {\(envelopeScript)})()", at: stage, step: step)
+        }
         let raw = response as? String
         let envelope = raw.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String: Any]
         let page = envelope?["value"] as? [String: Any]
@@ -690,6 +740,10 @@ final class PreviewScrollTrackProbe {
             }
         }
         host.spin(until: { result != nil }, timeout: 0.6)
+        return try requireEvaluation(result, at: stage, step: step)
+    }
+
+    private func requireEvaluation(_ result: Result<Any?, Error>?, at stage: Stage, step: String) throws -> Any? {
         switch result {
         case .success(let value): return value
         case .failure:

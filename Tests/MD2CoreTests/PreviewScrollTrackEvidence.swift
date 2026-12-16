@@ -55,7 +55,7 @@ struct PreviewScrollTrackGroup {
             case .geometryChange: return ("6451a7f347890942ba7b4689e247af3eedf7f82b47204cd3eeb1031200e73396", empty)
             case .halfScreen, .findRead, .findSplit:
                 return ("b90a44d6778a65e4de1220d0dd668e5512796195caff1d4966d788b315dacbff",
-                        "ec76c17be4f22461b6cbbc37e084ff1cb348afee57dbbbfcd9f8a5673ce91f3d")
+                        "f3bde0b73ff163a5d2f240d78f9d393139c7d190177535c94d0a302b005154e7")
             }
         }
     }
@@ -250,7 +250,7 @@ struct PreviewScrollTrackGroup {
         ("1", "06a0184e16405fe719ab14fd81fc95a134e92d572e9e4a1f5660a3223f1a36b8"),
         ("0", "62320fe814bd971af9eef59fbb121d7c715c9857dad7a97e58a83ed923d6d89b"),
         ("1", "70c2ee2aaafd31c8a9c67965ac7cad06b76be05d8d57f7025815d64b2f3685e4"),
-        ("1", "4ef8de4db6e3197627845b0861e89b9470369165e9b45fc66f669ce839fa659a"),
+        ("1", "b2c266b0105c146173c24b42c1165b92ea64d408b6dc07baba7116f58c8ebf29"),
         ("1", "e929a17479102c204775e584d0c84d87d78a97c3ff087e9986ff324c4b791a30"),
         ("1", "bc2a1674961d8890dda24d3689bfa54ec9495522f23e99ab65b148e753541f1e"),
         ("1", "fb9df0244283fb8c79105589dd23bd3b3896c48b6368a85ebbe1499ad25a46ca"),

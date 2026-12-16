@@ -965,10 +965,6 @@ struct ContentView: View {
     /// heavy diagram/math engines are inlined.
     private func requestMode(_ newMode: EditorMode) {
         guard newMode != mode else { return }
-        // The destination surface reads `rendered` (outline, body) as it mounts;
-        // start the latest render without blocking the mode transition.
-        Task { await document.flushPendingRender() }
-
         if mode == .read || (mode == .split && isScrollSyncPaused && newMode == .read) {
             // A paused preview may be reading a different section. Keep that
             // section when expanding it to Read, just as when leaving Read.
@@ -991,6 +987,8 @@ struct ContentView: View {
         } else {
             deliver(anchor: editorAnchorForPreview(), to: newMode)
         }
+        // Queue the latest render only after requesting any outgoing capture.
+        Task { await document.flushPendingRender() }
     }
 
     /// Publishes the anchor for the incoming view and flips the mode. The

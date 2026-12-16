@@ -355,7 +355,8 @@ final class DocumentStatusBarGUITests: XCTestCase {
             }
             return nil
         }
-        func click(in surface: AXUIElement, stage: String, bounds: () throws -> CGRect) throws {
+        func click(in surface: AXUIElement, stage: String, count: Int64 = 1,
+                   bounds: () throws -> CGRect) throws {
             try app.activateForInput()
             _ = try app.documentWindow(source, focused: true)
             let pane = try XCTUnwrap(splitChild(containing: surface), stage)
@@ -372,24 +373,26 @@ final class DocumentStatusBarGUITests: XCTestCase {
             for kind: CGEventType in [.leftMouseDown, .leftMouseUp] {
                 let event = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: kind,
                                                   mouseCursorPosition: point, mouseButton: .left))
-                event.setIntegerValueField(.mouseEventClickState, value: 1)
+                event.setIntegerValueField(.mouseEventClickState, value: count)
                 event.post(tap: .cghidEventTap)
             }
         }
 
-        // The full NSTextView frame may extend outside its clip view. Use the
-        // actual glyph bounds and wait for the mouse-delivered caret, so the
-        // initial click has reached AppKit before setting the selection by AX.
-        func clickSource(_ stage: String) throws {
-            var target = CFRange(location: 13, length: 5) // "words" in "# Short\n\nTwo words\n".
+        func sourceBounds(_ target: CFRange) throws -> CGRect {
+            var target = target
             let range = try XCTUnwrap(AXValueCreate(.cfRange, &target))
-            try click(in: editor, stage: stage) {
-                var value: CFTypeRef?
-                guard AXUIElementCopyParameterizedAttributeValue(editor, kAXBoundsForRangeParameterizedAttribute as CFString,
-                      range, &value) == .success, let value, CFGetTypeID(value) == AXValueGetTypeID() else { return .zero }
-                var rect = CGRect.zero
-                return AXValueGetValue(value as! AXValue, .cgRect, &rect) ? rect : .zero
-            }
+            var value: CFTypeRef?
+            guard AXUIElementCopyParameterizedAttributeValue(editor, kAXBoundsForRangeParameterizedAttribute as CFString,
+                  range, &value) == .success, let value, CFGetTypeID(value) == AXValueGetTypeID() else { return .zero }
+            var rect = CGRect.zero
+            return AXValueGetValue(value as! AXValue, .cgRect, &rect) ? rect : .zero
+        }
+
+        // Hit the glyphs inside the clip view even if the text view extends
+        // beyond it, then wait for the caret produced by AppKit.
+        func clickSource(_ stage: String) throws {
+            let target = CFRange(location: 13, length: 5) // "words"
+            try click(in: editor, stage: stage) { try sourceBounds(target) }
             _ = try app.waitFor("a focused source caret inside 'words' after \(stage)") {
                 guard let focused = app.focusedElement, CFEqual(focused, editor),
                       let value = app.attribute(kAXSelectedTextRangeAttribute, of: editor),
@@ -401,10 +404,10 @@ final class DocumentStatusBarGUITests: XCTestCase {
             }
         }
 
-        try clickSource("initial source selection setup")
-        var selection = CFRange(location: 9, length: 3)
-        let value = try XCTUnwrap(AXValueCreate(.cfRange, &selection))
-        XCTAssertEqual(AXUIElementSetAttributeValue(editor, kAXSelectedTextRangeAttribute as CFString, value), .success)
+        // Deliver the word selection as a single native gesture. An AX write
+        // after observing the caret can race the previous AppKit mouse-up.
+        let selection = CFRange(location: 9, length: 3) // "Two"
+        try click(in: editor, stage: "initial source word selection", count: 2) { try sourceBounds(selection) }
         var rangeMatches = false
         var textMatches = false
         var everRangeMatched = false

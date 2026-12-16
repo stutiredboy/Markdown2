@@ -34,7 +34,8 @@ final class NarrowPreviewGUITests: XCTestCase {
                 defer {
                     if !closed { closeFailedPreview(host, sample: document.sample, gate: gate) }
                 }
-                let web = try mountPreview(document.text, target: document.selector, in: host, gate: gate)
+                let web = try mountPreview(document.text, target: document.selector, in: host, gate: gate,
+                                           activateAfterWindowEvents: true)
                 let geometry = try XCTUnwrap(try host.js("""
                     (() => {
                         const root = document.documentElement, body = document.body;
@@ -108,7 +109,8 @@ final class NarrowPreviewGUITests: XCTestCase {
             defer {
                 if !closed { closeFailedPreview(host, sample: .code, gate: gate) }
             }
-            let web = try mountPreview(source, target: "main p code", in: host, gate: gate)
+            let web = try mountPreview(source, target: "main p code", in: host, gate: gate,
+                                       activateAfterWindowEvents: true)
             let geometry = try XCTUnwrap(try host.js("""
                 (() => {
                     const paragraph = document.querySelector('main p');
@@ -345,7 +347,10 @@ final class NarrowPreviewGUITests: XCTestCase {
                 authorize: { _ in try gate.authorizeWindow() },
                 activate: { _ in NSApp.activate(ignoringOtherApps: true) })
         } else {
-            let activate = { NSApp.activate(ignoringOtherApps: true) }
+            let activate = {
+                NSApp.activate(ignoringOtherApps: true)
+                host.window.makeKeyAndOrderFront(nil)
+            }
             let shouldActivate = !activateAfterWindowEvents && !host.window.isKeyWindow
             if shouldActivate { activate() }
             let sample = PreviewCopySample.allCases.first { $0.selector == target }
