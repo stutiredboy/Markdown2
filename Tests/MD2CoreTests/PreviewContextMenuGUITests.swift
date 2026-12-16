@@ -144,84 +144,168 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         let frameLink = URL(string: "https://example.com/iframe-menu")!
         var opened: [URL] = []
         try withPage("[**Suppressed main-frame menu**](\(original.absoluteString))", on: .preview,
-                     edit: RenderedPageEdit.removingPolicy,
-                     requiresForegroundWindow: true,
-                     onOpenWithSystem: { opened.append($0) }) { webView in
-            let page = webView.url
-            try recordInput(in: webView)
-            _ = try evaluate("""
-                window.__originalContextLink = document.querySelector('main a');
+                     edit: RenderedPageEdit.removingPolicy, requiresForegroundWindow: true, loadInForegroundWindow: true,
+                     onOpenWithSystem: { opened.append($0) }) { web in
+            let window = try XCTUnwrap(web.window)
+            let firstDeadline = ContinuousClock.now + .seconds(5)
+            let page = try PreviewInteraction(web: web, window: window, deadline: firstDeadline)
+            let first = try page.request(.suppressed, until: firstDeadline, script: """
+                const fixture = window.__md2InteractionPage;
+                const link = document.querySelector('main a');
+                if (!link) throw Error();
+                fixture.link = link;
+                \(Self.samePointCheck)
+                fixture.point = await observe(() => center(link));
+                fixture.events = [];
+                document.addEventListener('contextmenu', event => {
+                    fixture.events.push(event.isTrusted && event.target.closest('a') === link &&
+                        link.href === '\(original.absoluteString)');
+                }, true);
                 document.addEventListener('contextmenu', function suppressOnce(event) {
                     event.preventDefault();
-                    window.__contextWasSuppressed = event.isTrusted && event.defaultPrevented;
+                    fixture.suppressed = event.isTrusted && event.defaultPrevented;
                     document.removeEventListener('contextmenu', suppressOnce, true);
                 }, true);
-                true;
-                """, in: webView)
-            // The isolated capture listener runs before this page listener.
-            // Keep its real main-frame snapshot pending by suppressing the menu.
+                return fixture.point;
+                """)
+            let point = try XCTUnwrap(first as? [Double])
+            let events = try checkedClickEvents(at: point, in: web, window: window, controlClick: false)
+            try page.requireReady(.suppressed)
             do {
-                let unexpectedMenu = NativeMenuSession(action: .cancel, copyIdentifiers: [], webView: webView)
+                let unexpectedMenu = NativeMenuSession(action: .cancel, copyIdentifiers: [], webView: web)
                 unexpectedMenu.start()
                 defer { unexpectedMenu.stop() }
-                try sendContextClick(on: "window.__originalContextLink", in: webView)
-                XCTAssertTrue(spin(5) {
-                    (try? self.evaluate("window.__contextWasSuppressed === true", in: webView)) as? Bool == true
-                }, "the initial trusted main-frame context event was not suppressed")
+                web.rightMouseDown(with: events.down)
+                web.rightMouseUp(with: events.up)
+                let suppressed = try page.request(.suppressed, until: firstDeadline, script: """
+                    const fixture = window.__md2InteractionPage;
+                    return await observe(() => fixture.suppressed === true ? fixture.events.length === 1 &&
+                        fixture.events[0] === true : null);
+                    """)
+                XCTAssertTrue(suppressed as? Bool == true, "the first real context event was not suppressed on the link")
                 XCTAssertFalse(unexpectedMenu.began, "preventDefault unexpectedly displayed a native menu")
             }
-            try assertContextEvent(in: webView, link: original.absoluteString, image: "")
             XCTAssertTrue(opened.isEmpty)
 
-            _ = try evaluate("""
-                (() => {
-                    const box = window.__originalContextLink.getBoundingClientRect();
-                    const frame = document.createElement('iframe');
-                    frame.id = 'contextFrame';
-                    frame.style.cssText = 'position:fixed;width:200px;height:60px;border:0;z-index:9999';
-                    frame.style.left = (box.left + box.width / 2 - 100) + 'px';
-                    frame.style.top = (box.top + box.height / 2 - 30) + 'px';
-                    frame.srcdoc = '<body style="margin:0"><a href="\(frameLink.absoluteString)" style="display:block;width:200px;height:60px">Frame link</a></body>';
-                    document.body.appendChild(frame);
-                    return true;
-                })();
-                """, in: webView)
-            XCTAssertTrue(spin(5) {
-                (try? self.evaluate("!!document.querySelector('#contextFrame').contentDocument?.querySelector('a')",
-                                    in: webView)) as? Bool == true
-            }, "the same-origin iframe fixture did not load")
-            _ = try evaluate("""
-                document.querySelector('#contextFrame').contentDocument.addEventListener('contextmenu', function (event) {
-                    window.__iframeContextEvent = { trusted: String(event.isTrusted), link: event.target.closest('a')?.href || '' };
+            let iframeDeadline = ContinuousClock.now + .seconds(5)
+            // This insertion can briefly set WKWebView.isLoading. The original
+            // main frame stays bound and the next request requires native loaded
+            // state before it measures either frame or attempts a mouse event.
+            _ = try page.request(.iframeReject, until: iframeDeadline, allowsFrameLoad: true, script: """
+                const fixture = window.__md2InteractionPage;
+                if (!fixture.link?.isConnected) throw Error();
+                const [x, y] = fixture.point;
+                const frame = document.createElement('iframe');
+                frame.style.cssText = 'position:fixed;width:200px;height:60px;border:0;z-index:9999';
+                frame.style.left = (x - 100) + 'px';
+                frame.style.top = (y - 30) + 'px';
+                frame.srcdoc = '<body style="margin:0"><a href="\(frameLink.absoluteString)" style="display:block;width:200px;height:60px">Frame link</a></body>';
+                fixture.frame = frame;
+                document.body.appendChild(frame);
+                return true;
+                """)
+            try page.waitForNative(.iframeReject, until: iframeDeadline)
+            let covered = try page.request(.iframeReject, until: iframeDeadline, script: """
+                const fixture = window.__md2InteractionPage;
+                const {frame, link, point} = fixture;
+                \(Self.samePointCheck)
+                let child, childLink;
+                await observe(() => {
+                    if (!frame.isConnected || !link.isConnected) throw Error();
+                    const current = frame.contentDocument;
+                    if (!current || current.URL !== 'about:srcdoc') {
+                        if (child) throw Error();
+                        return null;
+                    }
+                    if (child && current !== child) throw Error();
+                    child = current;
+                    if (child.readyState !== 'complete') return null;
+                    const candidate = child.querySelector('a');
+                    if (!candidate || (childLink && childLink !== candidate)) throw Error();
+                    childLink = candidate;
+                    const outer = frame.getBoundingClientRect();
+                    const x = point[0] - outer.left, y = point[1] - outer.top;
+                    const hit = child.elementFromPoint(x, y);
+                    if (candidate.href !== '\(frameLink.absoluteString)' || !candidate.contains(hit)) {
+                        previous = undefined;
+                        return null;
+                    }
+                    return center(frame, link, candidate);
+                });
+                child.addEventListener('contextmenu', event => {
+                    fixture.iframeClicks = (fixture.iframeClicks ?? 0) + 1;
+                    fixture.iframeHit = event.isTrusted && event.target.closest('a') === childLink &&
+                        childLink.href === '\(frameLink.absoluteString)';
                 }, true);
-                true;
-                """, in: webView)
-            XCTAssertEqual(try evaluate("""
-                (() => {
-                    const box = window.__originalContextLink.getBoundingClientRect();
-                    return window.__originalContextLink.isConnected &&
-                        document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === document.querySelector('#contextFrame');
-                })();
-                """, in: webView) as? Bool, true, "the iframe must cover the original point while its old target stays connected")
-
-            try useNativeMenu(on: "document.querySelector('#contextFrame')", in: webView,
-                              action: .rejectOpen, copyIdentifiers: ["WKMenuItemIdentifierCopyLink"], holdRightClick: true,
-                              waitForTarget: true, sameCenterAs: "window.__originalContextLink")
-            XCTAssertEqual(try evaluate("window.__iframeContextEvent", in: webView) as? [String: String],
-                           ["trusted": "true", "link": frameLink.absoluteString], "the real iframe context click missed")
-            try assertContextEvent(in: webView, link: original.absoluteString, image: "")
+                fixture.child = child;
+                fixture.childLink = childLink;
+                return true;
+                """)
+            _ = try XCTUnwrap(covered as? Bool == true ? true : nil)
+            let iframeEvents = try checkedClickEvents(at: point, in: web, window: window, controlClick: false)
+            try useNativeMenu(on: "", in: web, action: .rejectOpen,
+                              copyIdentifiers: ["WKMenuItemIdentifierCopyLink"], holdRightClick: true,
+                              preparedEvents: iframeEvents, validateInteraction: { try page.requireReady(.iframeReject) })
+            let rejected = try page.request(.iframeReject, until: .now + .seconds(5), script: """
+                const fixture = window.__md2InteractionPage;
+                return fixture.frame.contentDocument === fixture.child && fixture.childLink.isConnected &&
+                    fixture.iframeClicks === 1 && fixture.iframeHit === true && fixture.events.length === 1 &&
+                    fixture.events[0] === true;
+                """)
+            XCTAssertTrue(rejected as? Bool == true, "the real iframe context click missed or changed its page")
             XCTAssertTrue(opened.isEmpty, "an iframe menu reused the suppressed main-frame target")
-            XCTAssertEqual(webView.url, page)
+            try page.requireReady(.iframeReject)
 
-            _ = try evaluate("document.querySelector('#contextFrame').remove(); true", in: webView)
-            try useNativeMenu(on: "window.__originalContextLink", in: webView,
-                              action: .openLink, copyIdentifiers: ["WKMenuItemIdentifierCopyLink"], holdRightClick: true,
-                              waitForTarget: true)
+            let positiveDeadline = ContinuousClock.now + .seconds(5)
+            let uncovered = try page.request(.mainPositive, until: positiveDeadline, script: """
+                const fixture = window.__md2InteractionPage;
+                if (!fixture.frame.isConnected) throw Error();
+                fixture.frame.remove();
+                \(Self.samePointCheck)
+                await observe(() => center(fixture.link, fixture.link));
+                return true;
+                """)
+            _ = try XCTUnwrap(uncovered as? Bool == true ? true : nil)
+            let positiveEvents = try checkedClickEvents(at: point, in: web, window: window, controlClick: false)
+            try useNativeMenu(on: "", in: web, action: .openLink,
+                              copyIdentifiers: ["WKMenuItemIdentifierCopyLink"], holdRightClick: true,
+                              preparedEvents: positiveEvents, validateInteraction: { try page.requireReady(.mainPositive) })
+            let checked = try page.request(.mainPositive, until: .now + .seconds(5), script: """
+                const events = window.__md2InteractionPage.events;
+                return events.length === 2 && events.every(hit => hit === true);
+                """)
+            XCTAssertTrue(checked as? Bool == true, "both original main-frame clicks must be trusted and hit the link")
             XCTAssertTrue(spin(5) { opened == [original] }, "the main-frame native-menu positive control failed")
-            try assertContextEvent(in: webView, link: original.absoluteString, image: "", count: 2)
+            try page.requireReady(.mainPositive)
         }
-        XCTAssertEqual(opened, [original])
+        XCTAssertTrue(opened == [original])
     }
+
+    static let samePointCheck = """
+        let previous;
+        const geometry = rect => [rect.x, rect.y, rect.width, rect.height];
+        const middle = rect => [rect.left + rect.width / 2, rect.top + rect.height / 2];
+        const coincides = (a, b) => a.every((value, index) => Math.abs(value - b[index]) < 0.5);
+        function center(target, original, child) {
+            if (!target?.isConnected || (original && !original.isConnected)) throw Error();
+            const bounds = target.getBoundingClientRect();
+            const point = fixture.point ?? middle(bounds);
+            const [x, y] = point;
+            const hit = document.elementFromPoint(x, y);
+            const originalBounds = original?.getBoundingClientRect();
+            const measured = [...geometry(bounds), ...(originalBounds ? geometry(originalBounds) : []),
+                              ...(child ? geometry(child.getBoundingClientRect()) : [])];
+            if (!measured.every(Number.isFinite) || bounds.width <= 0 || bounds.height <= 0 ||
+                x < 0 || x >= innerWidth || y < 0 || y >= innerHeight || !target.contains(hit) ||
+                !coincides(point, middle(bounds)) || (originalBounds && !coincides(point, middle(originalBounds)))) {
+                previous = undefined;
+                return null;
+            }
+            if (previous && measured.every((value, index) => value === previous[index])) return point;
+            previous = measured;
+            return null;
+        }
+        """
 
     @MainActor func testEditingTheSecondHighlightedParagraphUsesTheClickedCaretWithTheGutterHidden() throws {
         let sentence = "今天的任务是核对任务状态。"
@@ -485,6 +569,8 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
                                          action: NativeMenuSession.Action, copyIdentifiers: Set<String>,
                                          controlClick: Bool = false, holdRightClick: Bool = false,
                                          waitForTarget: Bool = false, sameCenterAs: String? = nil,
+                                         preparedEvents: (down: NSEvent, up: NSEvent)? = nil,
+                                         validateInteraction: (() throws -> Void)? = nil,
                                          file: StaticString = #filePath, line: UInt = #line) throws {
         let window = try XCTUnwrap(webView.window)
         let origin = window.frame.origin
@@ -494,8 +580,8 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             window.makeKeyAndOrderFront(nil)
         }
         defer { if !holdPress { window.setFrameOrigin(origin) } }
-        let events = holdPress ? try trackedClickEvents(on: element, in: webView, window: window, controlClick: controlClick,
-                                                       waitForTarget: waitForTarget, sameCenterAs: sameCenterAs) : nil
+        let events = try preparedEvents ?? (holdPress ? trackedClickEvents(on: element, in: webView, window: window,
+            controlClick: controlClick, waitForTarget: waitForTarget, sameCenterAs: sameCenterAs) : nil)
         var pressed = false
         defer {
             if pressed, let events {
@@ -504,7 +590,8 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             }
         }
         let session = NativeMenuSession(action: action, copyIdentifiers: copyIdentifiers, webView: webView,
-                                        waitsForEvaluation: holdPress)
+                                        waitsForEvaluation: holdPress, validateInteraction: validateInteraction)
+        try validateInteraction?()
         session.start()
         defer { session.stop() }
         if let events {
@@ -514,8 +601,12 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
         } else {
             try sendContextClick(on: element, in: webView)
         }
-        XCTAssertTrue(spin(8) { session.finished }, "the native menu did not finish: \(session.diagnostics)",
-                      file: file, line: line)
+        XCTAssertTrue(spin(8) { session.finished || session.interactionFailed },
+                      "the native menu did not finish: \(session.diagnostics)", file: file, line: line)
+        if session.interactionFailed {
+            _ = try XCTUnwrap(nil as Bool?, "the native menu lost the original foreground fixture", file: file, line: line)
+        }
+        try validateInteraction?()
         if controlClick && !session.performed {
             let events = (try? evaluate("window.__controlClickTrace", in: webView)) as? [[Any]] ?? []
             let names = ["trusted", "control", "primary", "secondary", "prevented", "onLink", "onHit"]
@@ -576,6 +667,12 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
             InteractionTestWindow.deliverWindowEvents()
         }
         _ = try XCTUnwrap(samePage() && ready() ? webView : nil, "The context click lost the original foreground page")
+        return try checkedClickEvents(at: center, in: webView, window: window, controlClick: controlClick)
+    }
+
+    @MainActor private func checkedClickEvents(at center: [Double], in webView: WKWebView, window: NSWindow,
+                                              controlClick: Bool) throws -> (down: NSEvent, up: NSEvent) {
+        _ = try XCTUnwrap(center.count == 2 && center.allSatisfy(\.isFinite) ? true : nil)
         let point = webView.convert(NSPoint(x: center[0], y: center[1]), to: nil)
         let root = try XCTUnwrap(window.contentView)
         let hit = try XCTUnwrap(root.hitTest(root.convert(point, from: nil)))
@@ -683,6 +780,8 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
     private let action: Action
     private let copyIdentifiers: Set<String>
     private let waitsForEvaluation: Bool
+    private let validateInteraction: (() throws -> Void)?
+    private(set) var interactionFailed = false
     private var menu: NSMenu?
     private var timer: Timer?
     private var deadline = Date.distantPast
@@ -695,11 +794,13 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
     private(set) var diagnostics = "no native menu notification"
     private var usableMatchesSeen = 0
 
-    init(action: Action, copyIdentifiers: Set<String>, webView: WKWebView, waitsForEvaluation: Bool = false) {
+    init(action: Action, copyIdentifiers: Set<String>, webView: WKWebView, waitsForEvaluation: Bool = false,
+         validateInteraction: (() throws -> Void)? = nil) {
         self.action = action
         self.copyIdentifiers = copyIdentifiers
         self.webView = webView
         self.waitsForEvaluation = waitsForEvaluation
+        self.validateInteraction = validateInteraction
     }
 
     func start() {
@@ -732,7 +833,13 @@ final class PreviewContextMenuGUITests: XCTestCase, RenderedPageTesting {
     }
 
     @objc private func tick() {
-        guard let menu, !finished else { return }
+        guard !finished, !interactionFailed else { return }
+        do { try validateInteraction?() } catch {
+            interactionFailed = true
+            menu?.cancelTracking()
+            return
+        }
+        guard let menu else { return }
         let items = menu.items
         let identifiers: Set<String> = action == .openImage ? ["WKMenuItemIdentifierOpenImageInNewWindow"] :
             ["WKMenuItemIdentifierOpenLink", "WKMenuItemIdentifierOpenLinkInNewWindow"]

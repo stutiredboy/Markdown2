@@ -263,14 +263,35 @@ final class ControlledPasteboardTests: XCTestCase {
 
     @MainActor
     func testConsumerFailureDoesNotRestore() throws {
-        let board = MemoryClipboard(.empty)
-        let scope = try ControlledPasteboard(board: board, initial: .empty)
-        try scope.replace(with: board.recipe(example("fixture")))
-        expect(.consumer, try scope.consume { throw ClipboardFault.consumer })
+        struct BusinessError: Error, Equatable { let code: Int }
+        let initial = example("initial")
+        let fixture = example("fixture")
+        let board = MemoryClipboard(initial)
+        var trace: [(ControlledPasteboard.Stage, ClipboardFault)] = []
+        let scope = try ControlledPasteboard(board: board, initial: board.recipe(initial), trace: { stage, fault in
+            if let fault { trace.append((stage, fault)) }
+        })
+        try scope.replace(with: board.recipe(fixture))
+        var actions = 0
+        let primary = BusinessError(code: 3)
+        XCTAssertThrowsError(try scope.consume {
+            actions += 1
+            throw primary
+        }) { XCTAssertEqual($0 as? BusinessError, primary) }
+        let readsBeforeCleanup = board.captures
         scope.recordFailure()
         XCTAssertEqual(scope.firstFault, .consumer)
         XCTAssertEqual(scope.cleanupFault, .cleanup)
+        XCTAssertEqual(trace.map { $0.0 }, [.consumeAfter, .teardown])
+        XCTAssertEqual(trace.map { $0.1 }, [.consumer, .cleanup])
+        expect(.stopped, try scope.finish())
+        expect(.stopped, try scope.verifyTeardown())
+        expect(.stopped, try scope.replace(with: board.recipe(initial)))
+        XCTAssertEqual(board.captures, readsBeforeCleanup)
         XCTAssertEqual(board.clears, 1)
+        XCTAssertEqual(board.writes, 1)
+        XCTAssertEqual(actions, 1)
+        XCTAssertEqual(board.contents, fixture)
     }
 
     @MainActor
@@ -410,6 +431,7 @@ private final class MemoryClipboard: ClipboardBoard {
     var generation = 10
     var clears = 0
     var writes = 0
+    var captures = 0
     var captureFault: ClipboardFault?
     var failWrite = false
     var onStringRead: (() -> Void)?
@@ -417,6 +439,7 @@ private final class MemoryClipboard: ClipboardBoard {
     init(_ contents: ClipboardContents) { self.contents = contents }
 
     func capture(allowing allowed: Set<NSPasteboard.PasteboardType>) throws -> ClipboardSample {
+        captures += 1
         if let captureFault { throw captureFault }
         guard contents.knownTypes.isSubset(of: allowed) else { throw ClipboardFault.unapproved }
         return ClipboardSample(generation: generation, contents: contents)

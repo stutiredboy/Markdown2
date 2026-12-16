@@ -62,6 +62,7 @@ extension RenderedPageTesting {
         baseURL: URL? = nil,
         remoteResourcePolicy: RemoteResourcePolicy = .blocked,
         requiresForegroundWindow: Bool = false,
+        loadInForegroundWindow: Bool = false,
         onOpenMarkdownLink: @escaping (URL) -> Void = { _ in },
         onMissingLocalLink: @escaping (URL) -> Void = { _ in },
         onOpenWithSystem: @escaping (URL) -> Void = { _ in },
@@ -70,13 +71,19 @@ extension RenderedPageTesting {
         _ = NSApplication.shared
         let foreground = requiresForegroundWindow ? try ForegroundTestWindow() : nil
         defer { foreground?.restore() }
-        let rect = NSRect(x: -30_000, y: -30_000, width: 800, height: 600)
+        let origin = loadInForegroundWindow ? NSPoint(x: 80, y: 80) : NSPoint(x: -30_000, y: -30_000)
+        let rect = NSRect(origin: origin, size: NSSize(width: 800, height: 600))
         let window: NSWindow = requiresForegroundWindow
             ? RenderedPageKeyWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
             : NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.orderFrontRegardless()
         defer { window.orderOut(nil); window.contentView = nil }
+        if loadInForegroundWindow {
+            let surface = NSView(frame: NSRect(origin: .zero, size: rect.size))
+            window.contentView = surface
+            try foreground?.prepare(window, target: surface)
+        }
 
         // Declared here so each outlives the page it serves: the web view holds
         // its navigation delegate weakly.
@@ -127,7 +134,7 @@ extension RenderedPageTesting {
             XCTAssertTrue(spin(15) { delegate.finished }, "the exported file did not load")
         }
         XCTAssertTrue(spin(15) { self.isSettled(webView) }, "\(surface): the page never settled")
-        if let foreground {
+        if let foreground, !loadInForegroundWindow {
             window.setFrameOrigin(NSPoint(x: 80, y: 80))
             try foreground.prepare(window, target: webView)
         }

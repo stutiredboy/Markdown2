@@ -509,6 +509,254 @@ final class ForegroundTestWindow {
     }
 }
 
+struct PreviewInteractionIdentity: Equatable {
+    let window: ObjectIdentifier
+    let web: ObjectIdentifier
+    let coordinator: ObjectIdentifier
+    let navigation: ObjectIdentifier
+    let documentURL: URL
+    let webURL: URL
+    let active: Bool
+    let textRevision: Int
+    let sourceRevision: Int
+}
+
+struct PreviewInteractionReply {
+    let token: String
+    let deadline: ContinuousClock.Instant
+    private(set) var sample: (value: Any, frames: Int)?
+    private(set) var framesObserved = 0
+
+    mutating func receive(_ packet: [String: Any], mainFrame: Bool, now: ContinuousClock.Instant) {
+        guard sample == nil, mainFrame, now < deadline, packet["token"] as? String == token,
+              let frames = packet["frames"] as? Int, frames >= 0 else { return }
+        framesObserved = max(framesObserved, frames)
+        if let value = packet["value"] { sample = (value, frames) }
+    }
+}
+
+/// Opt-in for the writing and same-point menu tests. One native page and one
+/// DOM document are bound for the entire interaction, even across JS requests.
+@MainActor
+final class PreviewInteraction: NSObject, WKScriptMessageHandler {
+    enum Stage: String { case mount, find, splitSettle, offset, readReady, readScroll, suppressed, iframeReject, mainPositive }
+    private enum Issue: String, Error { case host, foreground, loading, document, javascript, reply, timeout }
+    private static let message = "md2InteractionReply"
+    private let pageToken = UUID().uuidString
+    let web: WKWebView
+    let window: NSWindow
+    let coordinator: MarkdownPreviewView.Coordinator
+    private var identity: PreviewInteractionIdentity?
+    private var mountingNavigation: WKNavigation?
+    private var mountingPage: URL?
+    private var reply: PreviewInteractionReply?
+
+    private var currentIdentity: PreviewInteractionIdentity? {
+        guard let window = web.window, let owner = web.navigationDelegate as? MarkdownPreviewView.Coordinator,
+              let navigation = owner.documentLoader.currentNavigation, let page = owner.documentLoader.documentPageURL,
+              let url = web.url else { return nil }
+        return PreviewInteractionIdentity(window: ObjectIdentifier(window), web: ObjectIdentifier(web),
+            coordinator: ObjectIdentifier(owner), navigation: ObjectIdentifier(navigation),
+            documentURL: page, webURL: url, active: owner.resourceContextIsActive,
+            textRevision: owner.textRevision, sourceRevision: owner.sourceLineRevision)
+    }
+
+    init(web: WKWebView, window: NSWindow, deadline: ContinuousClock.Instant) throws {
+        self.web = web
+        self.window = window
+        coordinator = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator,
+                                     "preview fixture has no coordinator")
+        super.init()
+        // Initial attachment may precede loadPrepared. Once an identity is
+        // available, do not replace it while waiting for the viewport.
+        try waitForNative(.mount, until: deadline)
+        let result = try request(.mount, until: deadline, bind: true, script: """
+            return await observe(() => usableDocument() ? true : null);
+            """)
+        guard result as? Bool == true else { throw Issue.document }
+    }
+
+    static func afterWindowEvents<T>(_ deliver: () -> Void, sample: () -> T) -> T {
+        deliver()
+        return sample()
+    }
+
+    private func nativeIssue() -> Issue? {
+        Self.afterWindowEvents(InteractionTestWindow.deliverWindowEvents, sample: sampleNative)
+    }
+
+    private func sampleNative() -> Issue? {
+        guard web.window === window, web.navigationDelegate === coordinator,
+              coordinator.resourceContextIsActive else { return .host }
+        if let identity, currentIdentity != identity { return .host }
+        guard ForegroundTestWindow.isReady(window, target: web) else { return .foreground }
+        if identity == nil, let navigation = coordinator.documentLoader.currentNavigation,
+           let page = coordinator.documentLoader.documentPageURL, mountingNavigation == nil {
+            mountingNavigation = navigation
+            mountingPage = page
+        }
+        if let mountingNavigation, coordinator.documentLoader.currentNavigation !== mountingNavigation
+            || coordinator.documentLoader.documentPageURL != mountingPage { return .host }
+        if identity == nil, let current = currentIdentity,
+           URLComponents(url: current.webURL, resolvingAgainstBaseURL: false).map({ parts in
+               var base = parts
+               base.fragment = nil
+               return base.url == current.documentURL
+           }) == true {
+            identity = current
+        }
+        guard identity != nil, coordinator.isLoaded, !web.isLoading,
+              coordinator.viewportIsReady, !coordinator.hasContentInFlight else { return .loading }
+        return nil
+    }
+
+    func requireReady(_ stage: Stage) throws {
+        if let issue = nativeIssue() {
+            print("MD2_PREVIEW phase=\(stage.rawValue) first=\(issue.rawValue)")
+            throw issue
+        }
+    }
+
+    func waitForNative(_ stage: Stage, until deadline: ContinuousClock.Instant) throws {
+        let attaching = identity == nil
+        var last: Issue?
+        repeat {
+            last = nativeIssue()
+            if last == nil, .now < deadline { return }
+            if last == .host || (!attaching && last == .foreground) { break }
+            Self.yield()
+        } while .now < deadline
+        let issue = last ?? .timeout
+        print("MD2_PREVIEW phase=\(stage.rawValue) first=\(issue.rawValue)")
+        throw issue
+    }
+
+    static func yield() {
+        _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+
+    static let scrollStability = """
+        function stableScroll() {
+            let previous, stableSince;
+            return {
+                reset() { previous = undefined; },
+                sample(now, offset) {
+                    if (!Number.isFinite(now) || !Number.isFinite(offset)) throw Error();
+                    if (previous !== offset) { previous = offset; stableSince = now; }
+                    return now - stableSince >= 350 ? offset : null;
+                }
+            };
+        }
+        """
+
+    /// callAsyncJavaScript targets the main frame. The optional early message
+    /// and the normal result carry the very same sample and request identifier.
+    func request(_ stage: Stage, until deadline: ContinuousClock.Instant, bind: Bool = false,
+                 early: Bool = false, allowsFrameLoad: Bool = false, script: String) throws -> Any {
+        try requireReady(stage)
+        let start = ContinuousClock.now
+        guard start < deadline, let identity else { throw Issue.timeout }
+        let token = UUID().uuidString
+        let messages = web.configuration.userContentController
+        if early { messages.add(self, contentWorld: .page, name: Self.message) }
+        reply = PreviewInteractionReply(token: token, deadline: deadline)
+        var returned = false
+        var failed = false
+        var completed = false
+        defer {
+            if early { messages.removeScriptMessageHandler(forName: Self.message, contentWorld: .page) }
+            if !completed {
+                web.evaluateJavaScript("window.__md2InteractionPage?.cancel?.('\(token)')", completionHandler: nil)
+            }
+            reply = nil
+        }
+        let remaining = start.duration(to: deadline).components
+        web.callAsyncJavaScript("""
+            const doc = document;
+            if (window !== top || location.href !== url) throw Error();
+            if (bind) window.__md2InteractionPage = {doc, pageToken};
+            const page = window.__md2InteractionPage;
+            const sameDocument = () => page?.doc === document && page.pageToken === pageToken
+                && window.__md2InteractionPage === page && location.href === url;
+            if (!sameDocument()) throw Error();
+            const usableDocument = () => sameDocument() && doc.readyState === 'complete'
+                && doc.visibilityState === 'visible' && innerWidth > 0 && innerHeight > 0;
+            let frames = 0;
+            async function observe(sample, scroll) {
+                return await new Promise((resolve, reject) => {
+                    let id, timer;
+                    function stop() {
+                        cancelAnimationFrame(id);
+                        clearTimeout(timer);
+                        if (scroll) removeEventListener('scroll', scroll);
+                        delete page.cancel;
+                    }
+                    function fail() { stop(); reject(Error()); }
+                    function frame(now) {
+                        try {
+                            if (!sameDocument() || (!bind && !usableDocument())) { fail(); return; }
+                            frames++;
+                            if (early && (frames === 1 || frames % 30 === 0))
+                                window.webkit.messageHandlers.\(Self.message).postMessage({token, frames});
+                            const result = sample(now);
+                            if (result != null) { stop(); resolve(result); return; }
+                            id = requestAnimationFrame(frame);
+                        } catch (_) { fail(); }
+                    }
+                    page.cancel = request => { if (request === token) fail(); };
+                    if (scroll) addEventListener('scroll', scroll, {passive: true});
+                    timer = setTimeout(fail, milliseconds);
+                    id = requestAnimationFrame(frame);
+                });
+            }
+            if (!bind && !usableDocument()) throw Error();
+            const value = await (async () => { \(script) })();
+            if (!usableDocument() || value == null) throw Error();
+            const packet = {token, value, frames};
+            if (early) window.webkit.messageHandlers.\(Self.message).postMessage(packet);
+            return packet;
+            """, arguments: ["url": identity.webURL.absoluteString, "pageToken": pageToken, "token": token,
+                             "bind": bind, "early": early,
+                             "milliseconds": Double(remaining.seconds) * 1000 + Double(remaining.attoseconds) / 1e15],
+            in: nil, in: .page) { [weak self] result in
+                guard let self, self.reply?.token == token else { return }
+                returned = true
+                if case let .success(raw) = result, let packet = raw as? [String: Any] {
+                    self.reply?.receive(packet, mainFrame: true, now: .now)
+                } else {
+                    failed = true
+                }
+            }
+        var issue = Issue.timeout
+        repeat {
+            if let native = nativeIssue() {
+                if native != .loading || !allowsFrameLoad { issue = native; break }
+            }
+            if failed { issue = .javascript; break }
+            if let sample = reply?.sample, .now < deadline {
+                completed = true
+                if sample.frames > 0 {
+                    print("MD2_PREVIEW phase=\(stage.rawValue) frames=\(sample.frames)")
+                }
+                return sample.value
+            }
+            if returned { issue = .reply; break }
+            Self.yield()
+        } while .now < deadline
+        let elapsed = start.duration(to: .now).components
+        let milliseconds = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+        print("MD2_PREVIEW phase=\(stage.rawValue) first=\(issue.rawValue) returned=\(returned) "
+            + "frames=\(reply?.framesObserved ?? 0) ms=\(milliseconds)")
+        throw issue
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.webView === web, message.world == .page, message.name == Self.message,
+              let packet = message.body as? [String: Any] else { return }
+        reply?.receive(packet, mainFrame: message.frameInfo.isMainFrame, now: .now)
+    }
+}
+
 enum SupervisedPreviewMountActivation: String { case initial, waiting }
 
 /// One activation allowance for the window's entire supervised mount.

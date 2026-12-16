@@ -8,13 +8,14 @@ struct NativeReadiness {
         case edit, preview, split, menuClose, pinyinFocus, pinyinKeys
         case cancelPrompt, confirmPrompt, reloadPrompt
         case formulaBefore, formulaAfter, favoriteBefore, favoriteAfter
+        case pasteSelection, pasteMenu, pasteResult
     }
 
     enum Fact: String {
         case live, activation, frontmost, windows, window, role, document, source, mounted, preview
         case focusedWindow, focusRead, focus, identity, modeCommand, menuClosed, menuItem, dispatch
         case sheet, cancel, confirm, cancelEnabled, confirmEnabled, sameSheet, keyboard, keyboardArgument, delivered
-        case inputSource, selection, keyView, modifiers
+        case inputSource, selection, keyView, modifiers, sourceValue, notification
     }
 
     enum Status: String {
@@ -47,5 +48,31 @@ struct NativeReadiness {
         let failure = firstFailure(requiring: required)?.rawValue ?? "none"
         let flags = facts.map { "\($0.0.rawValue)=\($0.1.rawValue)" }.joined(separator: " ")
         print("MD2_NATIVE phase=\(phase.rawValue) first=\(failure) \(flags)")
+    }
+}
+
+enum NativePasteValue: String {
+    case original, target, other, unreadable
+
+    static func classify(_ actual: String?, before: String, after: String) -> Self {
+        guard let actual else { return .unreadable }
+        if actual.utf16.elementsEqual(after.utf16) { return .target }
+        return actual.utf16.elementsEqual(before.utf16) ? .original : .other
+    }
+}
+
+struct NativePasteDispatch {
+    static let requirements: [NativeReadiness.Fact] = [
+        .windows, .window, .role, .identity, .document, .source, .preview, .mounted, .focusedWindow, .frontmost,
+        .focusRead, .focus, .selection, .sourceValue, .menuItem
+    ]
+    private(set) var attempts = 0
+
+    mutating func press(_ sample: NativeReadiness, _ perform: () -> AXError) -> AXError? {
+        guard attempts == 0, sample.firstFailure(requiring: Self.requirements) == nil else {
+            return nil
+        }
+        attempts += 1
+        return perform()
     }
 }

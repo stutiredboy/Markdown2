@@ -13,6 +13,15 @@ final class NativeReadinessTests: XCTestCase {
         preview.add(.preview, false)
         XCTAssertEqual(preview.firstFailure(requiring: [.dispatch, .preview]), .preview)
         XCTAssertEqual(preview.firstFailure(requiring: [.dispatch, .modeCommand]), .modeCommand)
+
+        let initial = "A\r\nB"
+        let target = "C\r\nD"
+        XCTAssertEqual(NativePasteValue.classify(initial, before: initial, after: target), .original)
+        XCTAssertEqual(NativePasteValue.classify("X\r\nY", before: initial, after: target), .other)
+        XCTAssertEqual(NativePasteValue.classify("C\nD", before: initial, after: target), .other)
+        XCTAssertEqual(NativePasteValue.classify("e\u{301}", before: initial, after: "é"), .other)
+        XCTAssertEqual(NativePasteValue.classify(nil, before: initial, after: target), .unreadable)
+        XCTAssertEqual(NativePasteValue.classify(target, before: initial, after: target), .target)
     }
 
     func testSourceSamplingRejectsDuplicateWindowReplacementAndForegroundDrift() {
@@ -28,6 +37,36 @@ final class NativeReadinessTests: XCTestCase {
         XCTAssertEqual(NativeReadiness.Status.ax(.invalidUIElement), .stale)
         XCTAssertEqual(NativeReadiness.Status.ax(.attributeUnsupported), .unknown)
         XCTAssertEqual(NativeReadiness.Status.ax(.noValue), .no)
+
+        let required = NativePasteDispatch.requirements
+        var dispatch = NativePasteDispatch()
+        var nativeCalls = 0
+        func press() -> AXError { nativeCalls += 1; return .success }
+        for (failure, status): (NativeReadiness.Fact, NativeReadiness.Status) in [
+            (.selection, .no), (.window, .ambiguous), (.focus, .no), (.preview, .no),
+            (.mounted, .stale), (.menuItem, .stale), (.menuItem, .ambiguous)
+        ] {
+            var sample = NativeReadiness(phase: .pasteMenu)
+            for fact in required { sample.add(fact, fact == failure ? status : .yes) }
+            XCTAssertNil(dispatch.press(sample, press))
+        }
+        XCTAssertEqual(nativeCalls, 0)
+        var incomplete = NativeReadiness(phase: .pasteMenu)
+        incomplete.add(.selection, true)
+        XCTAssertNil(dispatch.press(incomplete, press))
+        var ready = NativeReadiness(phase: .pasteMenu)
+        for fact in required { ready.add(fact, true) }
+        XCTAssertEqual(dispatch.press(ready, press), .success)
+        XCTAssertEqual(NativePasteValue.classify("old", before: "old", after: "new"), .original)
+        XCTAssertEqual(NativePasteValue.classify("new", before: "old", after: "new"), .target)
+        XCTAssertNil(dispatch.press(ready, press))
+        XCTAssertEqual(nativeCalls, 1)
+        XCTAssertEqual(dispatch.attempts, 1)
+
+        var deliveryFailed = NativePasteDispatch()
+        XCTAssertEqual(deliveryFailed.press(ready, { .cannotComplete }), .cannotComplete)
+        XCTAssertNil(deliveryFailed.press(ready, press))
+        XCTAssertEqual(deliveryFailed.attempts, 1)
     }
 
     func testSheetReadinessNeverAccumulatesAcrossSamples() {

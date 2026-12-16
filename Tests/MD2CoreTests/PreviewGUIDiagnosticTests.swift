@@ -35,6 +35,54 @@ final class PreviewGUIDiagnosticTests: XCTestCase {
             """))
         XCTAssertEqual(try result.get(), "snapshot fixture")
         XCTAssertThrowsError(try XCTUnwrap(snapshots.request("throw new Error('read failed');")).get())
+
+        let start = ContinuousClock.now
+        let replyDeadline = start + .seconds(5)
+        var reply = PreviewInteractionReply(token: "first", deadline: replyDeadline)
+        let packet: [String: Any] = ["token": "first", "value": 0, "frames": 22]
+        reply.receive(["token": "old", "value": 1, "frames": 22], mainFrame: true, now: start)
+        reply.receive(packet, mainFrame: false, now: start)
+        reply.receive(packet, mainFrame: true, now: replyDeadline)
+        XCTAssertNil(reply.sample)
+        reply.receive(packet, mainFrame: true, now: start)
+        reply.receive(["token": "first", "value": 1, "frames": 23], mainFrame: true, now: start)
+        XCTAssertEqual(reply.sample?.value as? Int, 0)
+        XCTAssertEqual(reply.sample?.frames, 22)
+
+        let boundaries = try XCTUnwrap(snapshots.request("""
+            \(PreviewInteraction.scrollStability)
+            const stability = stableScroll();
+            const initial = stability.sample(0, 10);
+            const short = stability.sample(349, 10);
+            stability.reset(); // A scroll event at the same offset also restarts the interval.
+            const afterEvent = stability.sample(350, 10);
+            const shortAgain = stability.sample(699, 10);
+            const changed = stability.sample(700, 11);
+            const settled = stability.sample(1050, 11);
+            let nonfinite = false;
+            try { stability.sample(1060, Infinity); } catch (_) { nonfinite = true; }
+            return String(initial === null && short === null && afterEvent === null &&
+                shortAgain === null && changed === null && settled === 11 && nonfinite);
+            """))
+        XCTAssertEqual(try boundaries.get(), "true")
+
+        let center = try XCTUnwrap(snapshots.request("""
+            const newTarget = () => ({isConnected: true, contains: hit => hit === 1,
+                getBoundingClientRect: () => ({x: 5, y: 5, left: 5, top: 5, width: 10, height: 10})});
+            const link = newTarget(), replacement = newTarget();
+            const document = {elementFromPoint: () => 1}, innerWidth = 100, innerHeight = 100;
+            const fixture = {point: [10, 10]};
+            \(PreviewContextMenuGUITests.samePointCheck)
+            const first = center(link);
+            const second = center(link);
+            previous = undefined;
+            const beforeReplacement = center(link);
+            link.isConnected = false;
+            let rejected = false;
+            try { center(link, replacement); } catch (_) { rejected = true; }
+            return String(first === null && second === fixture.point && beforeReplacement === null && rejected);
+            """))
+        XCTAssertEqual(try center.get(), "true")
     }
 
     @MainActor func testModeSwitchOwnsItsCaptureAndRejectsLateOrReplacedPages() throws {
@@ -321,6 +369,19 @@ final class PreviewGUIDiagnosticTests: XCTestCase {
             XCTAssertEqual(activation.requested, !key)
         }
         XCTAssertEqual(attempts, 1, "Only a later loss of this fixture's key window needs activation")
+        let window = NSObject(), web = NSObject(), coordinator = NSObject(), navigation = NSObject()
+        let replacedWindow = NSObject(), replacedNavigation = NSObject()
+        let url = URL(fileURLWithPath: "/synthetic-preview")
+        func page(_ owner: NSObject, _ load: NSObject) -> PreviewInteractionIdentity {
+            PreviewInteractionIdentity(window: ObjectIdentifier(owner), web: ObjectIdentifier(web),
+                coordinator: ObjectIdentifier(coordinator), navigation: ObjectIdentifier(load),
+                documentURL: url, webURL: url, active: true, textRevision: 1, sourceRevision: 2)
+        }
+        let original = page(window, navigation)
+        XCTAssertNotEqual(original, page(window, replacedNavigation))
+        XCTAssertNotEqual(original, page(replacedWindow, navigation))
+        var ready = true
+        XCTAssertFalse(PreviewInteraction.afterWindowEvents({ ready = false }, sample: { ready }))
     }
 
     @MainActor func testReviewedNativeInventoryHasExactWireBytesIndependentOfJSONFormatting() throws {

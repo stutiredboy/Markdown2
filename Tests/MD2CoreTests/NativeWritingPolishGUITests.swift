@@ -15,20 +15,26 @@ final class NativeWritingPolishGUITests: XCTestCase {
     @MainActor
     func testChangingTypewriterScrollingKeepsNativeFindEditingAtNarrowWidths() throws {
         for language in [AppLanguage.english, .zhHans] {
+            let foreground = try ForegroundTestWindow()
+            defer { foreground.restore() }
             let harness = InteractionTestWindow()
             defer { harness.close() }
             harness.settings.language = language
             harness.store.text = Self.markdown
             harness.host(ContentView(document: harness.store, settings: harness.settings, onOpen: {}),
-                         width: DocumentLayoutMetrics.minimumWindowWidth(mode: .split))
+                         width: DocumentLayoutMetrics.minimumWindowWidth(mode: .split), orderKey: false)
+            let editor = try XCTUnwrap(harness.store.editorSession.textView)
+            try foreground.prepare(harness.window, target: editor)
 
             for mode in [EditorMode.write, .split, .read] {
-                try switchMode(to: mode, in: harness)
-                if mode == .split {
-                    let split = try XCTUnwrap(harness.descendants(NSSplitView.self).first)
-                    split.setPosition(DocumentLayoutMetrics.splitEditorMinWidth, ofDividerAt: 0)
-                    harness.spin()
+                let preview = try switchMode(to: mode, in: harness) {
+                    if mode == .split {
+                        let split = try XCTUnwrap(harness.descendants(NSSplitView.self).first)
+                        split.setPosition(DocumentLayoutMetrics.splitEditorMinWidth, ofDividerAt: 0)
+                        harness.spin()
+                    }
                 }
+                try preview?.requireReady(.find)
                 if let editor = harness.store.editorSession.textView, mode != .read {
                     XCTAssertTrue(harness.window.makeFirstResponder(editor))
                 }
@@ -36,16 +42,15 @@ final class NativeWritingPolishGUITests: XCTestCase {
                 let pane: SplitPane = mode == .read ? .preview : .editor
                 harness.spin(until: { NativeFindFocus.pane(in: harness.window) == pane })
                 XCTAssertEqual(NativeFindFocus.pane(in: harness.window), pane)
+                try preview?.requireReady(.find)
                 try harness.enterQuery("needle")
                 let query = try XCTUnwrap(harness.queryField)
                 let fields: [(NSTextField, String)]
                 if mode == .read {
-                    let web = try XCTUnwrap(activePreview(in: harness))
-                    try harness.waitForPage(
-                        "\(PreviewFindRanges.count) === 2",
-                        in: web,
-                        context: "Read Find results have settled before changing the setting"
-                    )
+                    let read = try XCTUnwrap(preview)
+                    _ = try read.request(.find, until: .now + .seconds(5), script: """
+                        return await observe(() => \(PreviewFindRanges.count) === 2 ? true : null);
+                        """)
                     fields = [(query, "needle")]
                 } else {
                     let source = try XCTUnwrap(harness.store.editorSession.textView)
@@ -55,11 +60,13 @@ final class NativeWritingPolishGUITests: XCTestCase {
                     let replacement = try XCTUnwrap(harness.descendants(NSTextField.self).first {
                         $0.placeholderString == harness.settings.text(.replaceWith)
                     })
+                    try preview?.requireReady(.find)
                     XCTAssertTrue(harness.window.makeFirstResponder(replacement))
                     try XCTUnwrap(replacement.currentEditor()).insertText("修订")
                     fields = [(query, "needle"), (replacement, "修订")]
                 }
                 for (field, value) in fields {
+                    try preview?.requireReady(.find)
                     XCTAssertTrue(harness.window.makeFirstResponder(field))
                     let fieldEditor = try XCTUnwrap(field.currentEditor())
                     let selected = NSRange(location: 0, length: 1)
@@ -68,7 +75,11 @@ final class NativeWritingPolishGUITests: XCTestCase {
                     let source = harness.store.editorSession.textView
                     let sourceSelection = source?.selectedRange()
                     let sourceScroll = mode == .read ? nil : try XCTUnwrap(source?.enclosingScrollView)
+                    let settleDeadline = ContinuousClock.now + .seconds(5)
                     if let sourceScroll {
+                        if let preview {
+                            _ = try preview.request(.splitSettle, until: settleDeadline, script: "return true;")
+                        }
                         // An offset away from the caret exposes an unsolicited
                         // recenter. Measure the origin independently of the
                         // Find bar's animated height and search-status layout.
@@ -78,87 +89,50 @@ final class NativeWritingPolishGUITests: XCTestCase {
                     }
                     let sourceOffset = sourceScroll?.contentView.bounds.minY
                     if let sourceOffset { XCTAssertGreaterThan(sourceOffset, 250) }
-                    let preview = activePreview(in: harness)
                     XCTAssertEqual(preview != nil, mode != .write)
-                    let previewOffset = try preview.map { web in
-                        if mode == .split {
-                            return try settledPreviewScroll(in: harness, web: web)
-                        }
-                        return try XCTUnwrap(harness.js("scrollY", web) as? Double)
+                    let previewOffset = try preview.map {
+                        try mode == .split ? settledPreviewScroll(in: $0, until: settleDeadline) : previewScroll(in: $0)
                     }
                     for enabled in [true, false] {
+                        try preview?.requireReady(.offset)
                         harness.settings.usesTypewriterScrolling = enabled
                         harness.spin()
-                        let context = "\(language.rawValue) / \(mode) / \(value) / \(enabled)"
+                        let context = "\(language.rawValue)/\(mode) replacement=\(field !== query) enabled=\(enabled)"
                         XCTAssertTrue(harness.window.firstResponder === fieldEditor, context)
                         XCTAssertTrue(field.currentEditor() === fieldEditor, context)
                         XCTAssertEqual(NativeFindFocus.pane(in: harness.window), pane, context)
-                        XCTAssertEqual(fieldEditor.string, value, context)
+                        XCTAssertTrue(fieldEditor.string.utf16.elementsEqual(value.utf16), context)
                         XCTAssertEqual(fieldEditor.selectedRange, selected, context)
+                        XCTAssertTrue(harness.store.editorSession.textView === editor, context)
                         XCTAssertEqual(source?.selectedRange(), sourceSelection, context)
                         if let sourceScroll, let sourceOffset {
                             XCTAssertTrue(source?.enclosingScrollView === sourceScroll, context)
                             XCTAssertEqual(sourceScroll.contentView.bounds.minY, sourceOffset, accuracy: 1, context)
                         }
-                        XCTAssertTrue(activePreview(in: harness) === preview, context)
-                        XCTAssertEqual(try preview.map { try XCTUnwrap(harness.js("scrollY", $0) as? Double) },
-                                       previewOffset, context)
+                        XCTAssertTrue(activePreview(in: harness) === preview?.web, context)
+                        XCTAssertTrue(try preview.map { try previewScroll(in: $0) } == previewOffset, context)
                     }
                 }
+                try preview?.requireReady(.find)
                 try harness.press(.closeFind)
             }
         }
     }
 
     @MainActor
-    private func settledPreviewScroll(in harness: InteractionTestWindow, web: WKWebView) throws -> Double {
-        // The preceding source scroll asynchronously drives the preview. Take
-        // the baseline after that follow has settled, before toggling typewriter.
-        let deadline = ContinuousClock.now + .seconds(5)
-        let coordinator = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator)
-        let navigation = try XCTUnwrap(coordinator.documentLoader.currentNavigation)
-        let page = try XCTUnwrap(web.url)
-        var reply: Result<Any, Error>?
-        func sameHost() -> Bool {
-            web.window === harness.window && web.navigationDelegate === coordinator && web.url == page
-                && coordinator.documentLoader.currentNavigation === navigation && coordinator.viewportIsReady
-                && !coordinator.hasContentInFlight
-        }
-        // Observe one sample per rendered frame in WebKit. Native JavaScript
-        // round trips can race the frames that apply source-to-preview follows.
-        web.callAsyncJavaScript("""
-            if (location.href !== page) return null;
-            return await new Promise(resolve => {
-                const doc = document;
-                let previous, stableSince;
-                let frameID, timeoutID;
-                const changed = () => { previous = undefined; };
-                const finish = value => {
-                    cancelAnimationFrame(frameID);
-                    clearTimeout(timeoutID);
-                    removeEventListener('scroll', changed);
-                    resolve(value);
-                };
-                const frame = now => {
-                    if (document !== doc || location.href !== page) { finish(null); return; }
-                    const offset = scrollY;
-                    if (offset !== previous) { previous = offset; stableSince = now; }
-                    if (now - stableSince >= 350) { finish(offset); return; }
-                    frameID = requestAnimationFrame(frame);
-                };
-                addEventListener('scroll', changed, {passive: true});
-                timeoutID = setTimeout(() => finish(null), 5000);
-                frameID = requestAnimationFrame(frame);
-            });
-            """, arguments: ["page": page.absoluteString], in: nil, in: .page) { reply = $0 }
-        harness.spin(until: { ContinuousClock.now >= deadline || !sameHost() || reply != nil })
-        guard ContinuousClock.now < deadline, sameHost(), case let .success(value)? = reply,
-              let offset = value as? Double, offset.isFinite else {
-            return try XCTUnwrap(nil as Double?, "the split preview never settled after scrolling the source "
-                + "MD2_SPLIT_SETTLE completed=\(reply != nil) sameHost=\(sameHost()) "
-                + "loading=\(web.isLoading) visible=\(harness.window.isVisible) key=\(harness.window.isKeyWindow)")
-        }
-        return offset
+    private func settledPreviewScroll(in preview: PreviewInteraction, until deadline: ContinuousClock.Instant) throws -> Double {
+        let result = try preview.request(.splitSettle, until: deadline, early: true, script: """
+            \(PreviewInteraction.scrollStability)
+            const stability = stableScroll();
+            return await observe(now => stability.sample(now, scrollY), stability.reset);
+            """)
+        return try XCTUnwrap((result as? Double).flatMap { $0.isFinite ? $0 : nil })
+    }
+
+    @MainActor
+    private func previewScroll(in preview: PreviewInteraction) throws -> Double {
+        let result = try preview.request(.offset, until: .now + .seconds(5), script: "return scrollY;")
+        return try XCTUnwrap((result as? Double).flatMap { $0.isFinite ? $0 : nil })
     }
 
     @MainActor
@@ -196,11 +170,11 @@ final class NativeWritingPolishGUITests: XCTestCase {
         XCTAssertTrue(editor.visibleRect.intersects(harness.targetRect(workingSelection, in: editor)))
         XCTAssertGreaterThan(editor.visibleRect.minY, 500)
         let originalOffset = editor.visibleRect.minY
-        try switchMode(to: .read, in: harness)
-        try waitForHiddenPreviewQuery(in: harness)
-        var deliveredAnchors: [String] = []
-        let anchorObservation = harness.store.$editorJumpAnchor.compactMap { $0 }.sink {
-            deliveredAnchors.append(String(describing: $0))
+        let passive = try XCTUnwrap(try switchMode(to: .read, in: harness))
+        try waitForHiddenPreviewQuery(in: passive)
+        var deliveredAnchors = 0
+        let anchorObservation = harness.store.$editorJumpAnchor.compactMap { $0 }.sink { _ in
+            deliveredAnchors += 1
         }
         try switchMode(to: .write, in: harness)
         // SwiftUI can mount the editor before its viewport anchor has settled.
@@ -222,62 +196,52 @@ final class NativeWritingPolishGUITests: XCTestCase {
             XCTAssertNil(harness.queryField)
         }
 
-        try switchMode(to: .read, in: harness)
-        try waitForHiddenPreviewQuery(in: harness, requiresForeground: true)
-        let web = try XCTUnwrap(activePreview(in: harness))
-        let preview = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator)
+        let read = try XCTUnwrap(try switchMode(to: .read, in: harness))
         let destination = nativeSource.range(of: "Ordinary draft paragraph 72.")
         XCTAssertNotEqual(destination.location, NSNotFound)
         let targetLine = try XCTUnwrap(destination.location == NSNotFound ? nil
             : nativeSource.substring(to: destination.location).components(separatedBy: "\n").count)
-        var route: [(line: Int?, editorPosition: Bool)] = []
+        try waitForHiddenPreviewQuery(in: read, requiresDestination: true)
+        var route: [(line: Int?, elapsed: Duration?)] = []
+        var requested: ContinuousClock.Instant?
         let readObservation = harness.store.$editorJumpAnchor.dropFirst().compactMap { $0 }.sink {
-            route.append(($0.targetSourceLine, $0.editorPosition != nil))
+            route.append(($0.targetSourceLine, requested.map { $0.duration(to: .now) }))
         }
         defer { readObservation.cancel() }
-        let scrollDetails = try harness.js("""
-            (() => {
-                const target = Array.from(document.querySelectorAll('main > p')).find(
-                    paragraph => paragraph.textContent === 'Ordinary draft paragraph 72.');
-                if (!target) return null;
-                const before = scrollY;
-                const band = Math.min(64, innerHeight * 0.25);
-                const requested = target.getBoundingClientRect().top + scrollY - band + 4;
-                scrollTo(0, requested);
-                const anchor = window.__md2CaptureAnchor?.();
-                return {positions: [before, requested, scrollY], anchorAvailable: !!anchor,
-                    movedFromAnchor: anchor?.movedFromAnchor === true,
-                    capturedTarget: anchor?.line === Number(target.getAttribute('data-md2-source-line'))};
-            })()
-            """, web) as? [String: Any]
-        // Request the mode change before a debounced scroll report can replace
-        // the live capture. The observed page anchor is only test evidence.
-        try switchMode(to: .write, in: harness)
-        let previewScroll = scrollDetails?["positions"] as? [Double]
-        let scrollWitness = previewScroll?.count == 3 ? previewScroll : nil
-        XCTAssertTrue(scrollWitness.map { $0[2] > $0[0] + 300 } == true)
-        XCTAssertEqual(scrollDetails?["capturedTarget"] as? Bool, true)
-        XCTAssertEqual(scrollDetails?["movedFromAnchor"] as? Bool, true)
-        XCTAssertEqual(preview.modeCaptureOutcome, .moved)
-        XCTAssertTrue(route.contains { $0.line == targetLine }, "Read mode must publish the captured target line")
-        do {
-            try harness.waitForTarget(destination, in: editor,
-                                      context: "Read navigation must take precedence over the passive source bookmark")
-        } catch {
-            print("MD2_READ_NAVIGATION observations=\(route.count) matchedTarget=\(route.contains { $0.line == targetLine }) "
-                  + "anchorLines=\(route.map { $0.line ?? -1 }) nativePositions=\(route.map { $0.editorPosition }) "
-                  + "previewScrollBeforeRequestedObserved=\(scrollWitness ?? []) "
-                  + "anchorAvailable=\(scrollDetails?["anchorAvailable"] as? Bool == true) "
-                  + "movedFromAnchor=\(scrollDetails?["movedFromAnchor"] as? Bool == true) "
-                  + "capturedTarget=\(scrollDetails?["capturedTarget"] as? Bool == true) "
-                  + "modeCapture=\(preview.modeCaptureOutcome.rawValue)")
-            throw error
-        }
+        let witness = try read.request(.readScroll, until: .now + .seconds(5), script: """
+            const target = window.__md2InteractionPage.readDestination;
+            if (!target?.isConnected || target !== document.querySelector('[data-md2-source-line="\(targetLine)"]'))
+                throw Error();
+            const before = scrollY;
+            const band = Math.min(64, innerHeight * 0.25);
+            scrollTo(0, target.getBoundingClientRect().top + scrollY - band + 4);
+            const anchor = window.__md2CaptureAnchor?.();
+            return [scrollY > before + 300, anchor?.line === \(targetLine), anchor?.movedFromAnchor === true];
+            """)
+        _ = try XCTUnwrap((witness as? [Bool]) == [true, true, true] ? true : nil,
+                           "Read scroll must move, find the target and report movement from the anchor")
+        // The page witness is evidence only. Request the product's separate
+        // single capture immediately, then await the original editor mount.
+        requested = .now
+        harness.store.requestMode(.write)
+        try waitForMode(.write, in: harness, excluding: read.web)
+        let matched = route.contains { $0.line == targetLine }
+        let elapsed = route.last?.elapsed?.components
+        let milliseconds = elapsed.map { $0.seconds * 1000 + $0.attoseconds / 1_000_000_000_000_000 }
+        print("MD2_READ_NAVIGATION modeCapture=\(read.coordinator.modeCaptureOutcome.rawValue) "
+              + "publications=\(route.count) matchedTarget=\(matched) ms=\(milliseconds ?? -1)")
+        XCTAssertEqual(read.coordinator.modeCaptureOutcome, .moved)
+        XCTAssertTrue(matched, "Read mode must publish the captured target line")
+        XCTAssertTrue(harness.store.editorSession.textView === editor)
+        try harness.waitForTarget(destination, in: editor,
+                                  context: "Read navigation must take precedence over the passive source bookmark")
+        InteractionTestWindow.deliverWindowEvents()
+        XCTAssertTrue(ForegroundTestWindow.isReady(harness.window, target: editor))
         readObservation.cancel()
         XCTAssertEqual(editor.selectedRange(), workingSelection,
                        "Read navigation changes the viewport while retaining the source selection")
         XCTAssertTrue(harness.window.firstResponder === editor)
-        XCTAssertEqual(harness.store.text, Self.markdown)
+        XCTAssertTrue(harness.store.text.utf16.elementsEqual(Self.markdown.utf16))
         XCTAssertFalse(harness.store.undoManager.canUndo)
 
         harness.store.requestFind(.next)
@@ -320,24 +284,51 @@ final class NativeWritingPolishGUITests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: source), bytes)
     }
 
+    @discardableResult
     @MainActor
-    private func switchMode(to mode: EditorMode, in harness: InteractionTestWindow) throws {
+    private func switchMode(to mode: EditorMode, in harness: InteractionTestWindow,
+                            layout: () throws -> Void = {}) throws -> PreviewInteraction? {
         let outgoing = activePreview(in: harness)
+        InteractionTestWindow.deliverWindowEvents()
+        let target = try XCTUnwrap(outgoing as NSView? ?? harness.store.editorSession.textView)
+        _ = try XCTUnwrap(ForegroundTestWindow.isReady(harness.window, target: target) ? true : nil,
+                          "mode request lost the foreground fixture")
         harness.store.requestMode(mode)
+        try waitForMode(mode, in: harness, excluding: outgoing)
+        try layout()
+        guard mode != .write else { return nil }
+        let web = try XCTUnwrap(activePreview(in: harness, excluding: outgoing))
+        let deadline = ContinuousClock.now + .seconds(5)
+        let page = try PreviewInteraction(web: web, window: harness.window, deadline: deadline)
+        _ = try page.request(.mount, until: deadline, script: """
+            return await observe(() => document.querySelector('main')?.textContent.includes('修订位置') ? true : null);
+            """)
+        return page
+    }
+
+    @MainActor
+    private func waitForMode(_ mode: EditorMode, in harness: InteractionTestWindow, excluding outgoing: WKWebView?) throws {
         func mounted() -> Bool {
             let source = harness.store.editorSession.textView?.window === harness.window
             guard source == (mode != .read) else { return false }
             if mode == .write { return activePreview(in: harness) == nil }
             return activePreview(in: harness, excluding: outgoing) != nil
         }
-        harness.spin(until: mounted, timeout: 10)
-        XCTAssertTrue(mounted(), "surfaces for \(mode) did not mount")
-        if mode != .write {
-            let web = try XCTUnwrap(activePreview(in: harness, excluding: outgoing))
-            try harness.waitForPage("document.querySelector('main')?.textContent.includes('修订位置')",
-                                    in: web, context: "\(mode) preview loaded")
-        }
-        harness.spin()
+        let deadline = ContinuousClock.now + .seconds(10)
+        repeat {
+            InteractionTestWindow.deliverWindowEvents()
+            guard NSApp.isActive, harness.window.isKeyWindow, NSApp.keyWindow === harness.window else {
+                _ = try XCTUnwrap(nil as Bool?, "mode transition lost the original foreground window")
+                return
+            }
+            let target = mode == .read ? activePreview(in: harness, excluding: outgoing) as NSView?
+                : harness.store.editorSession.textView
+            if mounted(), let target, ForegroundTestWindow.isReady(harness.window, target: target), .now < deadline {
+                return
+            }
+            PreviewInteraction.yield()
+        } while .now < deadline
+        _ = try XCTUnwrap(nil as Bool?, "mode did not mount in the foreground fixture")
     }
 
     @MainActor
@@ -351,35 +342,34 @@ final class NativeWritingPolishGUITests: XCTestCase {
     }
 
     @MainActor
-    private func waitForHiddenPreviewQuery(in harness: InteractionTestWindow, requiresForeground: Bool = false) throws {
-        let web = try XCTUnwrap(activePreview(in: harness))
-        let coordinator = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator)
-        let navigation = coordinator.documentLoader.currentNavigation
-        let page = coordinator.documentLoader.documentPageURL
-        let foregroundReady: (() throws -> Bool)? = requiresForeground ? {
-            InteractionTestWindow.deliverWindowEvents()
-            _ = try XCTUnwrap(self.activePreview(in: harness) === web && web.navigationDelegate === coordinator
-                && navigation != nil && coordinator.documentLoader.currentNavigation === navigation
-                && page != nil && coordinator.documentLoader.documentPageURL == page ? web : nil,
-                "The hidden Find query lost its original Read page")
-            return ForegroundTestWindow.isReady(harness.window, target: web) && web.url == page
-                && coordinator.viewportIsReady && !coordinator.hasContentInFlight
-        } : nil
-        XCTAssertNil(coordinator.onOutlineMarginChange, "a document without headings does not measure room for an outline")
-        try harness.waitForPage(
-            """
-            (() => {
-                const working = Array.from(document.querySelectorAll('main > p')).find(
-                    paragraph => paragraph.textContent.includes('修订位置'));
-                if (!working) return false;
+    private func waitForHiddenPreviewQuery(in page: PreviewInteraction, requiresDestination: Bool = false) throws {
+        XCTAssertNil(page.coordinator.onOutlineMarginChange,
+                     "a document without headings does not measure room for an outline")
+        _ = try page.request(.readReady, until: .now + .seconds(5), script: """
+            const paragraphs = Array.from(document.querySelectorAll('main > p'));
+            const working = paragraphs.find(paragraph => paragraph.textContent.includes('修订位置'));
+            const destination = paragraphs.find(paragraph => paragraph.textContent === 'Ordinary draft paragraph 72.');
+            let previous;
+            return await observe(() => {
+                if (!working?.isConnected || (\(requiresDestination) && !destination?.isConnected)) throw Error();
                 const rect = working.getBoundingClientRect();
-                return \(PreviewFindRanges.count) === 2
-                    && scrollY > 500 && rect.bottom > 0 && rect.top < innerHeight;
-            })()
-            """,
-            in: web, context: "a hidden Find query must build its matches without displacing the preview anchor",
-            fixtureReady: foregroundReady
-        )
+                if (\(PreviewFindRanges.count) !== 2 || scrollY <= 500 || rect.bottom <= 0 || rect.top >= innerHeight) {
+                    previous = undefined;
+                    return null;
+                }
+                if (!\(requiresDestination)) return true;
+                const target = destination.getBoundingClientRect();
+                const geometry = [scrollY, rect.x, rect.y, rect.width, rect.height,
+                                  target.x, target.y, target.width, target.height, innerWidth, innerHeight];
+                if (!geometry.every(Number.isFinite) || target.height <= 0 || target.width <= 0) throw Error();
+                if (previous && geometry.every((value, index) => value === previous[index])) {
+                    window.__md2InteractionPage.readDestination = destination;
+                    return true;
+                }
+                previous = geometry;
+                return null;
+            });
+            """)
     }
 
     @MainActor
