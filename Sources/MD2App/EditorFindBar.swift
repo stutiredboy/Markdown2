@@ -91,14 +91,8 @@ struct EditorFindBar: View {
                     .help(settings.text(.findNext))
                     .disabled(!allowsNavigation)
 
-                    Button(action: onClose) {
-                        Image(systemName: "xmark")
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(settings.text(.closeFind))
-                    .accessibilityIdentifier("findClose")
-                    .help(settings.text(.closeFind))
+                    FindCloseButton(title: settings.text(.closeFind), onClose: onClose)
+                        .frame(width: 24, height: 24)
                 }
                 if let findSession {
                     FindOptionsRow(find: findSession, settings: settings, readOnly: isReadOnly,
@@ -287,6 +281,41 @@ private struct FindOptionsRow: View {
     private var regularExpression: some View {
         FindOptionToggle(title: settings.text(.findRegex), isOn: $find.usesRegex, identifier: "findRegex")
             .help(settings.text(.findRegexHelp))
+    }
+}
+
+private struct FindCloseButton: NSViewRepresentable {
+    let title: String
+    let onClose: () -> Void
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeCoordinator() -> Coordinator { Coordinator(onClose: onClose) }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(frame: .zero)
+        button.title = ""
+        button.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
+        button.imagePosition = .imageOnly
+        button.isBordered = false
+        button.setButtonType(.momentaryChange)
+        button.setAccessibilityIdentifier("findClose")
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.close(_:))
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.onClose = onClose
+        button.isEnabled = isEnabled
+        button.setAccessibilityLabel(title)
+        button.setAccessibilityHelp(title)
+        button.toolTip = title
+    }
+
+    @MainActor final class Coordinator: NSObject {
+        var onClose: () -> Void
+        init(onClose: @escaping () -> Void) { self.onClose = onClose }
+        @objc func close(_ sender: NSButton) { onClose() }
     }
 }
 

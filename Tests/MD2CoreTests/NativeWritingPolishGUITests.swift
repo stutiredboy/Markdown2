@@ -145,7 +145,12 @@ final class NativeWritingPolishGUITests: XCTestCase {
         let foreground = try ForegroundTestWindow()
         defer { foreground.restore() }
         let harness = InteractionTestWindow()
-        defer { harness.close() }
+        defer { harness.close(retainMountedPreview: true) }
+        var modeSequence = 0
+        @MainActor func switchReadingMode(to mode: EditorMode) throws -> PreviewInteraction? {
+            modeSequence += 1
+            return try switchMode(to: mode, in: harness, mountSequence: modeSequence)
+        }
         harness.settings.usesTypewriterScrolling = true
         harness.store.text = Self.markdown
         harness.host(ContentView(document: harness.store, settings: harness.settings, onOpen: {}), orderKey: false)
@@ -175,13 +180,13 @@ final class NativeWritingPolishGUITests: XCTestCase {
         XCTAssertTrue(editor.visibleRect.intersects(harness.targetRect(workingSelection, in: editor)))
         XCTAssertGreaterThan(editor.visibleRect.minY, 500)
         let originalOffset = editor.visibleRect.minY
-        let passive = try XCTUnwrap(try switchMode(to: .read, in: harness))
+        let passive = try XCTUnwrap(try switchReadingMode(to: .read))
         try waitForHiddenPreviewQuery(in: passive)
         var deliveredAnchors = 0
         let anchorObservation = harness.store.$editorJumpAnchor.compactMap { $0 }.sink { _ in
             deliveredAnchors += 1
         }
-        try switchMode(to: .write, in: harness)
+        _ = try switchReadingMode(to: .write)
         // SwiftUI can mount the editor before its viewport anchor has settled.
         // Wait for the exact restored offset before the next mode captures it.
         harness.spin(until: { abs(editor.visibleRect.minY - originalOffset) <= 1 })
@@ -191,7 +196,7 @@ final class NativeWritingPolishGUITests: XCTestCase {
         XCTAssertEqual(editor.selectedRange(), workingSelection)
 
         for mode in [EditorMode.split, .read, .write] {
-            try switchMode(to: mode, in: harness)
+            _ = try switchReadingMode(to: mode)
             XCTAssertEqual(editor.selectedRange(), workingSelection, "\(mode) displaced the working selection")
             if mode != .read {
                 XCTAssertTrue(harness.store.editorSession.textView === editor)
@@ -201,7 +206,7 @@ final class NativeWritingPolishGUITests: XCTestCase {
             XCTAssertNil(harness.queryField)
         }
 
-        let read = try XCTUnwrap(try switchMode(to: .read, in: harness))
+        let read = try XCTUnwrap(try switchReadingMode(to: .read))
         let destination = nativeSource.range(of: "Ordinary draft paragraph 72.")
         XCTAssertNotEqual(destination.location, NSNotFound)
         let targetLine = try XCTUnwrap(destination.location == NSNotFound ? nil
@@ -236,6 +241,7 @@ final class NativeWritingPolishGUITests: XCTestCase {
         print("MD2_READ_NAVIGATION modeCapture=\(read.coordinator.modeCaptureOutcome.rawValue) "
               + "publications=\(route.count) matchedTarget=\(matched) ms=\(milliseconds ?? -1)")
         XCTAssertEqual(read.coordinator.modeCaptureOutcome, .moved)
+        XCTAssertEqual(route.count, 1, "Read mode must publish one captured anchor")
         XCTAssertTrue(matched, "Read mode must publish the captured target line")
         XCTAssertTrue(harness.store.editorSession.textView === editor)
         try harness.waitForTarget(destination, in: editor,
@@ -292,6 +298,7 @@ final class NativeWritingPolishGUITests: XCTestCase {
     @discardableResult
     @MainActor
     private func switchMode(to mode: EditorMode, in harness: InteractionTestWindow,
+                            mountSequence: Int? = nil,
                             layout: () throws -> Void = {}) throws -> PreviewInteraction? {
         let outgoing = activePreview(in: harness)
         InteractionTestWindow.deliverWindowEvents()
@@ -304,6 +311,10 @@ final class NativeWritingPolishGUITests: XCTestCase {
         guard mode != .write else { return nil }
         let web = try XCTUnwrap(activePreview(in: harness, excluding: outgoing))
         let deadline = ContinuousClock.now + .seconds(5)
+        if let mountSequence {
+            return try PreviewInteraction(web: web, window: harness.window, deadline: deadline,
+                                          mount: (mode, mountSequence, "修订位置"))
+        }
         let page = try PreviewInteraction(web: web, window: harness.window, deadline: deadline)
         _ = try page.request(.mount, until: deadline, script: """
             return await observe(() => document.querySelector('main')?.textContent.includes('修订位置') ? true : null);

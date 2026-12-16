@@ -18,6 +18,7 @@ final class FindBarLayoutGUITests: XCTestCase {
                 defer { harness.close() }
                 harness.settings.language = language
                 var pressed = Set<String>()
+                var closeCalls = 0
                 var queryValue = query
                 var replacement = "replacement"
                 let bar = EditorFindBar(
@@ -28,7 +29,7 @@ final class FindBarLayoutGUITests: XCTestCase {
                     settings: harness.settings, onSubmitQuery: {},
                     onNext: { pressed.insert("next") }, onPrevious: { pressed.insert("previous") },
                     onReplace: { pressed.insert("replace") }, onReplaceAll: { pressed.insert("all") },
-                    onClose: { pressed.insert("close") })
+                    onClose: { closeCalls += 1; pressed.insert("close") })
                 let measurement = NativeFindBarController(rootView: bar)
                 let widths: [CGFloat?] = [nil, .infinity, DocumentLayoutMetrics.splitEditorMinWidth]
                 for width in widths {
@@ -40,6 +41,14 @@ final class FindBarLayoutGUITests: XCTestCase {
                              width: 360, height: 150)
                 let buttons = harness.descendants(NSButton.self)
                 XCTAssertEqual(buttons.count, 5)
+                let closeButtons = buttons.filter { $0.accessibilityIdentifier() == "findClose" }
+                let close = try XCTUnwrap(closeButtons.count == 1 ? closeButtons.first : nil)
+                let closeTitle = harness.settings.text(.closeFind)
+                XCTAssertEqual(close.accessibilityRole(), .button)
+                XCTAssertEqual(close.accessibilityLabel(), closeTitle)
+                XCTAssertEqual(close.accessibilityHelp(), closeTitle)
+                XCTAssertEqual(close.toolTip, closeTitle)
+                XCTAssertTrue(close.isEnabled)
                 for (index, button) in buttons.enumerated() {
                     let frame = harness.window.convertToScreen(button.convert(button.bounds, to: nil))
                     XCTAssertFalse(frame.isEmpty)
@@ -48,6 +57,7 @@ final class FindBarLayoutGUITests: XCTestCase {
                     if button.isEnabled { button.performClick(nil); harness.spin() }
                 }
                 XCTAssertEqual(pressed, query.isEmpty ? ["close"] : ["previous", "next", "close", "replace", "all"])
+                XCTAssertEqual(closeCalls, 1)
                 for field in harness.descendants(NSTextField.self).filter({ $0.isEditable }) {
                     let frame = harness.window.convertToScreen(field.convert(field.bounds, to: nil))
                     XCTAssertTrue(harness.screenBounds.insetBy(dx: -1, dy: -1).contains(frame),

@@ -190,27 +190,17 @@ final class InteractionTestWindow {
             && lastField.currentEditor() != nil && lastField.currentEditor() === window.firstResponder
             && NativeFindFocus.pane(in: window) == pane && sourceVisible() != false, "field")
 
-        var visited = Set<ObjectIdentifier>()
-        var matches: [any NSAccessibilityProtocol] = []
-        func visit(_ object: Any) {
-            guard let element = object as? any NSAccessibilityProtocol,
-                  visited.insert(ObjectIdentifier(element)).inserted else { return }
-            if element.accessibilityIdentifier() == "findClose", element.accessibilityRole() == .button {
-                matches.append(element)
-            }
-            for child in element.accessibilityChildren() ?? [] { visit(child) }
-        }
-        visit(owner.view)
+        let matches = descendants(NSButton.self, in: owner.view).filter { $0.accessibilityIdentifier() == "findClose" }
         matchCount = matches.count
         try require(matchCount == 1, matchCount == 0 ? "missing" : "duplicate")
         let close = matches[0]
-        let frame = close.accessibilityFrame()
-        let ownerFrame = window.convertToScreen(owner.view.convert(owner.view.visibleRect, to: nil))
-        try require(close.isAccessibilityEnabled() && (close.accessibilityWindow() as? NSWindow) === window
-            && !frame.isEmpty && ownerFrame.contains(NSPoint(x: frame.midX, y: frame.midY))
-            && !owner.view.isHiddenOrHasHiddenAncestor && .now < deadline, "disabled")
+        let visibleFrame = close.convert(close.visibleRect, to: owner.view)
+        try require(close.isEnabled && close.window === window && close.isDescendant(of: owner.view)
+            && !close.isHiddenOrHasHiddenAncestor && !visibleFrame.isEmpty
+            && owner.view.visibleRect.contains(visibleFrame) && close.target != nil && close.action != nil
+            && .now < deadline, "disabled")
         attempted = true
-        try require(close.accessibilityPerformPress(), "press")
+        close.performClick(nil)
 
         var last = "refocus"
         repeat {
@@ -521,12 +511,16 @@ final class InteractionTestWindow {
         view.cacheDisplay(in: view.bounds, to: bitmap)
         try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png"))
     }
-    func close() {
+    func close(retainMountedPreview: Bool = false) {
+        let keepPreview = retainMountedPreview && descendants(WKWebView.self).contains { $0.window === window }
+        if retainMountedPreview { print("MD2_READ_MOUNT cleanup=orderOut retainingRoot=\(keepPreview)") }
         window.orderOut(nil)
-        if !exercisedPreviewTrack { window.contentView = nil }
+        if !exercisedPreviewTrack && !keepPreview { window.contentView = nil }
         // Keep the hosting view attached while outstanding WebKit callbacks
         // finish. The window retains it until the fixture releases the window.
+        if keepPreview { Self.deliverWindowEvents() }
         spin()
+        if retainMountedPreview { print("MD2_READ_MOUNT cleanup=runLoopDrained") }
         UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
     }
     func spin(for duration: TimeInterval = 0.2) {
@@ -680,12 +674,14 @@ struct PreviewInteractionReply {
     let deadline: ContinuousClock.Instant
     private(set) var sample: (value: Any, frames: Int)?
     private(set) var framesObserved = 0
+    private(set) var sawProgress = false
 
     mutating func receive(_ packet: [String: Any], mainFrame: Bool, now: ContinuousClock.Instant) {
         guard sample == nil, mainFrame, now < deadline, packet["token"] as? String == token,
               let frames = packet["frames"] as? Int, frames >= 0 else { return }
         framesObserved = max(framesObserved, frames)
         if let value = packet["value"] { sample = (value, frames) }
+        else { sawProgress = true }
     }
 }
 
@@ -716,7 +712,8 @@ final class PreviewInteraction: NSObject, WKScriptMessageHandler {
             textRevision: owner.textRevision, sourceRevision: owner.sourceLineRevision)
     }
 
-    init(web: WKWebView, window: NSWindow, deadline: ContinuousClock.Instant) throws {
+    init(web: WKWebView, window: NSWindow, deadline: ContinuousClock.Instant,
+         mount: (mode: EditorMode, sequence: Int, marker: String)? = nil) throws {
         self.web = web
         self.window = window
         root = try XCTUnwrap(window.contentView)
@@ -725,7 +722,26 @@ final class PreviewInteraction: NSObject, WKScriptMessageHandler {
         super.init()
         // Initial attachment may precede loadPrepared. Once an identity is
         // available, do not replace it while waiting for the viewport.
-        try waitForNative(.mount, until: deadline)
+        let nativeStart = ContinuousClock.now
+        do {
+            try waitForNative(.mount, until: deadline)
+        } catch {
+            if let mount {
+                print("MD2_READ_MOUNT mode=\(mount.mode) sequence=\(mount.sequence) nativeReady=false "
+                    + "nativeMs=\(Self.milliseconds(since: nativeStart)) bindSent=false")
+            }
+            throw error
+        }
+        if let mount {
+            let marker = String(decoding: try JSONEncoder().encode(mount.marker), as: UTF8.self)
+            let context = "mode=\(mount.mode) sequence=\(mount.sequence) nativeReady=true nativeMs=\(Self.milliseconds(since: nativeStart))"
+            let result = try request(.mount, until: deadline, bind: true, early: true, mountContext: context, script: """
+                const ready = () => usableDocument() && doc.querySelector('main')?.textContent.includes(\(marker));
+                return ready() ? true : await observe(() => ready() ? true : null);
+                """)
+            guard result as? Bool == true else { throw Issue.document }
+            return
+        }
         let result = try request(.mount, until: deadline, bind: true, script: """
             return await observe(() => usableDocument() ? true : null);
             """)
@@ -808,6 +824,11 @@ final class PreviewInteraction: NSObject, WKScriptMessageHandler {
         _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
     }
 
+    private static func milliseconds(since start: ContinuousClock.Instant) -> Int64 {
+        let elapsed = start.duration(to: .now).components
+        return elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+    }
+
     static let scrollStability = """
         function stableScroll() {
             let previous, stableSince;
@@ -825,7 +846,23 @@ final class PreviewInteraction: NSObject, WKScriptMessageHandler {
     /// callAsyncJavaScript targets the main frame. The optional early message
     /// and the normal result carry the very same sample and request identifier.
     func request(_ stage: Stage, until deadline: ContinuousClock.Instant, bind: Bool = false,
-                 early: Bool = false, allowsFrameLoad: Bool = false, script: String) throws -> Any {
+                 early: Bool = false, allowsFrameLoad: Bool = false, mountContext: String? = nil,
+                 script: String) throws -> Any {
+        var sent = false
+        var returned = false
+        var sawProgress = false
+        var sawValue = false
+        var markerMatched = false
+        var frames = 0
+        defer {
+            if let mountContext {
+                let sameWindow = window.contentView === root && web.window === window
+                let sameNavigation = identity != nil && identity?.navigation == currentIdentity?.navigation
+                print("MD2_READ_MOUNT \(mountContext) bindSent=\(sent) progress=\(sawProgress) value=\(sawValue) "
+                    + "returned=\(returned) marker=\(markerMatched) frames=\(frames) "
+                    + "sameWindow=\(sameWindow) sameNavigation=\(sameNavigation)")
+            }
+        }
         try requireReady(stage)
         let start = ContinuousClock.now
         guard start < deadline, let identity else { throw Issue.timeout }
@@ -833,17 +870,20 @@ final class PreviewInteraction: NSObject, WKScriptMessageHandler {
         let messages = web.configuration.userContentController
         if early { messages.add(self, contentWorld: .page, name: Self.message) }
         reply = PreviewInteractionReply(token: token, deadline: deadline)
-        var returned = false
         var failed = false
         var completed = false
         defer {
+            sawProgress = reply?.sawProgress == true
+            sawValue = reply?.sample != nil
+            frames = reply?.framesObserved ?? 0
             if early { messages.removeScriptMessageHandler(forName: Self.message, contentWorld: .page) }
+            reply = nil
             if !completed {
                 web.evaluateJavaScript("window.__md2InteractionPage?.cancel?.('\(token)')", completionHandler: nil)
             }
-            reply = nil
         }
         let remaining = start.duration(to: deadline).components
+        sent = true
         web.callAsyncJavaScript("""
             const doc = document;
             if (window !== top || location.href !== url) throw Error();
@@ -908,6 +948,7 @@ final class PreviewInteraction: NSObject, WKScriptMessageHandler {
             if failed { issue = .javascript; break }
             if let sample = reply?.sample, .now < deadline {
                 completed = true
+                if mountContext != nil { markerMatched = sample.value as? Bool == true }
                 if sample.frames > 0 {
                     print("MD2_PREVIEW phase=\(stage.rawValue) frames=\(sample.frames)")
                 }
@@ -916,10 +957,8 @@ final class PreviewInteraction: NSObject, WKScriptMessageHandler {
             if returned { issue = .reply; break }
             Self.yield()
         } while .now < deadline
-        let elapsed = start.duration(to: .now).components
-        let milliseconds = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
         print("MD2_PREVIEW phase=\(stage.rawValue) first=\(issue.rawValue) returned=\(returned) "
-            + "frames=\(reply?.framesObserved ?? 0) ms=\(milliseconds)")
+            + "frames=\(reply?.framesObserved ?? 0) ms=\(Self.milliseconds(since: start))")
         throw issue
     }
 

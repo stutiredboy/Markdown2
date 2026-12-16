@@ -167,20 +167,96 @@ struct MarkdownPasteControllerTests {
     @Test func commandAvailabilityRefreshesForNoDocumentNativeFieldAndSource() throws {
         let (session, editor) = try editor()
         let state = MarkdownPasteCommandState(observe: false)
+        let notifications = NotificationCenter()
+        let mainRoot = NSObject()
+        let otherRoot = NSObject()
+        var menuRoot: NSObject? = mainRoot
         var responder: NSResponder?
-        state.responder = { responder }; state.types = { [.string, .html] }
-        state.refresh(); #expect(!state.canPlainText && !state.canMarkdown && !state.canTable)
-        responder = editor; state.refresh(); #expect(state.canPlainText && state.canMarkdown && state.canTable)
+        var typeReads = 0
+        var offeredTypes: Set<NSPasteboard.PasteboardType> = [.string, .html]
+        state.responder = { responder }
+        state.types = { typeReads += 1; return offeredTypes }
+        state.startObserving(notifications, mainMenu: { menuRoot })
+        func bits() -> [Bool] { [state.canPlainText, state.canMarkdown, state.canTable] }
+        let all = [true, true, true], none = [false, false, false], plain = [true, false, false]
+        func open(_ root: NSObject) {
+            notifications.post(name: NSMenu.didBeginTrackingNotification, object: root)
+        }
+        state.refresh()
+        #expect(bits() == none)
+        responder = editor
+        notifications.post(name: NSTextView.didChangeSelectionNotification, object: editor)
+        #expect(bits() == all)
         let native = NSTextView(); native.isEditable = true
-        responder = native; state.refresh(); #expect(state.canPlainText && !state.canMarkdown && !state.canTable)
+        responder = native
+        notifications.post(name: NSWindow.didBecomeKeyNotification, object: nil)
+        #expect(bits() == plain)
         // Markdown/table must not bypass a focused search/name/settings field.
         var reads = 0
         editor.markdownPasteController.capture = { _ in reads += 1; return .success(.init(plainText: "bad")) }
         state.perform(.markdown); state.perform(.table)
         #expect(reads == 0); #expect(editor.string == "abc")
-        responder = nil; state.refresh(); #expect(!state.canPlainText && !state.canMarkdown && !state.canTable)
-        responder = editor; state.types = { [.png] }; state.refresh()
-        #expect(!state.canPlainText && !state.canMarkdown && !state.canTable)
+        responder = nil
+        notifications.post(name: NSWindow.didResignKeyNotification, object: nil)
+        #expect(bits() == none)
+
+        responder = editor
+        offeredTypes = []
+        notifications.post(name: NSApplication.didUpdateNotification, object: nil)
+        #expect(bits() == none)
+        offeredTypes = [.string]
+        let beforeOpen = typeReads
+        open(otherRoot)
+        #expect(typeReads == beforeOpen)
+        #expect(bits() == none)
+        open(mainRoot)
+        #expect(typeReads == beforeOpen + 1)
+        #expect(bits() == all)
+        notifications.post(name: NSApplication.didUpdateNotification, object: nil)
+        #expect(bits() == all)
+
+        offeredTypes = [.png]
+        let beforeDisable = typeReads
+        menuRoot = nil
+        open(mainRoot)
+        #expect(typeReads == beforeDisable)
+        #expect(bits() == all)
+        menuRoot = otherRoot
+        open(mainRoot)
+        #expect(typeReads == beforeDisable)
+        open(otherRoot)
+        #expect(typeReads == beforeDisable + 1)
+        #expect(bits() == none)
+        state.perform(.plainText)
+        #expect(reads == 0)
+        #expect(editor.string == "abc")
+
+        for type in [NSPasteboard.PasteboardType.html, .rtf] {
+            offeredTypes = [type]
+            open(otherRoot)
+            #expect(bits() == [false, true, false])
+        }
+        responder = native
+        offeredTypes = [.png]
+        notifications.post(name: NSApplication.didUpdateNotification, object: nil)
+        #expect(bits() == none)
+        offeredTypes = [.string]
+        open(otherRoot)
+        #expect(bits() == plain)
+        native.isEditable = false
+        open(otherRoot)
+        #expect(bits() == none)
+
+        responder = editor
+        editor.markdownPasteController.isFocusedSource = { _ in false }
+        notifications.post(name: NSApplication.didUpdateNotification, object: nil)
+        #expect(bits() == none)
+        editor.markdownPasteController.isFocusedSource = { _ in true }
+        open(otherRoot)
+        #expect(bits() == all)
+        responder = nil
+        notifications.post(name: NSWindow.willCloseNotification, object: nil)
+        #expect(bits() == none)
         withExtendedLifetime(session) {}
     }
 }

@@ -8,6 +8,7 @@ import XCTest
 @MainActor
 final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
     static let name = "md2TrackSnapshotReply"
+    private static let timeoutMilliseconds = 600
     private weak var web: WKWebView?
     private var pending: (token: String, deadline: ContinuousClock.Instant)?
     private var reply: Result<String, Error>?
@@ -32,23 +33,72 @@ final class PreviewTrackSnapshotReplies: NSObject, WKScriptMessageHandler {
         frameReply = nil
     }
 
-    func request(_ script: String) -> Result<String, Error>? {
+    func request(_ script: String, afterGeometryChange: Bool = false) -> Result<String, Error>? {
         guard let web, pending == nil else { return .failure(CocoaError(.coderInvalidValue)) }
         let token = UUID().uuidString
-        let deadline = ContinuousClock.now + .milliseconds(600)
+        let deadline = ContinuousClock.now + .milliseconds(Self.timeoutMilliseconds)
         pending = (token, deadline)
-        defer { pending = nil; reply = nil }
-        web.evaluateJavaScript("""
-            (() => {
+        defer {
+            let cancel = afterGeometryChange && reply == nil
+            pending = nil
+            reply = nil
+            if cancel {
+                web.evaluateJavaScript("window.__md2CancelGeometrySnapshot?.('\(token)')", completionHandler: nil)
+            }
+        }
+        let send = """
+            function deliver(payload) {
+                window.webkit.messageHandlers.\(Self.name).postMessage({token:"\(token)", payload});
+            }
+            function sample() {
                 let payload = null;
                 try { payload = (() => { \(script) })(); } catch (_) {}
-                window.webkit.messageHandlers.\(Self.name).postMessage({token:"\(token)", payload});
+                deliver(payload);
+            }
+            """
+        web.evaluateJavaScript("""
+            (() => {
+                \(send)
+                \(afterGeometryChange ? Self.snapshotAfterGeometryChange(token: token) : "sample();")
             })();
             """, completionHandler: nil)
         while reply == nil, ContinuousClock.now < deadline {
             _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
         }
         return reply
+    }
+
+    private static func snapshotAfterGeometryChange(token: String) -> String {
+        """
+        const doc = document, body = doc.body, probe = window.__md2TrackProbe;
+        const fixture = window.fixtureFrames, url = location.href;
+        if (!body || !probe || !fixture || window !== top) { deliver(null); return; }
+        let observer, timer;
+        const cancel = request => { if (request === '\(token)') stop(); };
+        function stop() {
+            observer?.disconnect();
+            clearTimeout(timer);
+            removeEventListener('pagehide', stop);
+            if (window.__md2CancelGeometrySnapshot === cancel) delete window.__md2CancelGeometrySnapshot;
+        }
+        function finish() {
+            stop();
+            if (doc !== document || body !== doc.body || probe !== window.__md2TrackProbe ||
+                fixture !== window.fixtureFrames || url !== location.href || fixture.beforeHover <= 0 ||
+                fixture.stoppedAt <= fixture.beforeHover || fixture.count !== fixture.stoppedAt ||
+                fixture.stableBeforeChange < 3 || fixture.height !== 6200 || doc.documentElement.scrollHeight !== 6200) {
+                deliver(null);
+                return;
+            }
+            sample();
+        }
+        if (fixture.stoppedAt > 0) { finish(); return; }
+        observer = new MutationObserver(finish);
+        observer.observe(body, {attributes: true, attributeFilter: ['style']});
+        addEventListener('pagehide', stop, {once: true});
+        window.__md2CancelGeometrySnapshot = cancel;
+        timer = setTimeout(stop, \(Self.timeoutMilliseconds));
+        """
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -370,7 +420,7 @@ final class PreviewScrollTrackProbe {
         var lastWebAdvanceAtDisplay = beforeHover.display
         guard !observingTrial || (hovered.hit === web || hovered.hasNativeTrack) else { throw fail(.hover, .hitChanged) }
         (observingTrial ? hovered.hit : web).mouseMoved(with: try host.previewMouseEvent(.mouseMoved, at: hovered.point, in: web))
-        let ready = try wait(.hover) { sample in
+        let ready = try wait(.hover, firstSnapshotAfterGeometryChange: input == .geometryChange) { sample in
             guard let current = try self.candidate(for: sample.geometry), current.matchesRoute(hovered) else {
                 self.hoverObservation = "routeMatches=false starts=\(starts)"
                 throw self.fail(.hover, .hitChanged)
@@ -700,12 +750,14 @@ final class PreviewScrollTrackProbe {
     }
 
     private func wait(_ stage: Stage, frameBounds: CGRect? = nil, afterWebFrame: Int? = nil,
+                      firstSnapshotAfterGeometryChange: Bool = false,
                       until isReady: (Sample) throws -> Bool) throws -> Sample {
         var last: Sample?
         var error: Error?
         var sampledTick = display.count
         var frameDeadline = ContinuousClock.now + .milliseconds(600)
         var lastWebFrame = afterWebFrame
+        var awaitGeometryChange = firstSnapshotAfterGeometryChange
         host.spin(until: {
             if frameBounds != nil, ContinuousClock.now >= frameDeadline {
                 do { _ = try requireEvaluation(nil, at: stage, step: "snapshot") }
@@ -729,7 +781,10 @@ final class PreviewScrollTrackProbe {
                     }
                     frameDeadline = ContinuousClock.now + .milliseconds(600)
                 } else {
-                    sample = try read(stage, expression: "window.__md2TrackProbe?.snapshot()")
+                    let afterGeometryChange = awaitGeometryChange
+                    awaitGeometryChange = false
+                    sample = try read(stage, expression: "window.__md2TrackProbe?.snapshot()",
+                                      afterGeometryChange: afterGeometryChange)
                 }
                 if try isReady(sample) { last = sample }
             } catch let failure { error = failure }
@@ -740,7 +795,8 @@ final class PreviewScrollTrackProbe {
         return last
     }
 
-    private func read(_ stage: Stage, expression: String, step: String = "snapshot") throws -> Sample {
+    private func read(_ stage: Stage, expression: String, step: String = "snapshot",
+                      afterGeometryChange: Bool = false) throws -> Sample {
         // Request and record one sample at a time. Count its request tick, so
         // frames passing while IPC is in flight cannot add stable comparisons.
         if observingTrial { host.deliverTrackWindowEvents() }
@@ -752,7 +808,7 @@ final class PreviewScrollTrackProbe {
             return JSON.stringify({value, type:typeof window.__md2TrackProbe});
             """
         if step == "snapshot" {
-            response = try requireEvaluation(snapshotReplies.request(envelopeScript).map { result in
+            response = try requireEvaluation(snapshotReplies.request(envelopeScript, afterGeometryChange: afterGeometryChange).map { result in
                 result.map { $0 as Any? }
             }, at: stage, step: step)
         } else {

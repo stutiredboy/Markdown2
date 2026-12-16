@@ -1265,6 +1265,19 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         var attempted = false
         var dispatch = NativeReadiness.Status.unknown
         var failed = false
+        #if DEBUG
+        var sequenceBeforeOpen: UInt64?
+        func menuRefresh() -> MarkdownPasteMenuObservation? {
+            let record = temporaryRoot.appendingPathComponent(MarkdownPasteMenuObservation.filename)
+            guard let file = try? record.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+                  file.isRegularFile == true, file.isSymbolicLink == false,
+                  let size = file.fileSize, (1...4096).contains(size),
+                  let data = try? Data(contentsOf: record),
+                  let value = try? JSONDecoder().decode(MarkdownPasteMenuObservation.self, from: data),
+                  value.pid == fixture.pid else { return nil }
+            return value
+        }
+        #endif
         func record(_ stage: String, _ result: String) {
             print("MD2_EDIT step=\(step) phase=\(stage) attempted=\(attempted) dispatch=\(dispatch.rawValue) \(result)")
         }
@@ -1273,6 +1286,20 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
             failed = true
             let ms = start.duration(to: .now).components
             record(phase, "result=failed ms=\(ms.seconds * 1000 + ms.attoseconds / 1_000_000_000_000_000)")
+            #if DEBUG
+            if requiresPasteLifecycle {
+                if let sequenceBeforeOpen, let observed = menuRefresh(), observed.sequence > sequenceBeforeOpen {
+                    func bits(_ options: MarkdownPasteMenuObservation.Options) -> String {
+                        [options.plain, options.markdown, options.table].map { $0 ? "1" : "0" }.joined()
+                    }
+                    print("MD2_EDIT_REFRESH step=\(step) event=mainMenu sequence=\(observed.sequence) key=\(observed.hasKeyWindow) "
+                        + "target=\(observed.target.rawValue) qualified=\(observed.qualified) string=\(observed.hasString) "
+                        + "html=\(observed.hasHTML) rtf=\(observed.hasRTF) before=\(bits(observed.before)) after=\(bits(observed.after))")
+                } else {
+                    print("MD2_EDIT_REFRESH step=\(step) event=unknown")
+                }
+            }
+            #endif
         }
         func editEntry() throws -> AXUIElement {
             let (bar, status) = Self.readAXElement(kAXMenuBarAttribute, in: fixture.app)
@@ -1301,6 +1328,9 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
             let entry = try editEntry()
             record("entry", "result=ready")
             phase = "openAX"
+            #if DEBUG
+            if requiresPasteLifecycle { sequenceBeforeOpen = menuRefresh()?.sequence ?? 0 }
+            #endif
             let opened = AXUIElementPerformAction(entry, kAXPressAction as CFString)
             record(phase, "result=\(NativeReadiness.Status.ax(opened).rawValue)")
             guard opened == .success else { throw GuardFailure("fixture Edit did not open") }
