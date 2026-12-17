@@ -23,14 +23,14 @@ public enum FrontMatterReader {
         while index < lines.count {
             let line = lines[index]
             if line.trimmedMarkdownLine == "---" {
-                break
+                return fields
             }
             if let (key, value) = parseScalarLine(line) {
                 fields[key] = value
             }
             index += 1
         }
-        return fields
+        return [:]
     }
 
     /// Splits a `key: value` line. Indented (nested) lines and lines without a

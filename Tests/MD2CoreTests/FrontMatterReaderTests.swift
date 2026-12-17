@@ -30,6 +30,18 @@ struct FrontMatterReaderTests {
         #expect(FrontMatterReader.fields(in: "# Just a heading\n\nBody.").isEmpty)
     }
 
+    @Test func unclosedFrontMatterYieldsEmptyEvenWithScalarFields() {
+        let markdown = "---\ntitle: Notes\nlang: zh\n# Body"
+
+        #expect(FrontMatterReader.fields(in: markdown).isEmpty)
+    }
+
+    @Test func firstClosingFenceEndsFieldsWithCRLFAndSurroundingWhitespace() {
+        let markdown = " \t--- \t\r\ntitle: \"Notes\"\r\n \t--- \t\r\ntitle: Body\r\nlang: zh\r\n---"
+
+        #expect(FrontMatterReader.fields(in: markdown) == ["title": "Notes"])
+    }
+
     @Test func ignoresIndentedAndValuelessKeys() {
         let fields = FrontMatterReader.fields(in: """
         ---

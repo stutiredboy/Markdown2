@@ -19,6 +19,16 @@ struct PreviewReaderUXTests {
         #expect(!FrontMatterMetadataVisibility.hasDisplayableFrontMatter(in: "---\nnot closed"))
     }
 
+    @Test func unclosedFrontMatterWithFieldsKeepsMetadataHidden() {
+        let markdown = "---\ntitle: Notes\nlang: zh\n# Body"
+        let body = MarkdownRenderer().render(markdown).body.withoutSourceLineMetadata
+
+        #expect(!FrontMatterMetadataVisibility.hasDisplayableFrontMatter(in: markdown))
+        #expect(!body.contains(#"class="front-matter""#))
+        #expect(body.contains("title: Notes"))
+        #expect(body.contains(#"<h1 id="body">Body</h1>"#))
+    }
+
     @Test func sharedRendererStillEmitsFrontMatterForExports() {
         let markdown = """
         ---
