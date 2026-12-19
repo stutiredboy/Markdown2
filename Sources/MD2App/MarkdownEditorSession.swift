@@ -137,6 +137,7 @@ final class MarkdownEditorSession: NSObject, NSTextViewDelegate, @preconcurrency
     /// previous one, so this does not wait for `unhost`.
     func host(in scrollView: NSScrollView, coordinator: MarkdownEditorView.Coordinator) {
         guard let textView else { return }
+        self.coordinator?.cancelFindWork()
         pasteHostGeneration &+= 1
         structuredCommands.cancelPending()
         if let previous = textView.enclosingScrollView, previous !== scrollView {
@@ -144,11 +145,8 @@ final class MarkdownEditorSession: NSObject, NSTextViewDelegate, @preconcurrency
         }
         // Find highlights belong to the editor that painted them; a new editor
         // starts with no search, so none may survive the switch.
-        if let layoutManager = textView.layoutManager {
-            layoutManager.removeTemporaryAttribute(
-                .backgroundColor,
-                forCharacterRange: NSRange(location: 0, length: (textView.string as NSString).length)
-            )
+        if let layoutManager = textView.layoutManager, let storage = textView.textStorage {
+            EditorFindHighlightStyle.remove(from: layoutManager, in: NSRange(location: 0, length: storage.length))
         }
         self.coordinator = coordinator
         if let editorHost = scrollView as? MarkdownEditorScrollView {
@@ -172,6 +170,7 @@ final class MarkdownEditorSession: NSObject, NSTextViewDelegate, @preconcurrency
     /// newer editor has already re-hosted it.
     func unhost(from scrollView: NSScrollView, coordinator: MarkdownEditorView.Coordinator) {
         guard let textView, self.coordinator === coordinator else { return }
+        coordinator.cancelFindWork()
         self.coordinator = nil
         pasteHostGeneration &+= 1
         structuredCommands.cancelPending()
@@ -341,6 +340,7 @@ final class MarkdownEditorSession: NSObject, NSTextViewDelegate, @preconcurrency
     func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions,
                      range editedRange: NSRange, changeInLength delta: Int) {
         guard editedMask.contains(.editedCharacters) else { return }
+        coordinator?.noteFindHighlightEdit(editedRange, changeInLength: delta)
         sourceIndex.invalidate(from: editedRange.location)
         structuredSourceRevision &+= 1
         if let textView { structuredCommands.observedCharacterChange(in: textView, range: editedRange, delta: delta) }

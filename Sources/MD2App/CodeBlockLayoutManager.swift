@@ -28,17 +28,42 @@ final class CodeBlockLayoutManager: NSLayoutManager {
         let visible = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
         let active = NSIntersectionRange(visible, focusedCharacters)
         guard active.length > 0 else {
-            drawDimmed(glyphsToShow, at: origin, in: context)
+            drawOutsideFocus(glyphsToShow, at: origin, in: context)
             return
         }
         let focused = NSIntersectionRange(glyphsToShow, glyphRange(forCharacterRange: active, actualCharacterRange: nil))
         guard focused.length > 0 else {
-            drawDimmed(glyphsToShow, at: origin, in: context)
+            drawOutsideFocus(glyphsToShow, at: origin, in: context)
             return
         }
-        drawDimmed(NSRange(glyphsToShow.lowerBound..<focused.lowerBound), at: origin, in: context)
+        drawOutsideFocus(NSRange(glyphsToShow.lowerBound..<focused.lowerBound), at: origin, in: context)
         super.drawGlyphs(forGlyphRange: focused, at: origin)
-        drawDimmed(NSRange(focused.upperBound..<glyphsToShow.upperBound), at: origin, in: context)
+        drawOutsideFocus(NSRange(focused.upperBound..<glyphsToShow.upperBound), at: origin, in: context)
+    }
+
+    /// Cmd-G can show hits with the Find bar closed. Keep their ink opaque
+    /// while dimming the surrounding prose, inspecting only visible runs.
+    private func drawOutsideFocus(_ glyphs: NSRange, at origin: NSPoint, in context: CGContext) {
+        guard glyphs.length > 0 else { return }
+        let visible = characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        var character = visible.location
+        var nextGlyph = glyphs.location
+        while character < visible.upperBound {
+            var run = NSRange()
+            let color = temporaryAttribute(.foregroundColor, atCharacterIndex: character,
+                                           longestEffectiveRange: &run, in: visible) as? NSColor
+            guard run.upperBound > character else { break }
+            character = run.upperBound
+            guard color == EditorFindHighlightStyle.normalForeground ||
+                  color == EditorFindHighlightStyle.currentForeground else { continue }
+            let hit = NSIntersectionRange(NSRange(nextGlyph..<glyphs.upperBound),
+                                          glyphRange(forCharacterRange: run, actualCharacterRange: nil))
+            guard hit.length > 0 else { continue }
+            drawDimmed(NSRange(nextGlyph..<hit.location), at: origin, in: context)
+            super.drawGlyphs(forGlyphRange: hit, at: origin)
+            nextGlyph = hit.upperBound
+        }
+        drawDimmed(NSRange(nextGlyph..<glyphs.upperBound), at: origin, in: context)
     }
 
     private func drawDimmed(_ glyphs: NSRange, at origin: NSPoint, in context: CGContext) {
