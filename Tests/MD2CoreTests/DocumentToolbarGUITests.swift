@@ -92,23 +92,26 @@ final class DocumentToolbarGUITests: XCTestCase {
         for language in [AppLanguage.english, .zhHans] {
             let harness = try ToolbarWindowHarness(language: language, mode: .split, text: Self.frontMatterDocument)
             defer { harness.close() }
-            harness.resize(toWidth: DocumentLayoutMetrics.defaultWindowWidth)
             let settings = harness.settings
 
-            for action in [settings.text(.showOutline), settings.text(.open), settings.text(.save),
-                           settings.text(.readingWidth)] {
-                XCTAssertTrue(
-                    harness.spin(until: { harness.isVisible(action) }, timeout: 3),
-                    "\(action) must stay in the toolbar at the default width (\(harness.description))"
+            for width in [DocumentLayoutMetrics.defaultWindowWidth, DocumentToolbarDensity.reducedMinWidth,
+                          DocumentToolbarDensity.fullMinWidth] {
+                harness.resize(toWidth: width)
+                for action in [settings.text(.showOutline), settings.text(.open), settings.text(.save),
+                               settings.text(.readingWidth)] {
+                    XCTAssertTrue(
+                        harness.spin(until: { harness.isVisible(action) }, timeout: 3),
+                        "\(action) must stay in the toolbar (\(harness.description))"
+                    )
+                }
+                assertModeControlVisible(in: harness)
+                let picker = try XCTUnwrap(harness.picker)
+                XCTAssertEqual(
+                    (0..<picker.segmentCount).map { picker.label(forSegment: $0) },
+                    harness.modeNames,
+                    "the mode control must show its text (\(harness.description))"
                 )
             }
-            assertModeControlVisible(in: harness)
-            let picker = try XCTUnwrap(harness.picker)
-            XCTAssertEqual(
-                (0..<picker.segmentCount).map { picker.label(forSegment: $0) },
-                harness.modeNames,
-                "the mode control must show its text at the default width"
-            )
         }
     }
 

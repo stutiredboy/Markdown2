@@ -2,8 +2,8 @@
 
 ## Set up a checkout
 
-Use macOS 15 or later and a selected Xcode toolchain with Swift 6 or later and
-the macOS 15 SDK or later. Put Python 3.9 or later and Node.js on `PATH` for
+Use macOS 26 or later. Select Xcode 26 or later with Swift 6.2 or later and
+the macOS 26 SDK or later. Put Python 3.9 or later and Node.js on `PATH` for
 verification. The workflow tests use the Python standard library, and the
 math engine probe runs the bundled KaTeX directly with Node.js.
 

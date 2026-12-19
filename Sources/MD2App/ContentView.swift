@@ -54,12 +54,13 @@ enum DocumentSidebarCapacity {
 enum DocumentToolbarDensity: Equatable {
     /// Controls with adaptive labels show their text.
     case full
-    /// Sidebar, Line Numbers and the metadata button drop to their icons.
+    /// Secondary controls use icons. Open and Save keep just their text.
     case reduced
     /// The mode picker drops to icons as well.
     case compact
 
-    static let fullMinWidth: CGFloat = 1160
+    // Allow for the two preview controls and AppKit's grouped button insets.
+    static let fullMinWidth: CGFloat = 1300
     static let reducedMinWidth: CGFloat = 960
 
     init(windowWidth: CGFloat) {
@@ -74,6 +75,19 @@ enum DocumentToolbarDensity: Equatable {
 
     var showsSecondaryText: Bool { self == .full }
     var showsModeText: Bool { self != .compact }
+}
+
+/// Keep both file actions readable alongside the mode names at the default width.
+private struct FileActionLabel: ViewModifier {
+    let density: DocumentToolbarDensity
+
+    func body(content: Content) -> some View {
+        if density == .full {
+            content.labelStyle(.titleAndIcon)
+        } else {
+            content.labelStyle(.titleOnly)
+        }
+    }
 }
 
 /// Toolbars only honor the built-in label styles, so a label that collapses
@@ -545,7 +559,7 @@ struct ContentView: View {
                 } label: {
                     Label(settings.text(.open), systemImage: "folder")
                 }
-                .labelStyle(.titleAndIcon)
+                .modifier(FileActionLabel(density: toolbarDensity))
                 .accessibilityLabel(settings.text(.open))
                 .help(settings.text(.open))
 
@@ -554,7 +568,7 @@ struct ContentView: View {
                 } label: {
                     Label(settings.text(.save), systemImage: "square.and.arrow.down")
                 }
-                .labelStyle(.titleAndIcon)
+                .modifier(FileActionLabel(density: toolbarDensity))
                 .accessibilityLabel(settings.text(.save))
                 .help(settings.text(.save))
             }
