@@ -20,17 +20,35 @@ struct L10nCompletenessTests {
         #expect(missing.isEmpty, "Missing Simplified Chinese strings: \(missing.map(\.rawValue))")
     }
 
-    @Test func lineNumberKeysResolveInBothLanguages() {
-        // Spot-check that the new keys are not merely present but distinct from
-        // the silent fallback (a raw enum string) in each language.
-        let keys: [L10nKey] = [.lineNumbers, .lineNumbersInEditor, .lineNumbersInPreview, .lineNumbersHelp]
-
-        for key in keys {
+    @Test func everyTranslationIsNonempty() {
+        for key in L10nKey.allCases {
             for language in [AppLanguage.english, .zhHans] {
                 let text = L10n.text(key, language: language)
-                #expect(!text.isEmpty)
-                #expect(text != key.rawValue, "\(key.rawValue) has no \(language) string")
+                #expect(!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "\(language) \(key)")
             }
+        }
+    }
+
+    @Test func settingsKeysResolveInBothLanguages() {
+        let keys: [L10nKey] = [
+            .general, .writingAndReading, .markdownAndAcademic, .exportSettings,
+            .lineNumbers, .lineNumbersInEditor, .lineNumbersInPreview, .lineNumbersHelp,
+            .modeShortcutLabel, .recordingShortcut, .shortcutRecordingCancelled, .shortcutRecorded, .marginFieldLabel
+        ]
+        for key in keys {
+            let en = L10n.text(key, language: .english)
+            let zh = L10n.text(key, language: .zhHans)
+            #expect(en != key.rawValue)
+            #expect(zh != key.rawValue)
+            #expect(en != zh)
+            #expect(en.components(separatedBy: "%@").count == zh.components(separatedBy: "%@").count)
+        }
+    }
+
+    @Test func recorderExplainsEscapeInBothLanguages() {
+        for language in [AppLanguage.english, .zhHans] {
+            #expect(L10n.text(.clickToRecordShortcut, language: language).contains("Esc"))
+            #expect(L10n.text(.recordingShortcutHelp, language: language).contains("Esc"))
         }
     }
 }

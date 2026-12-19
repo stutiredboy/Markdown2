@@ -14,7 +14,7 @@ struct MarkdownPasteControllerTests {
         return (session, editor)
     }
     @Test func plainShortcutIsReservedFromModeAssignments() {
-        #expect(ModeShortcutValidator.validate(MarkdownPasteCommand.plainShortcut, for: .write, in: .default) == .appCommand(commandName: "Paste as Plain Text"))
+        #expect(ModeShortcutValidator.validate(MarkdownPasteCommand.plainShortcut, for: .write, in: .default) == .appCommand(.pasteAsPlainText))
         #expect(ModeShortcutValidator.isValidConfiguration(.default))
     }
     @Test func explicitPlainReplacesWithoutPairingLinkAndSingleUndo() async throws {

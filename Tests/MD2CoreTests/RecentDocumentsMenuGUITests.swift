@@ -244,8 +244,10 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         try waitSource(original, stage: "original CRLF source")
         board.clearContents()
         XCTAssertTrue(board.setString(tsv, forType: .string))
+        try focusEditor(source, in: window, pid: pid)
         try select("PASTE_HERE")
-        try press("Edit", ["Paste as Table"])
+        diagnose("before Paste as Table")
+        try pressPasteCommand("Paste as Table", pid: pid)
         try waitSource(pasted, stage: "P: table paste")
         try select("中文😀")
         try press("Format", ["Table Operations", "Insert Column Right"])
@@ -1077,7 +1079,7 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         }
         let source = try XCTUnwrap(Self.firstElement(ofRole: kAXTextAreaRole, in: sourceWindow))
         try focusEditor(source, in: sourceWindow, pid: pid)
-        try useMenu("Edit", "Find…", pid: pid) { item in
+        try useMenu("Edit", pid: pid) { item in
             for title in pasteTitles.dropFirst() { _ = try item(title, true) }
             let plain = try item("Paste as Plain Text", true)
             XCTAssertEqual(Self.commandCharacter(of: plain)?.lowercased(), "v")
@@ -1085,7 +1087,14 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
             AXUIElementCopyAttributeValue(plain, kAXMenuItemCmdModifiersAttribute as CFString, &modifiers)
             // AX uses Shift=1, Option=2, Control=4, NoCommand=8.
             XCTAssertEqual((modifiers as? NSNumber)?.intValue, 3)
+            _ = try item("Find…", true)
         }
+        // Finish tracking Edit before Find transfers focus. SwiftUI can rebuild
+        // the menu on dismissal, so dispatch the current ⌘F item exactly once.
+        try focusEditor(source, in: sourceWindow, pid: pid)
+        let find = try menuItem(commandCharacter: "F", pid: pid, modifiers: 0)
+        XCTAssertEqual(Self.title(of: find), "Find…")
+        XCTAssertEqual(AXUIElementPerformAction(find, kAXPressAction as CFString), .success)
         let query = try wait("the Find field to gain keyboard focus") {
             guard let focused = self.focusedAttribute(kAXFocusedUIElementAttribute, pid: pid),
                   Self.stringAttribute(kAXRoleAttribute, of: focused) == kAXTextFieldRole,
@@ -1134,9 +1143,10 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
             let title = Self.title(of: window)
             return title == document.lastPathComponent || title == document.lastPathComponent + " *"
         }
-        func sourceEditor() throws -> AXUIElement {
+        func sourceEditor(inSplit: Bool = false) throws -> AXUIElement {
             let window = try waitForWindow(pid: pid) {
                 isTargetWindow($0) && Self.firstElement(ofRole: kAXTextAreaRole as String, in: $0) != nil
+                    && (!inSplit || Self.firstElement(ofRole: "AXWebArea", in: $0) != nil)
             }
             let targets = Self.windows(pid: pid).filter(isTargetWindow)
             guard targets.count == 1, CFEqual(targets[0], window) else {
@@ -1169,6 +1179,12 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
             var selection = CFRange(location: 0, length: text.utf16.count)
             let value = try XCTUnwrap(AXValueCreate(.cfRange, &selection))
             XCTAssertEqual(AXUIElementSetAttributeValue(source, kAXSelectedTextRangeAttribute as CFString, value), .success)
+            _ = try wait("the focused source's full selection before paste") {
+                guard let focused = self.focusedAttribute(kAXFocusedUIElementAttribute, pid: pid),
+                      CFEqual(focused, source),
+                      Self.stringAttribute(kAXSelectedTextAttribute, of: source) == text else { return nil as AXUIElement? }
+                return source
+            }
         }
         func waitText(_ expected: String, source: AXUIElement) throws {
             let deadline = Date().addingTimeInterval(5)
@@ -1180,9 +1196,9 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
             board.clearContents()
             let item = NSPasteboardItem(); item.setString(plain, forType: .string)
             if let html { item.setData(Data(html.utf8), forType: .html) }
-            board.writeObjects([item])
+            XCTAssertTrue(board.writeObjects([item]))
             try select(source)
-            try useMenu("Edit", title, pid: pid)
+            try pressPasteCommand(title, pid: pid)
         }
         try useMenu("Mode", "Edit", pid: pid)
         var source = try sourceEditor()
@@ -1230,13 +1246,20 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         try waitText("**Bold**", source: source)
         // Read retains source but offers no source-only paste command.
         try useMenu("Mode", "Preview", pid: pid)
+        _ = try waitForWindow(pid: pid) {
+            isTargetWindow($0) && Self.firstElement(ofRole: kAXTextAreaRole, in: $0) == nil
+                && Self.firstElement(ofRole: "AXWebArea", in: $0) != nil
+        }
         try useMenu("Edit", pid: pid) { item in
             _ = try item("Paste as Markdown", false)
             _ = try item("Paste as Table", false)
         }
         // Split re-hosts the retained editor and accepts a fresh command.
-        try useMenu("Mode", "Side by Side", pid: pid)
-        source = try sourceEditor()
+        let split = try menuItem(commandCharacter: "3", pid: pid, modifiers: Int(AXMenuItemModifiers.control.rawValue))
+        XCTAssertEqual(Self.title(of: split), "Side by Side")
+        XCTAssertTrue(Self.isEnabled(split))
+        XCTAssertEqual(AXUIElementPerformAction(split, kAXPressAction as CFString), .success)
+        source = try sourceEditor(inSplit: true)
         try paste("Paste as Plain Text", plain: "split source", source: source)
         try waitText("split source", source: source)
     }
@@ -2017,6 +2040,14 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid),
             kAXMenuBarAttribute as CFString, &value) == .success, let bar = Self.element(value) else { return nil }
         return Self.children(of: bar).first { Self.title(of: $0) == title }
+    }
+
+    private func pressPasteCommand(_ title: String, pid: pid_t) throws {
+        // SwiftUI publishes the new clipboard types and source selection before
+        // menu tracking. Wait for that state, then validate the open menu too.
+        try useMenu("Edit", title, pid: pid) { item in
+            _ = try item(title, true)
+        }
     }
 
     // AppKit validates Undo/Redo when Edit opens. A foreground change cancels

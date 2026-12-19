@@ -225,7 +225,7 @@ struct AppSettingsPresentationModeTests {
 
         let error = settings.updateModeShortcut(.command("s"), for: .write)
 
-        #expect(error == .appCommand(commandName: "Save"))
+        #expect(error == .appCommand(.save))
         #expect(settings.modeShortcuts[.write] == ModeShortcutConfiguration.default[.write])
     }
 
@@ -234,7 +234,7 @@ struct AppSettingsPresentationModeTests {
 
         let error = settings.updateModeShortcut(ModeKeyboardShortcut(key: "space", modifiers: [.command]), for: .read)
 
-        #expect(error == .systemReserved(reason: "Spotlight"))
+        #expect(error == .systemReserved(.systemSpotlight))
         #expect(settings.modeShortcuts[.read] == ModeShortcutConfiguration.default[.read])
     }
 }

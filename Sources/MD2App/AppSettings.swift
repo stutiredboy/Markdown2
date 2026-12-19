@@ -364,10 +364,12 @@ final class AppSettings: ObservableObject {
             text(.shortcutMalformed)
         case let .duplicate(existingMode):
             String(format: text(.shortcutDuplicate), modeLabel(existingMode))
-        case let .appCommand(commandName):
-            String(format: text(.shortcutAppCommandConflict), commandName)
+        case let .appCommand(title):
+            // Omit the menu's dialog ellipsis when quoting a command in a sentence.
+            String(format: text(.shortcutAppCommandConflict),
+                   text(title).trimmingCharacters(in: CharacterSet(charactersIn: ".…")))
         case let .systemReserved(reason):
-            String(format: text(.shortcutSystemConflict), reason)
+            String(format: text(.shortcutSystemConflict), text(reason))
         }
     }
 }
@@ -498,13 +500,18 @@ enum L10nKey: String, CaseIterable, Sendable {
     case modeShortcuts
     case resetModeShortcuts
     case clickToRecordShortcut
-    case recordingShortcut
+    case recordingShortcut, recordingShortcutHelp
+    case modeShortcutLabel, shortcutRecordingCancelled, shortcutRecorded
     case shortcutMalformed
     case shortcutDuplicate
     case shortcutAppCommandConflict
     case shortcutSystemConflict
+    case selectAll, copy, paste, cut, undo, redo
+    case systemSpotlight, systemAppSwitcher, systemWindowCycle, systemHide, systemMinimize
+    case systemQuit, systemForceQuit, systemScreenshot, systemSpaces
     case showOutlineByDefault
     case general
+    case writingAndReading, markdownAndAcademic
     case preferences
     case unsavedChangesTitle
     case unsavedChangesMessage
@@ -640,6 +647,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case marginLeft
     case marginBottom
     case marginRight
+    case marginFieldLabel
     case pageNumbers
     case pageNumberPosition
     case pageHeader
@@ -857,14 +865,24 @@ enum L10n {
         .preferTabsForDocuments: "Prefer Tabs for Documents",
         .modeShortcuts: "Mode Shortcuts",
         .resetModeShortcuts: "Reset Shortcuts",
-        .clickToRecordShortcut: "Click to record a shortcut",
-        .recordingShortcut: "Press shortcut...",
-        .shortcutMalformed: "Use a real key with at least one modifier.",
-        .shortcutDuplicate: "Shortcut is already assigned to %@.",
-        .shortcutAppCommandConflict: "Shortcut is already used by %@.",
-        .shortcutSystemConflict: "Shortcut conflicts with macOS %@.",
+        .clickToRecordShortcut: "Click a shortcut to change it. Press Esc to cancel.",
+        .recordingShortcut: "Press a shortcut…",
+        .recordingShortcutHelp: "Press a shortcut now. Press Esc or click the button again to cancel.",
+        .modeShortcutLabel: "%@ mode shortcut",
+        .shortcutRecordingCancelled: "Recording canceled. The shortcut is unchanged.",
+        .shortcutRecorded: "Shortcut for %@ saved as %@.",
+        .shortcutMalformed: "Press a key with at least one modifier.",
+        .shortcutDuplicate: "This shortcut is already assigned to %@ mode.",
+        .shortcutAppCommandConflict: "This shortcut is already used by “%@”.",
+        .shortcutSystemConflict: "macOS uses this shortcut for “%@”.",
+        .selectAll: "Select All", .copy: "Copy", .paste: "Paste", .cut: "Cut", .undo: "Undo", .redo: "Redo",
+        .systemSpotlight: "Spotlight", .systemAppSwitcher: "App Switcher", .systemWindowCycle: "Cycle Through Windows",
+        .systemHide: "Hide Application", .systemMinimize: "Minimize Window", .systemQuit: "Quit Application",
+        .systemForceQuit: "Force Quit", .systemScreenshot: "Screenshot", .systemSpaces: "Switch Spaces",
         .showOutlineByDefault: "Show Outline by Default",
         .general: "General",
+        .writingAndReading: "Writing & Reading",
+        .markdownAndAcademic: "Markdown & Academic",
         .preferences: "Settings",
         .unsavedChangesTitle: "Save changes before closing?",
         .unsavedChangesMessage: "This document has unsaved changes.",
@@ -1100,7 +1118,7 @@ enum L10n {
         .alertExternalFormatExported: "%@ was exported.",
         .alertExternalFormatNetworkBoundary: "Network access was blocked during conversion. Word and EPUB readers are outside this app’s policy and may load remote resources when opening the file. Use HTML or PDF for controlled offline sharing.",
         .imageLoadFailed: "Image could not be loaded",
-        .exportSettings: "Export",
+        .exportSettings: "Export & Print",
         .pageSizeLabel: "Page Size",
         .orientationLabel: "Orientation",
         .orientationPortrait: "Portrait",
@@ -1115,6 +1133,7 @@ enum L10n {
         .marginLeft: "Left",
         .marginBottom: "Bottom",
         .marginRight: "Right",
+        .marginFieldLabel: "%@ margin (pt)",
         .pageNumbers: "Page Numbers",
         .pageNumberPosition: "Page Number Position",
         .pageHeader: "Header",
@@ -1308,14 +1327,24 @@ enum L10n {
         .preferTabsForDocuments: "优先在标签页中打开文稿",
         .modeShortcuts: "模式快捷键",
         .resetModeShortcuts: "重置快捷键",
-        .clickToRecordShortcut: "点击录制快捷键",
-        .recordingShortcut: "按下快捷键...",
-        .shortcutMalformed: "请使用真实按键，并至少包含一个修饰键。",
-        .shortcutDuplicate: "该快捷键已分配给 %@。",
-        .shortcutAppCommandConflict: "该快捷键已被 %@ 使用。",
-        .shortcutSystemConflict: "该快捷键与 macOS %@ 冲突。",
+        .clickToRecordShortcut: "点按快捷键即可重新录制，按 Esc 取消。",
+        .recordingShortcut: "请按下快捷键…",
+        .recordingShortcutHelp: "请按下新的快捷键。按 Esc 或再次点按按钮即可取消。",
+        .modeShortcutLabel: "%@模式快捷键",
+        .shortcutRecordingCancelled: "已取消录制，快捷键保持不变。",
+        .shortcutRecorded: "已将“%@”模式的快捷键设为 %@。",
+        .shortcutMalformed: "请在按键时同时按住至少一个修饰键。",
+        .shortcutDuplicate: "该快捷键已用于切换到“%@”模式。",
+        .shortcutAppCommandConflict: "该快捷键已被“%@”使用。",
+        .shortcutSystemConflict: "系统已将该快捷键分配给“%@”。",
+        .selectAll: "全选", .copy: "拷贝", .paste: "粘贴", .cut: "剪切", .undo: "撤销", .redo: "重做",
+        .systemSpotlight: "聚焦搜索", .systemAppSwitcher: "应用切换器", .systemWindowCycle: "切换窗口",
+        .systemHide: "隐藏应用", .systemMinimize: "最小化窗口", .systemQuit: "退出应用",
+        .systemForceQuit: "强制退出", .systemScreenshot: "截屏", .systemSpaces: "切换桌面",
         .showOutlineByDefault: "默认显示大纲",
         .general: "通用",
+        .writingAndReading: "编辑与阅读",
+        .markdownAndAcademic: "语法与学术",
         .preferences: "设置",
         .unsavedChangesTitle: "关闭前保存更改？",
         .unsavedChangesMessage: "当前文档还有未保存的更改。",
@@ -1551,7 +1580,7 @@ enum L10n {
         .alertExternalFormatExported: "已导出 %@。",
         .alertExternalFormatNetworkBoundary: "转换期间已禁止网络访问。Word 和 EPUB 阅读器不受本应用的策略约束，打开文件时可能加载远程资源。如需受控的离线分享，请使用 HTML 或 PDF。",
         .imageLoadFailed: "无法加载图片",
-        .exportSettings: "导出",
+        .exportSettings: "导出与打印",
         .pageSizeLabel: "页面大小",
         .orientationLabel: "方向",
         .orientationPortrait: "纵向",
@@ -1566,6 +1595,7 @@ enum L10n {
         .marginLeft: "左",
         .marginBottom: "下",
         .marginRight: "右",
+        .marginFieldLabel: "%@页边距（pt）",
         .pageNumbers: "页码",
         .pageNumberPosition: "页码位置",
         .pageHeader: "页眉",
