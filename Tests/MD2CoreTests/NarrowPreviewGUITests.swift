@@ -140,6 +140,22 @@ final class NarrowPreviewGUITests: XCTestCase {
         )
         host.host(preview, width: 420)
         let web = try XCTUnwrap(host.descendants(WKWebView.self).first)
+        // didFinish queues the preview typography. Wait for a rendered frame
+        // before measuring wrapped text, including on an occluded CI window.
+        let coordinator = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator)
+        host.spin(until: { coordinator.isLoaded && !web.isLoading }, timeout: 20)
+        XCTAssertTrue(coordinator.isLoaded && !web.isLoading)
+        let painted = expectation(description: "first rendered frame of \(target)")
+        let start = ContinuousClock.now
+        let configuration = WKSnapshotConfiguration()
+        configuration.afterScreenUpdates = true
+        web.takeSnapshot(with: configuration) { image, error in
+            XCTAssertNil(error)
+            XCTAssertEqual(image?.size.width, 420)
+            painted.fulfill()
+        }
+        wait(for: [painted], timeout: 20)
+        print("Initial layout of \(target) took \(start.duration(to: .now))")
         try host.waitForPage("innerWidth === 420 && getComputedStyle(document.body).fontSize === '16px' && !!document.querySelector('\(target)')",
                              in: web, context: "420 CSS px preview and 16 px body")
         XCTAssertTrue(host.window.makeFirstResponder(web))
