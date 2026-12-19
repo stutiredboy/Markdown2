@@ -103,8 +103,14 @@ final class ReadingImprovementsGUITests: XCTestCase {
         XCTAssertNotNil(coordinator.onOutlineMarginChange)
         XCTAssertEqual(try evaluate(observerType, in: webView) as? String, "function")
 
+        // SwiftUI replaces the coordinator's callbacks on every update. Attach
+        // the probe immediately before each operation that should report a width.
         var margins: [CGFloat] = []
-        coordinator.onOutlineMarginChange = { margins.append($0) }
+        func startMeasurement() {
+            margins.removeAll()
+            coordinator.onOutlineMarginChange = { margins.append($0) }
+        }
+        startMeasurement()
         coordinator.observeOutlineMargin(in: webView)
         host.spin(until: { !margins.isEmpty })
         let gutter = try XCTUnwrap(margins.first)
@@ -123,16 +129,16 @@ final class ReadingImprovementsGUITests: XCTestCase {
             """, in: webView) as? [String: Int])
         XCTAssertGreaterThan(try XCTUnwrap(wrapped["lines"]), 1)
         XCTAssertEqual(wrapped["width"], wrapped["scrollWidth"])
-        let beforeRemeasurement = margins.count
         // An unchanged margin is normally deduplicated. Reattach the same
         // observer to get a fresh measurement after the line wraps.
+        startMeasurement()
         coordinator.observeOutlineMargin(in: webView)
-        host.spin(until: { margins.count > beforeRemeasurement })
-        let wrappedGutter = try XCTUnwrap(margins.dropFirst(beforeRemeasurement).first)
+        host.spin(until: { !margins.isEmpty })
+        let wrappedGutter = try XCTUnwrap(margins.first)
         XCTAssertEqual(wrappedGutter, gutter, accuracy: 1)
 
         // Content that cannot wrap still needs the same outline protection.
-        let beforeOverflow = margins.count
+        startMeasurement()
         XCTAssertEqual(try evaluate("""
             (() => {
                 const word = window.outlineMarginTestWord;
@@ -144,8 +150,8 @@ final class ReadingImprovementsGUITests: XCTestCase {
                 return main.scrollWidth > main.clientWidth;
             })()
             """, in: webView) as? Bool, true)
-        host.spin(until: { margins.count > beforeOverflow })
-        let overflowGutter = try XCTUnwrap(margins.dropFirst(beforeOverflow).first)
+        host.spin(until: { !margins.isEmpty })
+        let overflowGutter = try XCTUnwrap(margins.first)
         XCTAssertLessThan(overflowGutter, 220)
         print("Read outline margin in CSS px: initial \(gutter), wrapped \(wrappedGutter), nonwrapping overflow \(overflowGutter)")
     }

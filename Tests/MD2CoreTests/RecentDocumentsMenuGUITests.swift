@@ -1077,7 +1077,7 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         }
         let source = try XCTUnwrap(Self.firstElement(ofRole: kAXTextAreaRole, in: sourceWindow))
         try focusEditor(source, in: sourceWindow, pid: pid)
-        try useMenu("Edit", "Find…", pid: pid) { item in
+        try useMenu("Edit", pid: pid) { item in
             for title in pasteTitles.dropFirst() { _ = try item(title, true) }
             let plain = try item("Paste as Plain Text", true)
             XCTAssertEqual(Self.commandCharacter(of: plain)?.lowercased(), "v")
@@ -1085,7 +1085,14 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
             AXUIElementCopyAttributeValue(plain, kAXMenuItemCmdModifiersAttribute as CFString, &modifiers)
             // AX uses Shift=1, Option=2, Control=4, NoCommand=8.
             XCTAssertEqual((modifiers as? NSNumber)?.intValue, 3)
+            _ = try item("Find…", true)
         }
+        // Finish tracking Edit before Find transfers focus. SwiftUI can rebuild
+        // the menu on dismissal, so dispatch the current ⌘F item exactly once.
+        try focusEditor(source, in: sourceWindow, pid: pid)
+        let find = try menuItem(commandCharacter: "F", pid: pid, modifiers: 0)
+        XCTAssertEqual(Self.title(of: find), "Find…")
+        XCTAssertEqual(AXUIElementPerformAction(find, kAXPressAction as CFString), .success)
         let query = try wait("the Find field to gain keyboard focus") {
             guard let focused = self.focusedAttribute(kAXFocusedUIElementAttribute, pid: pid),
                   Self.stringAttribute(kAXRoleAttribute, of: focused) == kAXTextFieldRole,
