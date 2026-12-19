@@ -19,13 +19,15 @@ EXPORT = "SelfContainedHTMLExportTests.exportImageBuilderRunsOffMainActorWhileIn
 SCALING = "InlineRenderingPerformanceTests"
 BLOCK = "BlockRenderingPerformanceTests"
 REPLACEMENT = "LiteralReplacementPerformanceTests"
+RELATIVE_LINKS = "WebDocumentLoaderTests.thousandsOfRelativeLinksRewriteWithoutQuadraticGrowth"
 WATCHER = "DispatchSourceFileWatcherTests"
 PASTE_ACCOUNTING = "MarkdownPasteResidualRegressionTests.largePrefixWithManyNodesUsesIncrementalOutputAccounting"
+ISOLATED = (RENDER, SCALING, EXPORT, BLOCK, REPLACEMENT, RELATIVE_LINKS, WATCHER, PASTE_ACCOUNTING)
 
 
 def default_command():
     command = ["swift", "test"]
-    for test in (RENDER, SCALING, EXPORT, BLOCK, REPLACEMENT, WATCHER, PASTE_ACCOUNTING):
+    for test in ISOLATED:
         command.extend(["--skip", test])
     return command
 
@@ -92,7 +94,7 @@ def validate_lanes(workflow):
 
     gates = [(default_index, default)]
     isolated = {}
-    for test in (RENDER, SCALING, EXPORT, BLOCK, REPLACEMENT, WATCHER, PASTE_ACCOUNTING):
+    for test in ISOLATED:
         isolated[test] = unique_step(
             lambda step: ["swift", "test", "--filter", test] in step.commands,
             f"isolated {test}",
@@ -108,7 +110,7 @@ def validate_lanes(workflow):
         raise AssertionError("Heartbeats must run sequentially with failure propagation")
     if isolated[SCALING][1].commands != [["swift", "test", "--filter", SCALING]]:
         raise AssertionError("Inline scaling must run its exact isolated filter")
-    for test in (WATCHER, PASTE_ACCOUNTING):
+    for test in (RELATIVE_LINKS, WATCHER, PASTE_ACCOUNTING):
         if isolated[test][1].commands != [["swift", "test", "--filter", test]]:
             raise AssertionError(f"{test} must run its exact isolated filter")
     if isolated[BLOCK][0] != isolated[REPLACEMENT][0] or isolated[BLOCK][1].commands != [
@@ -164,7 +166,7 @@ def validate_local_lanes(script):
                 raise AssertionError("Unexpected local script control layout")
     expected = [default_command()] + [
         ["swift", "test", "--filter", test]
-        for test in (SCALING, BLOCK, REPLACEMENT, RENDER, EXPORT, WATCHER, PASTE_ACCOUNTING)
+        for test in (SCALING, BLOCK, REPLACEMENT, RELATIVE_LINKS, RENDER, EXPORT, WATCHER, PASTE_ACCOUNTING)
     ]
     if [tokens for _, tokens in commands] != expected:
         raise AssertionError("Local exclusions must have exact executable isolated gates")
@@ -208,7 +210,7 @@ class TestLaneTests(unittest.TestCase):
             validate_local_lanes(self.local.replace(command, "", 1))
 
     def test_single_command_gate_or_exclusion_cannot_be_omitted(self):
-        for test in (WATCHER, PASTE_ACCOUNTING):
+        for test in (RELATIVE_LINKS, WATCHER, PASTE_ACCOUNTING):
             with self.subTest(test=test):
                 self.reject(self.workflow.replace(f" --skip '{test}'", "", 1))
                 self.reject(self.workflow.replace(f"        run: swift test --filter '{test}'\n", "", 1))
