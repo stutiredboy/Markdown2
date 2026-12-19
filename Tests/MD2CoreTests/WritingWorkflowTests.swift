@@ -147,6 +147,6 @@ struct WritingWorkflowTests {
         model.clear()
         #expect(model.popClosed() == nil)
         let reopen = ModeKeyboardShortcut(key: "t", modifiers: [.command, .shift])
-        #expect(ModeShortcutValidator.validate(reopen, for: .write, in: .default) == .appCommand(commandName: "Reopen Closed File"))
+        #expect(ModeShortcutValidator.validate(reopen, for: .write, in: .default) == .appCommand(.reopenClosed))
     }
 }

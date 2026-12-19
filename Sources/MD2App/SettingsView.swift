@@ -6,75 +6,116 @@ struct SettingsView: View {
     @ObservedObject var settings: AppSettings
     /// Invoked when the user confirms restarting to apply a language change.
     var onRequestRelaunch: () -> Void = {}
-    @State private var recordingShortcutMode: EditorMode?
-    @State private var shortcutValidation: ShortcutValidationNotice?
+    @State private var selectedTab: L10nKey = .general
+    @State private var recorder = ModeShortcutRecorder.idle
     @State private var confirmsHistoryDeletion = false
     @State private var deletingHistory = false
     @State private var historyDeletionFailed = false
 
     var body: some View {
+        // A title on TabView itself is overridden by the selected tab's name.
+        TabView(selection: $selectedTab) {
+            Tab(settings.text(.general), systemImage: "gearshape", value: .general) {
+                generalSettings
+                    .frame(height: 510)
+                    .navigationTitle(settings.text(.settingsTitle))
+            }
+            Tab(settings.text(.writingAndReading), systemImage: "square.and.pencil", value: .writingAndReading) {
+                writingSettings
+                    .frame(height: 490)
+                    .navigationTitle(settings.text(.settingsTitle))
+            }
+            Tab(settings.text(.markdownAndAcademic), systemImage: "graduationcap", value: .markdownAndAcademic) {
+                markdownSettings
+                    .frame(height: 392)
+                    .navigationTitle(settings.text(.settingsTitle))
+            }
+            Tab(settings.text(.exportSettings), systemImage: "printer", value: .exportSettings) {
+                Form { ExportSettingsSection(settings: settings) }
+                    .frame(height: 440)
+                    .navigationTitle(settings.text(.settingsTitle))
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 552)
+        .onChange(of: selectedTab) { recorder = .idle }
+        // The standard menu bar is built once at launch from the active
+        // localization, so a language change needs a restart to re-localize it.
+        .onChange(of: settings.language) { _, _ in
+            presentLanguageRestartPrompt()
+        }
+    }
+
+    private var generalSettings: some View {
         Form {
-            Section(settings.text(.general)) {
+            Section {
                 Picker(settings.text(.language), selection: $settings.language) {
                     Text(settings.text(.followSystem)).tag(AppLanguage.system)
                     Text(settings.text(.english)).tag(AppLanguage.english)
                     Text(settings.text(.chineseSimplified)).tag(AppLanguage.zhHans)
                 }
                 .pickerStyle(.menu)
+                modePicker(.defaultOpenMode, selection: $settings.defaultMode)
+                modePicker(.newDocumentMode, selection: $settings.newDocumentMode)
+            }
 
-                Picker(settings.text(.defaultOpenMode), selection: $settings.defaultMode) {
-                    Text(settings.text(.write)).tag(EditorMode.write)
-                    Text(settings.text(.sideBySide)).tag(EditorMode.split)
-                    Text(settings.text(.read)).tag(EditorMode.read)
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle(settings.text(.preferTabsForDocuments), isOn: $settings.preferTabsForDocuments)
+                    Toggle(settings.text(.openBlankOnLaunch), isOn: $settings.opensBlankDocumentOnLaunch)
+                    Toggle(settings.text(.restoreWindowsOnLaunch), isOn: $settings.restoresWindowsOnLaunch)
+                    Toggle(settings.text(.showOutlineByDefault), isOn: $settings.showsOutlineByDefault)
                 }
-                .pickerStyle(.segmented)
+                .toggleStyle(.checkbox)
+            }
 
-                Picker(settings.text(.newDocumentMode), selection: $settings.newDocumentMode) {
-                    Text(settings.text(.write)).tag(EditorMode.write)
-                    Text(settings.text(.sideBySide)).tag(EditorMode.split)
-                    Text(settings.text(.read)).tag(EditorMode.read)
-                }
-                .pickerStyle(.segmented)
-
-                modeShortcutSettings
-
-                Toggle(settings.text(.showOutlineByDefault), isOn: $settings.showsOutlineByDefault)
-
-                Toggle(settings.text(.preferTabsForDocuments), isOn: $settings.preferTabsForDocuments)
-                Toggle(settings.text(.openBlankOnLaunch), isOn: $settings.opensBlankDocumentOnLaunch)
-                Toggle(settings.text(.restoreWindowsOnLaunch), isOn: $settings.restoresWindowsOnLaunch)
-
-                Toggle(settings.text(.historyEnabledSetting), isOn: $settings.keepsLocalHistory)
-                Text(settings.text(.historySettingDetail))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Button(settings.text(.historyClear)) { confirmsHistoryDeletion = true }
-                    .disabled(deletingHistory)
-                    .alert(settings.text(.historyClearConfirm), isPresented: $confirmsHistoryDeletion) {
-                        Button(settings.text(.historyClearAction), role: .destructive) { deleteHistory() }
-                        Button(settings.text(.cancel), role: .cancel) {}
+            Section {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Toggle(settings.text(.historyEnabledSetting), isOn: $settings.keepsLocalHistory)
+                            .toggleStyle(.checkbox)
+                        Spacer()
+                        Button(settings.text(.historyClear)) { confirmsHistoryDeletion = true }
+                            .disabled(deletingHistory)
+                            .alert(settings.text(.historyClearConfirm), isPresented: $confirmsHistoryDeletion) {
+                                Button(settings.text(.historyClearAction), role: .destructive) { deleteHistory() }
+                                Button(settings.text(.cancel), role: .cancel) {}
+                            }
                     }
-                if historyDeletionFailed {
-                    Text(settings.text(.historyClearFailed)).foregroundStyle(.red)
+                    Text(settings.text(.historySettingDetail))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if historyDeletionFailed {
+                        Text(settings.text(.historyClearFailed)).foregroundStyle(.red)
+                    }
                 }
+            }
 
-                lineNumberSettings
-
+            Section {
                 Picker(settings.text(.imageFileHandling), selection: $settings.imageFileHandling) {
                     Text(settings.text(.imageFileCopy)).tag(ImageFileHandling.copy)
                     Text(settings.text(.imageFileLink)).tag(ImageFileHandling.link)
                 }
                 .pickerStyle(.menu)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    TextField(settings.text(.attachmentFolder), text: $settings.attachmentFolder)
-                        .textFieldStyle(.roundedBorder)
-                    Text(settings.text(.attachmentFolderHelp))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                TextField(settings.text(.attachmentFolder), text: $settings.attachmentFolder)
+                    .textFieldStyle(.roundedBorder)
+            } footer: {
+                Text(settings.text(.attachmentFolderHelp))
             }
+        }
+    }
 
+    private func modePicker(_ label: L10nKey, selection: Binding<EditorMode>) -> some View {
+        Picker(settings.text(label), selection: selection) {
+            ForEach(EditorMode.allCases) { mode in
+                Text(settings.modeLabel(mode)).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+    }
+
+    private var writingSettings: some View {
+        Form {
             Section(settings.text(.typography)) {
                 Picker(settings.text(.editorFont), selection: $settings.typography.editorFont) {
                     ForEach(DocumentFont.allCases) { font in Text(settings.text(font.label)).tag(font) }
@@ -98,39 +139,79 @@ struct SettingsView: View {
                 }
             }
 
-            Section(settings.text(.markdownSyntax)) {
+            Section {
+                LabeledContent(settings.text(.lineNumbers)) {
+                    HStack(spacing: 16) {
+                        Toggle(settings.text(.lineNumbersInEditor), isOn: $settings.showsLineNumbersInEditor)
+                        Toggle(settings.text(.lineNumbersInPreview), isOn: $settings.showsLineNumbersInPreview)
+                    }
+                    .toggleStyle(.checkbox)
+                }
+            }
+
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(settings.text(.modeShortcuts)).fontWeight(.medium)
+                        Spacer()
+                        Button(settings.text(.resetModeShortcuts)) {
+                            recorder = .idle
+                            settings.resetModeShortcutsToDefaults()
+                        }
+                    }
+                    ForEach([EditorMode.write, .read, .split]) { mode in
+                        ModeShortcutRecorderRow(settings: settings, mode: mode, recorder: $recorder)
+                    }
+                    Text(recorder.message(settings: settings))
+                        .font(.caption)
+                        .foregroundStyle(recorder.isError ? Color.red : Color.secondary)
+                }
+            }
+        }
+        // Assistive actions can change these controls without a mouse or focus event.
+        .onChange(of: settings.typography) { recorder.cancel() }
+        .onChange(of: settings.showsLineNumbersInEditor) { recorder.cancel() }
+        .onChange(of: settings.showsLineNumbersInPreview) { recorder.cancel() }
+        .task(id: recorder) {
+            guard recorder != .idle else { return }
+            let element: NSResponder = NSApp.keyWindow ?? NSApplication.shared
+            NSAccessibility.post(element: element, notification: .announcementRequested, userInfo: [
+                .announcement: recorder.message(settings: settings),
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue
+            ])
+            switch recorder {
+            case .cancelled, .saved:
+                try? await Task.sleep(for: .seconds(3))
+                if !Task.isCancelled { recorder = .idle }
+            default: break
+            }
+        }
+    }
+
+    private var markdownSettings: some View {
+        Form {
+            Section {
                 Toggle(settings.text(.enablesHighlight), isOn: $settings.enablesHighlight)
                 Toggle(settings.text(.enablesSuperscript), isOn: $settings.enablesSuperscript)
                 Toggle(settings.text(.enablesSubscript), isOn: $settings.enablesSubscript)
+            } header: {
+                Text(settings.text(.markdownSyntax))
+            } footer: {
                 Text(settings.text(.subscriptHelp))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
-            Section(settings.text(.academic)) {
+            Section {
                 Picker(settings.text(.citationStyleLabel), selection: $settings.citationStyle) {
                     Text(settings.text(.citationAuthorYear)).tag(CitationStyle.authorYear)
                     Text(settings.text(.citationNumeric)).tag(CitationStyle.numeric)
                 }
                 .pickerStyle(.segmented)
-
                 Toggle(settings.text(.numberAllEquations), isOn: $settings.numberAllEquations)
-
+            } header: {
+                Text(settings.text(.academic))
+            } footer: {
                 Text(settings.text(.academicHelp))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
-
-            ExportSettingsSection(settings: settings)
-        }
-        .formStyle(.grouped)
-        .padding(22)
-        .frame(width: 480)
-        .navigationTitle(settings.text(.settingsTitle))
-        // The standard menu bar is built once at launch from the active
-        // localization, so a language change needs a restart to re-localize it.
-        .onChange(of: settings.language) { _, _ in
-            presentLanguageRestartPrompt()
         }
     }
 
@@ -141,44 +222,6 @@ struct SettingsView: View {
             defer { deletingHistory = false }
             do { try await DocumentHistoryRepository.applicationRepository.removeAll() }
             catch { historyDeletionFailed = true }
-        }
-    }
-
-    /// The two line-number scopes. They are independent on purpose: enabling one
-    /// leaves the other alone, and both can be on — Side by Side then shows each
-    /// pane per its own preference.
-    private var lineNumberSettings: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(settings.text(.lineNumbers))
-            Toggle(settings.text(.lineNumbersInEditor), isOn: $settings.showsLineNumbersInEditor)
-            Toggle(settings.text(.lineNumbersInPreview), isOn: $settings.showsLineNumbersInPreview)
-        }
-    }
-
-    private var modeShortcutSettings: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(settings.text(.modeShortcuts))
-                Spacer()
-                Button(settings.text(.resetModeShortcuts)) {
-                    settings.resetModeShortcutsToDefaults()
-                    recordingShortcutMode = nil
-                    shortcutValidation = nil
-                }
-            }
-
-            ForEach([EditorMode.write, .read, .split]) { mode in
-                ModeShortcutRecorderRow(
-                    settings: settings,
-                    mode: mode,
-                    recordingShortcutMode: $recordingShortcutMode,
-                    shortcutValidation: $shortcutValidation
-                )
-            }
-
-            Text(settings.text(.clickToRecordShortcut))
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -197,106 +240,189 @@ struct SettingsView: View {
     }
 }
 
-private struct ShortcutValidationNotice: Equatable {
-    var mode: EditorMode
-    var message: String
+enum ModeShortcutRecorder: Equatable {
+    case idle
+    case recording(EditorMode)
+    case cancelled
+    case saved(EditorMode)
+    case invalid(ModeShortcutValidationError)
+
+    mutating func toggle(_ mode: EditorMode) {
+        self = self == .recording(mode) ? .cancelled : .recording(mode)
+    }
+
+    mutating func cancel() {
+        if case .recording = self { self = .cancelled }
+    }
+
+    var isError: Bool {
+        if case .invalid = self { return true }
+        return false
+    }
+
+    @MainActor
+    func message(settings: AppSettings) -> String {
+        switch self {
+        case .idle: settings.text(.clickToRecordShortcut)
+        case .recording: settings.text(.recordingShortcutHelp)
+        case .cancelled: settings.text(.shortcutRecordingCancelled)
+        case let .saved(mode):
+            String(format: settings.text(.shortcutRecorded), settings.modeLabel(mode),
+                   settings.modeShortcuts[mode].symbolDisplayString)
+        case let .invalid(error): settings.modeShortcutValidationMessage(error)
+        }
+    }
 }
 
 private struct ModeShortcutRecorderRow: View {
     @ObservedObject var settings: AppSettings
     var mode: EditorMode
-    @Binding var recordingShortcutMode: EditorMode?
-    @Binding var shortcutValidation: ShortcutValidationNotice?
+    @Binding var recorder: ModeShortcutRecorder
+
+    private var isRecording: Bool { recorder == .recording(mode) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(settings.modeLabel(mode))
-                Spacer()
-                Button {
-                    recordingShortcutMode = mode
-                    shortcutValidation = nil
-                } label: {
-                    Text(isRecording ? settings.text(.recordingShortcut) : settings.modeShortcuts[mode].displayString)
-                        .frame(minWidth: 150)
+        HStack {
+            Text(settings.modeLabel(mode))
+            Spacer()
+            Button {
+                recorder.toggle(mode)
+            } label: {
+                HStack {
+                    if isRecording { Image(systemName: "keyboard") }
+                    Text(isRecording ? settings.text(.recordingShortcut) : settings.modeShortcuts[mode].symbolDisplayString)
                 }
-                .help(settings.text(.clickToRecordShortcut))
-                .background(
-                    ShortcutCaptureView(isActive: isRecording) { shortcut in
-                        if let error = settings.updateModeShortcut(shortcut, for: mode) {
-                            shortcutValidation = ShortcutValidationNotice(
-                                mode: mode,
-                                message: settings.modeShortcutValidationMessage(error)
-                            )
-                        } else {
-                            shortcutValidation = nil
-                        }
-                        recordingShortcutMode = nil
-                    }
-                    .frame(width: 0, height: 0)
-                )
+                .frame(minWidth: 150)
             }
-
-            if shortcutValidation?.mode == mode, let message = shortcutValidation?.message {
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.red)
+            .buttonStyle(.bordered)
+            .overlay {
+                if isRecording {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(Color.accentColor, lineWidth: 2)
+                        .allowsHitTesting(false)
+                }
+            }
+            .accessibilityLabel(String(format: settings.text(.modeShortcutLabel), settings.modeLabel(mode)))
+            .accessibilityValue(isRecording ? settings.text(.recordingShortcut) : settings.modeShortcuts[mode].displayString)
+            .help(settings.text(isRecording ? .recordingShortcutHelp : .clickToRecordShortcut))
+            .background {
+                ShortcutCaptureView(isActive: isRecording) { shortcut in
+                    guard isRecording else { return }
+                    if let error = settings.updateModeShortcut(shortcut, for: mode) {
+                        recorder = .invalid(error)
+                    } else {
+                        recorder = .saved(mode)
+                    }
+                } onCancel: {
+                    // Resigning the old row must not cancel a newly selected row.
+                    if isRecording { recorder = .cancelled }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
         }
-    }
-
-    private var isRecording: Bool {
-        recordingShortcutMode == mode
     }
 }
 
 private struct ShortcutCaptureView: NSViewRepresentable {
     var isActive: Bool
     var onShortcut: (ModeKeyboardShortcut) -> Void
+    var onCancel: () -> Void
 
     func makeNSView(context: Context) -> ShortcutCaptureNSView {
-        let view = ShortcutCaptureNSView()
-        view.onShortcut = onShortcut
-        return view
+        ShortcutCaptureNSView()
     }
 
     func updateNSView(_ nsView: ShortcutCaptureNSView, context: Context) {
-        nsView.isActive = isActive
         nsView.onShortcut = onShortcut
-        guard isActive else { return }
-        DispatchQueue.main.async {
-            nsView.window?.makeFirstResponder(nsView)
-        }
+        nsView.onCancel = onCancel
+        nsView.setActive(isActive)
+    }
+
+    static func dismantleNSView(_ nsView: ShortcutCaptureNSView, coordinator: ()) {
+        nsView.setActive(false)
     }
 }
 
-private final class ShortcutCaptureNSView: NSView {
+final class ShortcutCaptureNSView: NSView {
     var onShortcut: ((ModeKeyboardShortcut) -> Void)?
-    var isActive = false
+    var onCancel: (() -> Void)?
+    private(set) var isActive = false
+    private var clickMonitor: Any?
 
-    override var acceptsFirstResponder: Bool {
-        true
+    override var acceptsFirstResponder: Bool { isActive }
+
+    func setActive(_ active: Bool) {
+        guard active != isActive else { return }
+        if !active {
+            stopCapture()
+            return
+        }
+
+        guard let window else { return }
+        isActive = true
+        guard window.makeFirstResponder(self) else {
+            cancel()
+            return
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(windowResignedKey),
+                                               name: NSWindow.didResignKeyNotification, object: window)
+        // macOS switches and buttons can be clicked without taking keyboard focus.
+        // The capture view fills its button so a second click reaches toggle(_:) intact.
+        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
+            [weak self] event in
+            if let self, event.window === self.window,
+               !self.bounds.contains(self.convert(event.locationInWindow, from: nil)) {
+                self.cancel()
+            }
+            return event
+        }
+    }
+
+    private func stopCapture(releaseFocus: Bool = true) {
+        isActive = false
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+        if let clickMonitor {
+            NSEvent.removeMonitor(clickMonitor)
+            self.clickMonitor = nil
+        }
+        if releaseFocus, let window, window.firstResponder === self {
+            window.makeFirstResponder(nil)
+        }
+    }
+
+    private func cancel(releaseFocus: Bool = true) {
+        guard isActive else { return }
+        stopCapture(releaseFocus: releaseFocus)
+        onCancel?()
+    }
+
+    @objc private func windowResignedKey() {
+        cancel()
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned { cancel(releaseFocus: false) }
+        return resigned
     }
 
     override func keyDown(with event: NSEvent) {
-        guard isActive else {
-            super.keyDown(with: event)
-            return
-        }
-        guard let shortcut = ModeKeyboardShortcut(event: event) else {
-            super.keyDown(with: event)
-            return
-        }
-        onShortcut?(shortcut)
+        if !capture(event) { super.keyDown(with: event) }
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard isActive else {
-            return false
+        capture(event)
+    }
+
+    private func capture(_ event: NSEvent) -> Bool {
+        guard isActive, window?.firstResponder === self, event.type == .keyDown else { return false }
+        if event.keyCode == 53, ModeShortcutModifiers(event.modifierFlags).isEmpty {
+            cancel()
+            return true
         }
-        guard let shortcut = ModeKeyboardShortcut(event: event) else {
-            return false
-        }
+        guard let shortcut = ModeKeyboardShortcut(event: event) else { return false }
+        stopCapture()
         onShortcut?(shortcut)
         return true
     }
@@ -319,7 +445,7 @@ private struct ExportSettingsSection: View {
     private enum Side { case top, left, bottom, right }
 
     var body: some View {
-        Section(settings.text(.exportSettings)) {
+        Section {
             Picker(settings.text(.pageSizeLabel), selection: $settings.exportProfile.pageSize) {
                 Text("A4").tag(PageSize.a4)
                 Text("Letter").tag(PageSize.letter)
@@ -345,9 +471,10 @@ private struct ExportSettingsSection: View {
             if case .custom = settings.exportProfile.margins {
                 customMarginFields
             }
+        }
 
+        Section {
             Toggle(settings.text(.pageNumbers), isOn: $settings.exportProfile.showsPageNumbers)
-
             if settings.exportProfile.showsPageNumbers {
                 Picker(settings.text(.pageNumberPosition), selection: $settings.exportProfile.pageNumberAlignment) {
                     Text(settings.text(.zoneLeft)).tag(PageZone.left)
@@ -356,23 +483,15 @@ private struct ExportSettingsSection: View {
                 }
                 .pickerStyle(.segmented)
             }
+        }
 
-            runningTextRow(
-                settings.text(.pageHeader),
-                left: $settings.exportProfile.header.left,
-                center: $settings.exportProfile.header.center,
-                right: $settings.exportProfile.header.right
-            )
-            runningTextRow(
-                settings.text(.pageFooter),
-                left: $settings.exportProfile.footer.left,
-                center: $settings.exportProfile.footer.center,
-                right: $settings.exportProfile.footer.right
-            )
-
+        Section {
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+                runningTextRow(.pageHeader, text: $settings.exportProfile.header)
+                runningTextRow(.pageFooter, text: $settings.exportProfile.footer)
+            }
+        } footer: {
             Text(settings.text(.runningTextTokensHelp))
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -415,11 +534,19 @@ private struct ExportSettingsSection: View {
     }
 
     private func marginField(_ label: String, side: Side) -> some View {
-        HStack {
-            Text(label)
-            TextField("", value: marginBinding(side), format: .number)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 64)
+        Group {
+            Text(label).accessibilityHidden(true)
+            HStack(spacing: 6) {
+                TextField(value: marginBinding(side), format: .number) { EmptyView() }
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 64)
+                    .accessibilityLabel(String(format: settings.text(.marginFieldLabel), label))
+                Text("pt")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
         }
     }
 
@@ -451,19 +578,18 @@ private struct ExportSettingsSection: View {
         )
     }
 
-    private func runningTextRow(
-        _ label: String,
-        left: Binding<String>,
-        center: Binding<String>,
-        right: Binding<String>
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label).font(.subheadline)
-            HStack(spacing: 6) {
-                TextField(settings.text(.zoneLeft), text: left).textFieldStyle(.roundedBorder)
-                TextField(settings.text(.zoneCenter), text: center).textFieldStyle(.roundedBorder)
-                TextField(settings.text(.zoneRight), text: right).textFieldStyle(.roundedBorder)
-            }
+    private func runningTextRow(_ label: L10nKey, text: Binding<RunningText>) -> some View {
+        GridRow {
+            Text(settings.text(label))
+            runningTextField(label, zone: .zoneLeft, text: text.left)
+            runningTextField(label, zone: .zoneCenter, text: text.center)
+            runningTextField(label, zone: .zoneRight, text: text.right)
         }
+        .textFieldStyle(.roundedBorder)
+        .labelsHidden()
+    }
+
+    private func runningTextField(_ label: L10nKey, zone: L10nKey, text: Binding<String>) -> some View {
+        TextField("\(settings.text(label)) \(settings.text(zone))", text: text, prompt: Text(settings.text(zone)))
     }
 }

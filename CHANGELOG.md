@@ -27,6 +27,8 @@
 
 ### Changed
 
+- Settings now groups preferences into General, Writing & Reading, Markdown & Academic, and Export & Print tabs. Custom page margins show their units in points and include the direction and unit in each field’s accessibility label.
+
 - Markdown2 now requires macOS 26 or later on Apple silicon. This release drops support for macOS 15.
 
 - Apply source styling by looking up only the spans that intersect each updated range. Editor preferences such as Focus Mode no longer trigger a Markdown render across all open documents.
@@ -44,6 +46,8 @@
 - Browse files in a collapsible Files and Outline sidebar. Click a file or use Up and Down in the tree to skim in one native preview tab. Choose **Keep Document Open ↵**, press Return, double-click, or edit the file to keep it open as a regular tab. Return to the tree with Shift+Cmd+B. Folder indexing now refreshes on filesystem changes or on request.
 
 ### Fixed
+
+- Cancel shortcut recording with Esc or a second click. Recording also stops when you move to another control, tab, or window. Shortcut conflicts now name the command in the selected language.
 
 - Keep Find matches readable in the source editor in light and dark appearances, including in Focus Mode. Closing Find restores the original syntax colors.
 

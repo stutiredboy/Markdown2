@@ -546,9 +546,69 @@ final class MenuLanguageGUITests: XCTestCase {
         let pid = try launch(values: ["MD2.ModeShortcuts": try JSONEncoder().encode(custom)])
         try waitForModeShortcuts(["7", "8", "9"], pid: pid)
 
-        try pressResetShortcuts(pid: pid)
+        let window = try settingsWindow(pid: pid)
+        try pressButton(L10n.text(.writingAndReading, language: .english), in: window)
+        try pressSettingsButton(L10n.text(.resetModeShortcuts, language: .english), pid: pid)
 
         try waitForModeShortcuts(["1", "2", "3"], pid: pid)
+    }
+
+    func testSettingsTabsCancelRecordingAndLabelCustomMarginsInChinese() throws {
+        let profile = ExportProfile(margins: .custom(top: 12, left: 18, bottom: 24, right: 30),
+                                    showsPageNumbers: true)
+        let pid = try launch(values: [
+            "MD2.Language": "zhHans", "AppleLanguages": ["zh-Hans"],
+            "MD2.ExportProfile": try JSONEncoder().encode(profile)
+        ])
+        let window = try settingsWindow(pid: pid)
+        func text(_ key: L10nKey) -> String { L10n.text(key, language: .zhHans) }
+        func show(_ tab: L10nKey, expecting label: L10nKey) throws {
+            try pressButton(text(tab), in: window)
+            try waitForWindow(pid: pid, description: text(tab)) {
+                Self.title(of: $0) == text(.settingsTitle) && Self.showsStaticText(text(label), in: $0)
+            }
+        }
+        let editShortcut = String(format: text(.modeShortcutLabel), text(.write))
+        func waitForShortcut(_ value: String) throws {
+            try waitForWindow(pid: pid, description: "\(editShortcut) = \(value)") { window in
+                Self.firstElement(in: window) {
+                    Self.role(of: $0) == "AXButton" && Self.stringValue(kAXDescriptionAttribute, of: $0) == editShortcut
+                        && Self.stringValue(kAXValueAttribute, of: $0) == value
+                } != nil
+            }
+        }
+
+        try show(.writingAndReading, expecting: .modeShortcuts)
+        let original = ModeShortcutConfiguration.default[.write].displayString
+        try waitForShortcut(original)
+        try pressSettingsButton(editShortcut, pid: pid)
+        try waitForShortcut(text(.recordingShortcut))
+        try pressSettingsButton(editShortcut, pid: pid)
+        try waitForShortcut(original)
+        try pressSettingsButton(editShortcut, pid: pid)
+        try waitForShortcut(text(.recordingShortcut))
+        for down in [true, false] {
+            let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Escape), keyDown: down))
+            event.flags = []
+            event.postToPid(pid)
+        }
+        try waitForShortcut(original)
+        XCTAssertTrue(Self.showsStaticText(text(.shortcutRecordingCancelled), in: window))
+        XCTAssertFalse(Self.showsStaticText(text(.shortcutMalformed), in: window))
+        try pressSettingsButton(editShortcut, pid: pid)
+        try waitForShortcut(text(.recordingShortcut))
+        try show(.markdownAndAcademic, expecting: .numberAllEquations)
+        try show(.writingAndReading, expecting: .modeShortcuts)
+        try waitForShortcut(original)
+
+        try show(.exportSettings, expecting: .pageNumberPosition)
+        for side in [L10nKey.marginTop, .marginLeft, .marginBottom, .marginRight] {
+            let label = String(format: text(.marginFieldLabel), text(side))
+            XCTAssertNotNil(Self.firstElement(in: window) {
+                Self.role(of: $0) == "AXTextField" && Self.stringValue(kAXDescriptionAttribute, of: $0) == label
+            }, label)
+        }
+        try show(.general, expecting: .attachmentFolder)
     }
 
     private func waitForModeShortcuts(
@@ -574,18 +634,19 @@ final class MenuLanguageGUITests: XCTestCase {
         XCTAssertEqual(shown, expected, "the Mode menu is not showing the configured shortcuts", file: file, line: line)
     }
 
-    private func pressResetShortcuts(pid: pid_t) throws {
-        let title = L10n.text(.resetModeShortcuts, language: .english)
-        let window = try settingsWindow(pid: pid)
-        let button = try XCTUnwrap(
+    private func pressSettingsButton(_ title: String, pid: pid_t) throws {
+        func findButton(in window: AXUIElement) -> AXUIElement? {
             Self.firstElement(in: window) { element in
                 Self.role(of: element) == "AXButton"
                     && [Self.title(of: element), Self.stringValue(kAXDescriptionAttribute, of: element)].contains(title)
-            },
-            "Settings has no \(title) button"
-        )
+            }
+        }
+        let window = try waitForWindow(pid: pid, description: "the \(title) button in Settings") {
+            Self.isSettingsWindow($0) && findButton(in: $0) != nil
+        }
+        let button = try XCTUnwrap(findButton(in: window))
         AXUIElementSetMessagingTimeout(button, 2)
-        AXUIElementPerformAction(button, kAXPressAction as CFString)
+        XCTAssertEqual(AXUIElementPerformAction(button, kAXPressAction as CFString), .success)
     }
 
     // MARK: - Launching

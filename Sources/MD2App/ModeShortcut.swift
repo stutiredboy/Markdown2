@@ -195,8 +195,8 @@ struct ModeShortcutConfiguration: Codable, Equatable {
 enum ModeShortcutValidationError: Equatable {
     case malformed
     case duplicate(existingMode: EditorMode)
-    case appCommand(commandName: String)
-    case systemReserved(reason: String)
+    case appCommand(L10nKey)
+    case systemReserved(L10nKey)
 }
 
 enum ModeShortcutValidator {
@@ -232,12 +232,13 @@ enum ModeShortcutValidator {
             }
         }
 
-        if let commandName = appCommandConflicts[shortcut] ?? MarkdownFormatCommand.items.first(where: { $0.shortcut == shortcut })?.conflictName {
-            return .appCommand(commandName: commandName)
+        if let title = appCommandConflicts[shortcut]
+            ?? MarkdownFormatCommand.items.first(where: { $0.shortcut == shortcut })?.title {
+            return .appCommand(title)
         }
 
         if let reason = systemReservedReason(for: shortcut) {
-            return .systemReserved(reason: reason)
+            return .systemReserved(reason)
         }
 
         return nil
@@ -249,71 +250,47 @@ enum ModeShortcutValidator {
         }
     }
 
-    private static let appCommandConflicts: [ModeKeyboardShortcut: String] = [
-        ModeKeyboardShortcut(key: "+", modifiers: [.command]): "Zoom In",
-        ModeKeyboardShortcut(key: "=", modifiers: [.command]): "Zoom In",
-        ModeKeyboardShortcut(key: "=", modifiers: [.command, .shift]): "Zoom In",
-        ModeKeyboardShortcut(key: "+", modifiers: [.command, .shift]): "Zoom In",
-        ModeKeyboardShortcut(key: "-", modifiers: [.command]): "Zoom Out",
-        ModeKeyboardShortcut(key: "0", modifiers: [.command, .option]): "Actual Size",
-        .command("n"): "New",
-        .command("o"): "Open",
-        ModeKeyboardShortcut(key: "o", modifiers: [.command, .shift]): "Open Folder",
-        ModeKeyboardShortcut(key: "p", modifiers: [.command, .shift]): "Quick Open",
-        ModeKeyboardShortcut(key: "t", modifiers: [.command, .shift]): "Reopen Closed File",
-        .command("s"): "Save",
-        .command("w"): "Close",
-        .command("p"): "Print",
-        .command("f"): "Find",
-        ModeKeyboardShortcut(key: "f", modifiers: [.command, .option]): "Find and Replace",
-        .command("g"): "Find Next",
-        ModeKeyboardShortcut(key: "g", modifiers: [.command, .shift]): "Find Previous",
-        .command(","): "Settings",
-        .command("a"): "Select All",
-        .command("c"): "Copy",
-        .command("v"): "Paste",
-        MarkdownPasteCommand.plainShortcut: "Paste as Plain Text",
-        .command("x"): "Cut",
-        .command("z"): "Undo",
-        ModeKeyboardShortcut(key: "z", modifiers: [.command, .shift]): "Redo"
+    private static let appCommandConflicts: [ModeKeyboardShortcut: L10nKey] = [
+        .command("+"): .zoomIn,
+        .command("="): .zoomIn,
+        .init(key: "=", modifiers: [.command, .shift]): .zoomIn,
+        .init(key: "+", modifiers: [.command, .shift]): .zoomIn,
+        .command("-"): .zoomOut,
+        .init(key: "0", modifiers: [.command, .option]): .resetZoom,
+        .command("n"): .new,
+        .command("o"): .open,
+        .init(key: "o", modifiers: [.command, .shift]): .openFolder,
+        .init(key: "p", modifiers: [.command, .shift]): .folderQuickOpen,
+        .init(key: "t", modifiers: [.command, .shift]): .reopenClosed,
+        .command("s"): .save,
+        .command("w"): .close,
+        .command("p"): .print,
+        .command("f"): .find,
+        .init(key: "f", modifiers: [.command, .option]): .findReplace,
+        .command("g"): .findNext,
+        .init(key: "g", modifiers: [.command, .shift]): .findPrevious,
+        .command(","): .preferences,
+        .command("a"): .selectAll,
+        .command("c"): .copy,
+        .command("v"): .paste,
+        MarkdownPasteCommand.plainShortcut: .pasteAsPlainText,
+        .command("x"): .cut,
+        .command("z"): .undo,
+        .init(key: "z", modifiers: [.command, .shift]): .redo
     ]
 
-    private static func systemReservedReason(for shortcut: ModeKeyboardShortcut) -> String? {
-        let command = shortcut.modifiers == [.command]
-        let commandShift = shortcut.modifiers == [.command, .shift]
-        let commandOption = shortcut.modifiers == [.command, .option]
-        let controlOnly = shortcut.modifiers == [.control]
-
-        if shortcut.key == "escape", shortcut.modifiers.isEmpty {
-            return "Escape"
+    private static func systemReservedReason(for shortcut: ModeKeyboardShortcut) -> L10nKey? {
+        switch (shortcut.modifiers, shortcut.key) {
+        case (.command, "space"): .systemSpotlight
+        case (.command, "tab"): .systemAppSwitcher
+        case (.command, "`"): .systemWindowCycle
+        case (.command, "h"): .systemHide
+        case (.command, "m"): .systemMinimize
+        case (.command, "q"): .systemQuit
+        case ([.command, .option], "escape"): .systemForceQuit
+        case ([.command, .shift], let key) where ["3", "4", "5"].contains(key): .systemScreenshot
+        case (.control, "1"..."9"): .systemSpaces
+        default: nil
         }
-        if command, shortcut.key == "space" {
-            return "Spotlight"
-        }
-        if command, shortcut.key == "tab" {
-            return "App Switcher"
-        }
-        if command, shortcut.key == "`" {
-            return "Window Cycle"
-        }
-        if command, shortcut.key == "h" {
-            return "Hide Application"
-        }
-        if command, shortcut.key == "m" {
-            return "Minimize Window"
-        }
-        if command, shortcut.key == "q" {
-            return "Quit Application"
-        }
-        if commandOption, shortcut.key == "escape" {
-            return "Force Quit"
-        }
-        if commandShift, ["3", "4", "5"].contains(shortcut.key) {
-            return "Screenshot"
-        }
-        if controlOnly, shortcut.key.count == 1, ("1"..."9").contains(shortcut.key) {
-            return "Spaces"
-        }
-        return nil
     }
 }
