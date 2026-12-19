@@ -21,7 +21,8 @@ final class NarrowPreviewGUITests: XCTestCase {
         for document in documents {
             let host = InteractionTestWindow()
             defer { host.close() }
-            let web = try mountPreview(document.text, target: document.selector, in: host)
+            let (web, selection) = try mountPreview(document.text, target: document.selector,
+                                                    expectedSelection: document.text, in: host)
             let geometry = try XCTUnwrap(try host.js("""
                 (() => {
                     const root = document.documentElement, body = document.body;
@@ -47,7 +48,7 @@ final class NarrowPreviewGUITests: XCTestCase {
             let main = try XCTUnwrap(geometry["main"])
             let lines = try XCTUnwrap(geometry["lines"])
             let scroll = try XCTUnwrap(geometry["horizontalScroll"])
-            let copied = try copySelection(from: web, in: host)
+            let copied = try copySelection(from: web, after: selection, in: host)
             let href = try host.js("document.querySelector('main a')?.getAttribute('href') ?? ''", web) as? String
             print("420 CSS px, 16 px body, \(document.label): viewport=\(viewport), root=\(width), body=\(body), main=\(main), "
                   + "lines=\(lines), horizontal scroll=\(scroll), exact native copy=\(copied == document.text), exact href=\(href == (document.href ?? ""))")
@@ -78,14 +79,15 @@ final class NarrowPreviewGUITests: XCTestCase {
             """
         let host = InteractionTestWindow()
         defer { host.close() }
-        let web = try mountPreview(source, target: "main p code", in: host)
+        let (web, selection) = try mountPreview(source, target: "main p code", expectedSelection: hash, in: host)
         let geometry = try XCTUnwrap(try host.js("""
             (() => {
                 const paragraph = document.querySelector('main p');
                 const range = document.createRange();
                 range.selectNodeContents(paragraph);
                 const proseFits = [...range.getClientRects()].every(r => r.left >= 0 && r.right <= innerWidth);
-                range.selectNodeContents(paragraph.querySelector('code'));
+                // Use text offsets like a drag across the wrapped hash.
+                range.selectNodeContents(paragraph.querySelector('code').firstChild);
                 getSelection().removeAllRanges();
                 getSelection().addRange(range);
                 return {page: document.documentElement.scrollWidth, lines: range.getClientRects().length,
@@ -96,7 +98,7 @@ final class NarrowPreviewGUITests: XCTestCase {
         XCTAssertEqual(geometry["proseFits"], 1)
         let lines = try XCTUnwrap(geometry["lines"])
         XCTAssertGreaterThan(lines, 1)
-        XCTAssertEqual(try copySelection(from: web, in: host), hash)
+        XCTAssertEqual(try copySelection(from: web, after: selection, in: host), hash)
         for selector in ["table", "pre"] {
             let block = try XCTUnwrap(try host.js("""
                 (() => {
@@ -122,24 +124,36 @@ final class NarrowPreviewGUITests: XCTestCase {
         print("420 CSS px preview: 64-character inline-code hash spans \(lines) lines, page width \(try XCTUnwrap(geometry["page"])) px.")
     }
 
-    @MainActor private func mountPreview(_ source: String, target: String, in host: InteractionTestWindow) throws -> WKWebView {
+    @MainActor private func mountPreview(
+        _ source: String, target: String, expectedSelection: String, in host: InteractionTestWindow
+    ) throws -> (WKWebView, XCTestExpectation) {
+        let selection = XCTestExpectation(description: "preview reported all selected text in \(target)")
         let document = MarkdownRenderer().render(source, assetMode: .appScheme)
         let preview = MarkdownPreviewView(
             html: document.html, bodyHTML: document.body, baseURL: nil,
             jumpHeadingID: .constant(nil), jumpFraction: .constant(nil), jumpAnchor: .constant(nil),
             findQuery: .constant(""), findNavigation: .constant(nil), focusToken: nil,
-            typography: TypographySettings(fontSize: 16)
+            typography: TypographySettings(fontSize: 16),
+            onSelectionChange: { html in
+                if html == expectedSelection { selection.fulfill() }
+            }
         )
         host.host(preview, width: 420)
         let web = try XCTUnwrap(host.descendants(WKWebView.self).first)
         try host.waitForPage("innerWidth === 420 && getComputedStyle(document.body).fontSize === '16px' && !!document.querySelector('\(target)')",
                              in: web, context: "420 CSS px preview and 16 px body")
         XCTAssertTrue(host.window.makeFirstResponder(web))
-        return web
+        return (web, selection)
     }
 
-    @MainActor private func copySelection(from web: WKWebView, in host: InteractionTestWindow) throws -> String {
-        try host.waitForPage("!getSelection().isCollapsed", in: web, context: "text selected for Copy")
+    @MainActor private func copySelection(
+        from web: WKWebView, after selection: XCTestExpectation, in host: InteractionTestWindow
+    ) throws -> String {
+        // The DOM range is synchronous, but WebKit publishes selection changes
+        // asynchronously. Wait for the preview's native callback before Copy.
+        let start = ContinuousClock.now
+        wait(for: [selection], timeout: 20)
+        print("Native selection report for the 420 px preview took \(start.duration(to: .now))")
         let board = NSPasteboard.general
         let saved = board.pasteboardItems?.map { item in
             item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
