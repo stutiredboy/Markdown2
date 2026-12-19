@@ -145,8 +145,17 @@ final class NarrowPreviewGUITests: XCTestCase {
         let coordinator = try XCTUnwrap(web.navigationDelegate as? MarkdownPreviewView.Coordinator)
         host.spin(until: { coordinator.isLoaded && !web.isLoading }, timeout: 20)
         XCTAssertTrue(coordinator.isLoaded && !web.isLoading)
-        let painted = expectation(description: "first rendered frame of \(target)")
         let start = ContinuousClock.now
+        waitForFrame(in: web, description: "first rendered frame of \(target)")
+        print("Initial layout of \(target) took \(start.duration(to: .now))")
+        try host.waitForPage("innerWidth === 420 && getComputedStyle(document.body).fontSize === '16px' && !!document.querySelector('\(target)')",
+                             in: web, context: "420 CSS px preview and 16 px body")
+        XCTAssertTrue(host.window.makeFirstResponder(web))
+        return (web, selection)
+    }
+
+    @MainActor private func waitForFrame(in web: WKWebView, description: String) {
+        let painted = expectation(description: description)
         let configuration = WKSnapshotConfiguration()
         configuration.afterScreenUpdates = true
         web.takeSnapshot(with: configuration) { image, error in
@@ -155,19 +164,16 @@ final class NarrowPreviewGUITests: XCTestCase {
             painted.fulfill()
         }
         wait(for: [painted], timeout: 20)
-        print("Initial layout of \(target) took \(start.duration(to: .now))")
-        try host.waitForPage("innerWidth === 420 && getComputedStyle(document.body).fontSize === '16px' && !!document.querySelector('\(target)')",
-                             in: web, context: "420 CSS px preview and 16 px body")
-        XCTAssertTrue(host.window.makeFirstResponder(web))
-        return (web, selection)
     }
 
     @MainActor private func copySelection(
         from web: WKWebView, after selection: XCTestExpectation, in host: InteractionTestWindow
     ) throws -> String {
-        // The DOM range is synchronous, but WebKit publishes selection changes
-        // asynchronously. Wait for the preview's native callback before Copy.
+        // WebKit can defer the next rendering update for an occluded window.
+        // Request a frame for the new DOM range and still require the exact
+        // selection from the preview's own callback before native Copy.
         let start = ContinuousClock.now
+        waitForFrame(in: web, description: "rendered selection in the narrow preview")
         wait(for: [selection], timeout: 20)
         print("Native selection report for the 420 px preview took \(start.duration(to: .now))")
         let board = NSPasteboard.general

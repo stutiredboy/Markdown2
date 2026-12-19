@@ -109,37 +109,39 @@ final class MenuLanguageGUITests: XCTestCase {
         try waitForCommandTitles(.english, pid: pid)
     }
 
-    private func readingWidthItems(language: AppLanguage, pid: pid_t) throws -> [AXUIElement] {
+    @discardableResult
+    private func waitForReadingWidth(
+        _ width: ReadingWidth? = nil, language: AppLanguage, pid: pid_t
+    ) throws -> [AXUIElement] {
         let zoomIn = L10n.text(.zoomIn, language: language)
         let title = L10n.text(.readingWidth, language: language)
-        let menus = Self.children(of: try menuBar(pid: pid)).flatMap(Self.children(of:))
-        let view = try XCTUnwrap(menus.first { menu in
-            Self.children(of: menu).contains { Self.title(of: $0) == zoomIn }
-        }, "View has no localized Zoom In command")
-        let width = try XCTUnwrap(Self.children(of: view).first { Self.title(of: $0) == title },
-                                  "View has no localized Reading Width submenu")
-        let items = Self.children(of: width).flatMap(Self.children(of:)).filter { !Self.title(of: $0).isEmpty }
-        XCTAssertEqual(items.map(Self.title(of:)), ReadingWidth.allCases.map { L10n.text($0.label, language: language) })
-        return items
-    }
-
-    private func waitForReadingWidth(_ width: ReadingWidth, language: AppLanguage, pid: pid_t) throws {
-        let label = L10n.text(width.label, language: language)
+        let expected = ReadingWidth.allCases.map { L10n.text($0.label, language: language) }
+        let label = width.map { L10n.text($0.label, language: language) }
         let deadline = Date().addingTimeInterval(5)
+        var titles: [String] = []
         var marked: [String] = []
         repeat {
-            marked = try readingWidthItems(language: language, pid: pid)
-                .filter { Self.stringValue(kAXMenuItemMarkCharAttribute, of: $0)?.isEmpty == false }
-                .map(Self.title(of:))
-            if marked == [label] { return }
+            // SwiftUI can replace the submenu between reading its title and
+            // its children. Check all labels and the mark on the same snapshot.
+            let menus = Self.children(of: try menuBar(pid: pid)).flatMap(Self.children(of:))
+            if let view = menus.first(where: { Self.children(of: $0).contains { Self.title(of: $0) == zoomIn } }),
+               let submenu = Self.children(of: view).first(where: { Self.title(of: $0) == title }) {
+                let items = Self.children(of: submenu).flatMap(Self.children(of:)).filter { !Self.title(of: $0).isEmpty }
+                titles = items.map(Self.title(of:))
+                marked = items.filter { Self.stringValue(kAXMenuItemMarkCharAttribute, of: $0)?.isEmpty == false }
+                    .map(Self.title(of:))
+                let matchesMark = label.map { marked == [$0] } ?? true
+                if titles == expected, matchesMark { return items }
+            }
             usleep(100_000)
         } while Date() < deadline
-        XCTAssertEqual(marked, [label])
+        throw GuardFailure("Expected \(title) items \(expected) with mark \(label ?? "unspecified"), saw \(titles) with marks \(marked)")
     }
 
     private func selectReadingWidth(_ width: ReadingWidth, language: AppLanguage, pid: pid_t) throws {
         let label = L10n.text(width.label, language: language)
-        let item = try XCTUnwrap(readingWidthItems(language: language, pid: pid).first { Self.title(of: $0) == label })
+        let items = try waitForReadingWidth(language: language, pid: pid)
+        let item = try XCTUnwrap(items.first { Self.title(of: $0) == label })
         AXUIElementSetMessagingTimeout(item, 2)
         XCTAssertEqual(AXUIElementPerformAction(item, kAXPressAction as CFString), .success)
         try waitForReadingWidth(width, language: language, pid: pid)
