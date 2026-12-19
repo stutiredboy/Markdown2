@@ -27,6 +27,8 @@
 
 ### Changed
 
+- Markdown2 now requires macOS 26 or later on Apple silicon. This release drops support for macOS 15.
+
 - Apply source styling by looking up only the spans that intersect each updated range. Editor preferences such as Focus Mode no longer trigger a Markdown render across all open documents.
 
 - Use Write or Read in a 720 pt window. The sidebar makes room for the document, and long inline code wraps to fit the preview.
@@ -42,6 +44,8 @@
 - Browse files in a collapsible Files and Outline sidebar. Click a file or use Up and Down in the tree to skim in one native preview tab. Choose **Keep Document Open ↵**, press Return, double-click, or edit the file to keep it open as a regular tab. Return to the tree with Shift+Cmd+B. Folder indexing now refreshes on filesystem changes or on request.
 
 ### Fixed
+
+- Keep heading sizes and weights when applying emphasis or inline code in the editor. Bold and italic can overlap, inline code keeps Markdown punctuation literal, and unfinished emphasis stops at blank lines.
 
 - See that autosave is paused in the status bar after choosing **Later**, and reopen the conflict comparison from there. Selection statistics and export interruption messages remain readable in a 720 pt window.
 

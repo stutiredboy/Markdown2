@@ -17,10 +17,11 @@ if [ "$#" -gt 1 ]; then echo "Too many arguments." >&2; exit 1; fi
 cd "$ROOT_DIR"
 
 # Keep timing checks separate from other tests, matching the shared CI workflow.
-swift test --skip 'P1RegressionTests.renderingYieldsMainActorAndLatestRevisionWins' --skip 'InlineRenderingPerformanceTests' --skip 'SelfContainedHTMLExportTests.exportImageBuilderRunsOffMainActorWhileInputCanContinue' --skip 'BlockRenderingPerformanceTests' --skip 'LiteralReplacementPerformanceTests' --skip 'DispatchSourceFileWatcherTests' --skip 'MarkdownPasteResidualRegressionTests.largePrefixWithManyNodesUsesIncrementalOutputAccounting'
+swift test --skip 'P1RegressionTests.renderingYieldsMainActorAndLatestRevisionWins' --skip 'InlineRenderingPerformanceTests' --skip 'SelfContainedHTMLExportTests.exportImageBuilderRunsOffMainActorWhileInputCanContinue' --skip 'BlockRenderingPerformanceTests' --skip 'LiteralReplacementPerformanceTests' --skip 'WebDocumentLoaderTests.thousandsOfRelativeLinksRewriteWithoutQuadraticGrowth' --skip 'DispatchSourceFileWatcherTests' --skip 'MarkdownPasteResidualRegressionTests.largePrefixWithManyNodesUsesIncrementalOutputAccounting'
 swift test --filter 'InlineRenderingPerformanceTests'
 swift test --filter 'BlockRenderingPerformanceTests'
 swift test --filter 'LiteralReplacementPerformanceTests'
+swift test --filter 'WebDocumentLoaderTests.thousandsOfRelativeLinksRewriteWithoutQuadraticGrowth'
 swift test --filter 'P1RegressionTests.renderingYieldsMainActorAndLatestRevisionWins'
 swift test --filter 'SelfContainedHTMLExportTests.exportImageBuilderRunsOffMainActorWhileInputCanContinue'
 swift test --filter 'DispatchSourceFileWatcherTests'
@@ -48,6 +49,7 @@ import sys
 with open(sys.argv[1], "rb") as stream:
     bundle = plistlib.load(stream)
 assert bundle["CFBundleIdentifier"] == "dev.codex.md2.development"
+assert bundle["LSMinimumSystemVersion"] == "26.0"
 markdown, aliases, plain = bundle["CFBundleDocumentTypes"]
 assert markdown["LSItemContentTypes"] == ["net.daringfireball.markdown", "public.markdown"]
 assert aliases["CFBundleTypeExtensions"] == ["mdown", "mkd"] and "LSItemContentTypes" not in aliases

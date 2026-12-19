@@ -56,16 +56,13 @@ struct RuntimeAppBundleBuilderTests {
         #expect(fileManager.fileExists(atPath: copiedMarkerURL.path))
     }
 
-    /// The macOS 15 floor is half of the Settings-window fix (the launch
-    /// presentation opt-out is a macOS 15 API), and this generated plist is what
-    /// the dev build actually runs under — `Scripts/package_app.sh` owns the
-    /// release copy, which this test cannot see.
-    @Test func buildDeclaresMacOS15MinimumSystemVersion() throws {
+    /// Direct launches use a different plist from the one in Scripts/package_app.sh.
+    @Test func buildDeclaresMacOS26MinimumSystemVersion() throws {
         let (appURL, root) = try makeAppBundle()
         defer { try? FileManager.default.removeItem(at: root) }
 
         let plist = try readInfoPlist(at: appURL)
-        #expect(plist["LSMinimumSystemVersion"] as? String == "15.0")
+        #expect(plist["LSMinimumSystemVersion"] as? String == "26.0")
     }
 
     @Test func buildKeepsDefaultBundleIdentifier() throws {

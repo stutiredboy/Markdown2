@@ -11,13 +11,8 @@ struct MarkdownStylePlan: Sendable {
     private let passes: [Range<Int>]
 
     private static let marker = try! NSRegularExpression(pattern: #"^\s*(?:[-*+][ \t]+(?:\[[ xX]\](?:[ \t]+|$))?|[0-9]{1,9}[.)][ \t]+)"#)
-    private static let patterns: [(NSRegularExpression, Kind)] = [
-        (try! NSRegularExpression(pattern: #"`[^`\n]+`"#), .inlineCode),
-        (try! NSRegularExpression(pattern: #"\*\*[^*]+\*\*|__[^_]+__"#), .bold),
-        (try! NSRegularExpression(pattern: #"(?<!\*)\*(?!\s)[^*]+(?<!\s)\*(?!\*)"#), .italic),
-        (try! NSRegularExpression(pattern: #"(?<![\\~])~~(?!~)[^\r\n~]+~~(?!~)"#), .strike),
-        (try! NSRegularExpression(pattern: MarkdownLinkSyntax.inlineLinkPattern(input: .rawSource)), .link)
-    ]
+    private static let strike = try! NSRegularExpression(pattern: #"(?<![\\~])~~(?!~)[^\r\n~]+~~(?!~)"#)
+    private static let link = try! NSRegularExpression(pattern: MarkdownLinkSyntax.inlineLinkPattern(input: .rawSource))
 
     init(_ text: String) {
         self.text = text
@@ -26,21 +21,26 @@ struct MarkdownStylePlan: Sendable {
         // TextKit consumes UTF-16. Walk those offsets directly, without
         // converting Swift indices or compiling regexes for each source line.
         let source = text as NSString
+        var inline = InlineStyles(text)
         var start = 0
         while start < source.length {
             var end = 0, contentsEnd = 0
             source.getLineStart(nil, end: &end, contentsEnd: &contentsEnd, for: NSRange(location: start, length: 0))
             defer { start = end }
             let range = NSRange(location: start, length: contentsEnd - start)
-            if activeFence == nil && range.length == 0 { continue }
-            let line = source.substring(with: range)
+            let line = range.length == 0 ? "" : source.substring(with: range)
             let first = line.unicodeScalars.first { !CharacterSet.whitespaces.contains($0) }
+            if activeFence == nil && first == nil {
+                inline.finishParagraph()
+                continue
+            }
             if activeFence != nil || first == "`" || first == "~" {
                 let opening = activeFence == nil ? MarkdownFence.opening(in: line) : nil
                 if activeFence != nil || opening != nil {
                     if let fence = activeFence {
                         if first == fence.marker.unicodeScalars.first, fence.isClosed(by: line) { activeFence = nil }
                     } else {
+                        inline.finishParagraph()
                         activeFence = opening
                     }
                     // Shorter first keeps both starts and ends monotone.
@@ -49,6 +49,7 @@ struct MarkdownStylePlan: Sendable {
                     continue
                 }
             }
+            inline.scanLine(range)
             if first == "#" {
                 let leading = line.drop { $0 == " " || $0 == "\t" }
                 let level = leading.prefix { $0 == "#" }.count
@@ -62,34 +63,134 @@ struct MarkdownStylePlan: Sendable {
                 spans.append(Span(range: NSRange(location: start, length: marker.range.length), kind: .marker))
             }
         }
-        let codeRanges = spans.filter { $0.kind == .code }.map(\.range)
+        inline.finishParagraph()
+        let codeRanges = spans.compactMap { $0.kind == .code ? $0.range : nil }
         var passes = [spans.indices]
-        var inlineCode = 0..<0
-        for (regex, kind) in Self.patterns {
-            if kind == .strike && !text.utf8.contains(126) { continue }
+
+        // Each pass advances through both lists once. A candidate that starts
+        // in prose but ends in (or surrounds) literal code is also discarded.
+        func appendPass(_ kind: Kind, _ ranges: [NSRange]) {
             let first = spans.count
-            let full = NSRange(location: 0, length: source.length)
-            let matches = kind == .link
-                ? MarkdownLinkSyntax.candidateRanges(in: text).compactMap { regex.firstMatch(in: text, options: .anchored, range: $0) }
-                : regex.matches(in: text, range: full)
-            var codeIndex = 0
-            var inlineIndex = inlineCode.lowerBound
-            for match in matches {
-                while codeIndex < codeRanges.count, NSMaxRange(codeRanges[codeIndex]) <= match.range.location { codeIndex += 1 }
-                if codeIndex < codeRanges.count, NSIntersectionRange(codeRanges[codeIndex], match.range).length > 0 { continue }
-                if kind == .strike {
-                    while inlineIndex < inlineCode.upperBound, NSMaxRange(spans[inlineIndex].range) <= match.range.location {
-                        inlineIndex += 1
-                    }
-                    if inlineIndex < inlineCode.upperBound, NSLocationInRange(match.range.location, spans[inlineIndex].range) { continue }
-                }
-                spans.append(Span(range: match.range, kind: kind))
+            var blocks = codeRanges[...]
+            var literals = kind == .inlineCode ? [] : inline.code[...]
+            for range in ranges {
+                while let block = blocks.first, NSMaxRange(block) <= range.location { blocks.removeFirst() }
+                while let code = literals.first, NSMaxRange(code) <= range.location { literals.removeFirst() }
+                if let block = blocks.first, NSIntersectionRange(block, range).length > 0 { continue }
+                if let code = literals.first, NSIntersectionRange(code, range).length > 0 { continue }
+                spans.append(Span(range: range, kind: kind))
             }
-            if kind == .inlineCode { inlineCode = first..<spans.count }
             passes.append(first..<spans.count)
+        }
+        appendPass(.inlineCode, inline.code)
+        appendPass(.bold, inline.bold)
+        appendPass(.italic, inline.italic)
+        if inline.hasTilde {
+            appendPass(.strike, Self.strike.matches(in: text, range: NSRange(location: 0, length: source.length)).map(\.range))
+        }
+        if inline.hasBracket {
+            appendPass(.link, MarkdownLinkSyntax.candidateRanges(in: text).compactMap {
+                Self.link.firstMatch(in: text, options: .anchored, range: $0)?.range
+            })
         }
         self.spans = spans
         self.passes = passes
+    }
+
+    /// Hold delimiter runs only until the next blank line or fence. Soft line
+    /// breaks remain part of the source ranges, including both units of CRLF.
+    private struct InlineStyles {
+        private let units: [UInt16]
+        var code: [NSRange] = [], bold: [NSRange] = [], italic: [NSRange] = []
+        private(set) var hasTilde = false, hasBracket = false
+        private var runs: [(range: NSRange, closer: Int?)] = []
+        private var lastTickByWidth: [Int: Int] = [:]
+
+        init(_ text: String) { units = Array(text.utf16) }
+
+        mutating func scanLine(_ line: NSRange) {
+            var cursor = line.location
+            while cursor < NSMaxRange(line) {
+                let marker = units[cursor]
+                let start = cursor
+                cursor += 1
+                // Detect optional passes here to avoid walking the editor's
+                // NSString-backed text again as UTF-8 on every edit.
+                switch marker {
+                case 126: hasTilde = true; continue
+                case 91: hasBracket = true; continue
+                case 96, 42, 95: break // ` * _
+                default: continue
+                }
+                while cursor < NSMaxRange(line), units[cursor] == marker { cursor += 1 }
+                let range = NSRange(location: start, length: cursor - start)
+                // Link each maximal backtick run to its next equal-width run.
+                // Even an unmatched opener never has to search the suffix.
+                if marker == 96, let previous = lastTickByWidth.updateValue(runs.count, forKey: range.length) {
+                    runs[previous].closer = runs.count
+                }
+                runs.append((range, nil))
+            }
+        }
+
+        mutating func finishParagraph() {
+            guard !runs.isEmpty else { return }
+            var openers: [NSRange] = []
+            var index = 0
+            while index < runs.count {
+                let (run, closer) = runs[index]
+                index += 1
+                var start = run.location
+                while start > 0, units[start - 1] == 92 { start -= 1 }
+                guard (run.location - start).isMultiple(of: 2) else { continue }
+                if let closer {
+                    code.append(NSUnionRange(run, runs[closer].range))
+                    // Literal markers cannot steal a delimiter in later prose.
+                    openers.removeAll(keepingCapacity: true)
+                    index = closer + 1
+                } else if units[run.location] != 96 {
+                    matchEmphasis(run, openers: &openers)
+                }
+            }
+            runs.removeAll(keepingCapacity: true)
+            lastTickByWidth.removeAll()
+        }
+
+        private mutating func matchEmphasis(_ run: NSRange, openers: inout [NSRange]) {
+            let marker = units[run.location]
+            let before = run.location > 0 ? Unicode.Scalar(units[run.location - 1]) : nil
+            let after = NSMaxRange(run) < units.count ? Unicode.Scalar(units[NSMaxRange(run)]) : nil
+            if marker == 95, let before, let after,
+               CharacterSet.alphanumerics.contains(before), CharacterSet.alphanumerics.contains(after) { return }
+
+            let canOpen = NSMaxRange(run) < units.count && after?.properties.isWhitespace != true
+            var remaining = run
+            if run.location > 0, before?.properties.isWhitespace != true {
+                while remaining.length > 0, var opener = openers.last, units[opener.location] == marker {
+                    // A single star between words in **a*b*c** opens the
+                    // inner emphasis instead of consuming half the bold pair.
+                    if canOpen, (opener.length + remaining.length).isMultiple(of: 3),
+                       !opener.length.isMultiple(of: 3) { break }
+                    openers.removeLast()
+                    let width = min(opener.length, remaining.length)
+                    let range = NSRange((NSMaxRange(opener) - width)..<(remaining.location + width))
+                    if width >= 2 { Self.append(range, to: &bold) }
+                    if !width.isMultiple(of: 2) { Self.append(range, to: &italic) }
+                    opener.length -= width
+                    if opener.length > 0 { openers.append(opener) }
+                    remaining.location += width
+                    remaining.length -= width
+                }
+            }
+            if remaining.length > 0, canOpen { openers.append(remaining) }
+        }
+
+        // Closers arrive in end order. An outer span already supplies the same
+        // trait to nested spans, so keep only it to make starts monotone too.
+        private static func append(_ range: NSRange, to ranges: inout [NSRange]) {
+            while let last = ranges.last, last.location >= range.location { ranges.removeLast() }
+            ranges.append(range)
+        }
     }
 
     /// Each syntax pass emits ordered ranges. Seek within each pass separately
@@ -297,12 +398,15 @@ final class MarkdownStylingController {
 }
 
 enum MarkdownTextStyler {
+    private static let headingSizes: [CGFloat] = [27, 24, 21, 18, 17, 16]
+
     @MainActor static func apply(to textView: NSTextView) {
         let plan = MarkdownStylePlan(textView.string)
         apply(plan, range: NSRange(location: 0, length: (plan.text as NSString).length), to: textView)
     }
 
     @MainActor static func apply(_ plan: MarkdownStylePlan, range: NSRange, to textView: NSTextView) {
+        guard !textView.hasMarkedText() else { return }
         guard let storage = textView.textStorage, range.length > 0 else {
             synchronizeTypingAttributes(in: textView)
             return
@@ -311,6 +415,28 @@ enum MarkdownTextStyler {
         let size = typography.effectiveFontSize
         let scale = size / 16
         let font = typography.editorFont.font(size: size)
+        let manager = NSFontManager.shared
+        // Reuse conversions within this chunk. A single kind may have several
+        // input fonts, for example italic over both regular and bold text.
+        var fonts: [MarkdownStylePlan.Kind: [NSFont: NSFont]] = [:]
+        func styledFont(_ kind: MarkdownStylePlan.Kind, from base: NSFont) -> NSFont {
+            if let cached = fonts[kind]?[base] { return cached }
+            let result: NSFont
+            switch kind {
+            case .heading1, .heading2, .heading3, .heading4, .heading5, .heading6:
+                let size = headingSizes[kind.rawValue - 1] * scale
+                result = manager.convert(typography.editorFont.font(size: size), toHaveTrait: .boldFontMask)
+            case .inlineCode:
+                let bold = manager.traits(of: base).contains(.boldFontMask)
+                result = NSFont.monospacedSystemFont(ofSize: base.pointSize * 0.9375, weight: bold ? .bold : .regular)
+            case .bold, .italic:
+                result = manager.convert(base, toHaveTrait: kind == .bold ? .boldFontMask : .italicFontMask)
+            default: return base
+            }
+            fonts[kind, default: [:]][base] = result
+            return result
+        }
+
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 4 * scale
         paragraph.paragraphSpacing = 7 * scale
@@ -327,12 +453,20 @@ enum MarkdownTextStyler {
             case .code: attributes = [.markdownCodeBlock: true]
             case .codeText: attributes = [.font: NSFont.monospacedSystemFont(ofSize: 14 * scale, weight: .regular)]
             case .heading1, .heading2, .heading3, .heading4, .heading5, .heading6:
-                attributes = [.font: NSFontManager.shared.convert(typography.editorFont.font(size: max(17, 30 - CGFloat(span.kind.rawValue * 3)) * scale), toHaveTrait: .boldFontMask), .foregroundColor: NSColor.labelColor]
+                attributes = [.font: styledFont(span.kind, from: font),
+                              .foregroundColor: span.kind == .heading6 ? NSColor.secondaryLabelColor : NSColor.labelColor]
             case .quote: attributes = [.foregroundColor: NSColor.secondaryLabelColor]
             case .marker: attributes = [.foregroundColor: NSColor.secondaryLabelColor, .font: NSFont.monospacedSystemFont(ofSize: 15 * scale, weight: .regular)]
-            case .inlineCode: attributes = [.font: NSFont.monospacedSystemFont(ofSize: 15 * scale, weight: .regular), .backgroundColor: NSColor.textColor.withAlphaComponent(0.08)]
-            case .bold: attributes = [.font: NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)]
-            case .italic: attributes = [.font: NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)]
+            case .inlineCode, .bold, .italic:
+                storage.enumerateAttribute(.font, in: clipped, options: .longestEffectiveRangeNotRequired) { value, run, _ in
+                    let styled = styledFont(span.kind, from: value as? NSFont ?? font)
+                    if span.kind == .inlineCode {
+                        storage.addAttributes([.font: styled, .backgroundColor: NSColor.textColor.withAlphaComponent(0.08)], range: run)
+                    } else {
+                        storage.addAttribute(.font, value: styled, range: run)
+                    }
+                }
+                return
             case .strike: attributes = [.strikethroughStyle: NSUnderlineStyle.single.rawValue]
             case .link: attributes = [.foregroundColor: NSColor.linkColor]
             }
@@ -383,12 +517,15 @@ enum MarkdownTextStyler {
     private static func insertionAttributeIndex(at location: Int, in string: NSString) -> Int? {
         guard string.length > 0 else { return nil }
         let clamped = max(0, min(location, string.length))
-        let newline = unichar(10)
+        func isNewline(at index: Int) -> Bool {
+            guard let scalar = Unicode.Scalar(string.character(at: index)) else { return false }
+            return CharacterSet.newlines.contains(scalar)
+        }
 
-        if clamped < string.length, string.character(at: clamped) != newline {
+        if clamped < string.length, !isNewline(at: clamped) {
             return clamped
         }
-        if clamped > 0, string.character(at: clamped - 1) != newline {
+        if clamped > 0, !isNewline(at: clamped - 1) {
             return clamped - 1
         }
         return min(clamped, string.length - 1)

@@ -1,4 +1,4 @@
-name: PR macOS 15 verification
+name: PR macOS 26 verification
 
 on:
   pull_request:

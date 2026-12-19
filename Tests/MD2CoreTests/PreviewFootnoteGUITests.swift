@@ -56,12 +56,14 @@ final class PreviewFootnoteGUITests: XCTestCase {
             let valid = try h.js("""
                 (() => {
                     const tip = \(tip), rect = tip.getBoundingClientRect(), style = getComputedStyle(tip);
-                    return rect.left >= 10 && rect.right <= innerWidth - 10 && rect.bottom <= innerHeight - 10 &&
+                    // innerWidth includes the scrollbar when it is always visible.
+                    const root = document.documentElement;
+                    return rect.left >= 10 && rect.right <= root.clientWidth - 10 && rect.bottom <= root.clientHeight - 10 &&
                         rect.top > \(ref).getBoundingClientRect().bottom && rect.height >= 45 &&
                         style.color === getComputedStyle(document.body).color &&
                         style.backgroundColor === getComputedStyle(document.body).backgroundColor &&
                         tip.getAttribute('aria-label').endsWith('…') &&
-                        document.documentElement.scrollWidth === innerWidth;
+                        root.scrollWidth === root.clientWidth;
                 })()
                 """, web)
             XCTAssertEqual(valid as? Bool, true)

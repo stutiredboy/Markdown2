@@ -27,7 +27,7 @@ jobs:
   release:
     needs: verify
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: macos-15
+    runs-on: macos-26
     permissions:
       contents: write
     steps:

@@ -83,7 +83,16 @@ enum PreviewMermaidViewer {
                 canvas.style.setProperty('--diagram-width', size.width + 'px');
                 canvas.style.setProperty('--diagram-height', size.height + 'px');
 
-                // Scrollbars, wheel/touch and keyboard use native scrolling.
+                // Native horizontal scrolling is unreliable just after opening
+                // the dialog. Only intercept plain arrows on the canvas itself.
+                canvas.addEventListener('keydown', event => {
+                    if (event.target !== canvas || event.defaultPrevented || event.isComposing ||
+                        event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+                    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+                    event.preventDefault();
+                    canvas.scrollLeft += event.key === 'ArrowRight' ? 40 : -40;
+                });
+
                 // Dragging blank space or a node also pans with a one-button mouse.
                 let drag = null;
                 canvas.addEventListener('pointerdown', event => {
