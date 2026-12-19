@@ -139,6 +139,7 @@ final class NarrowPreviewGUITests: XCTestCase {
     }
 
     @MainActor private func copySelection(from web: WKWebView, in host: InteractionTestWindow) throws -> String {
+        try host.waitForPage("!getSelection().isCollapsed", in: web, context: "text selected for Copy")
         let board = NSPasteboard.general
         let saved = board.pasteboardItems?.map { item in
             item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
@@ -151,9 +152,16 @@ final class NarrowPreviewGUITests: XCTestCase {
                 return item
             })
         }
-        board.clearContents()
+        // WebKit can declare the type before publishing the bytes. Return the
+        // first string delivered by this Copy, without a second pasteboard read.
+        let changeCount = board.clearContents()
         XCTAssertTrue(NSApp.sendAction(#selector(NSText.copy(_:)), to: web, from: nil))
-        host.spin(until: { board.string(forType: .string) != nil })
-        return try XCTUnwrap(board.string(forType: .string))
+        var copied: String?
+        host.spin(until: {
+            guard board.changeCount != changeCount else { return false }
+            copied = board.string(forType: .string)
+            return copied != nil
+        })
+        return try XCTUnwrap(copied, "WebKit must copy the selected text to the native pasteboard")
     }
 }

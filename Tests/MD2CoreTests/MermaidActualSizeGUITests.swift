@@ -58,6 +58,9 @@ final class MermaidActualSizeGUITests: XCTestCase, RenderedPageTesting {
         XCTAssertEqual(width, initial[2], accuracy: 1)
         web.keyDown(with: try key("\u{f703}", code: 124, in: web))
         try h.waitForPage("\(canvas).scrollLeft > 0", in: web, context: "right arrow pans the diagram")
+        web.keyDown(with: try key("\u{f702}", code: 123, in: web))
+        try h.waitForPage("\(canvas).scrollLeft === 0 && scrollX === 0", in: web,
+                          context: "left arrow returns the diagram to its start without panning the page")
         let visible = try XCTUnwrap(try h.js("""
             (() => {
                 const canvas = document.querySelector('.md2-diagram-canvas');
