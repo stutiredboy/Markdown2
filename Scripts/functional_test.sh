@@ -48,6 +48,7 @@ import sys
 with open(sys.argv[1], "rb") as stream:
     bundle = plistlib.load(stream)
 assert bundle["CFBundleIdentifier"] == "dev.codex.md2.development"
+assert bundle["LSMinimumSystemVersion"] == "26.0"
 markdown, aliases, plain = bundle["CFBundleDocumentTypes"]
 assert markdown["LSItemContentTypes"] == ["net.daringfireball.markdown", "public.markdown"]
 assert aliases["CFBundleTypeExtensions"] == ["mdown", "mkd"] and "LSItemContentTypes" not in aliases

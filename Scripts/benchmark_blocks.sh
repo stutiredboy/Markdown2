@@ -8,14 +8,13 @@ source_root="${1:-$repo_root}"
 output_dir="${2:-$repo_root/.audit/block-benchmark}"
 mkdir -p "$output_dir"
 output_dir="$(cd "$output_dir" && pwd)"
-bundle="$repo_root/.build/arm64-apple-macosx/debug/MD2_MD2Core.bundle"
-if [ ! -d "$bundle" ]; then bundle="$repo_root/.build/out/Products/Debug/MD2_MD2Core.bundle"; fi
+bundle="$(swift build --package-path "$repo_root" --show-bin-path)/MD2_MD2Core.bundle"
 [ -d "$bundle" ] || { echo "missing MD2_MD2Core.bundle; run swift build first" >&2; exit 1; }
 cat > "$output_dir/BundleAccessor.swift" <<ACCESSOR
 import Foundation
 extension Bundle { static var module: Bundle { Bundle(path: "$bundle")! } }
 ACCESSOR
-swiftc -O -target arm64-apple-macosx15.0 -o "$output_dir/block-probe" \
+swiftc -O -target arm64-apple-macosx26.0 -o "$output_dir/block-probe" \
     "$source_root"/Sources/MD2Core/*.swift "$output_dir/BundleAccessor.swift" \
     "$repo_root/Tests/MD2CoreTests/BlockScalingWorkload.swift" \
     "$repo_root/Scripts/benchmark_blocks.swift"

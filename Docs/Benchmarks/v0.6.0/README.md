@@ -12,7 +12,7 @@ Measured on 2026-10-15 using Apple M4, 32 GB RAM, macOS 26.7.1 and `swiftc -O`. 
 
 ## Run the benchmark on a current checkout
 
-On macOS 15 or later, with the toolchain described in [Contributing](../../../CONTRIBUTING.md),
+On macOS 26 or later, with the toolchain described in [Contributing](../../../CONTRIBUTING.md),
 run from the checkout root.
 
 ```sh

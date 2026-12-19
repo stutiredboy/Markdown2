@@ -133,6 +133,7 @@ if name == 'swift' and len(sys.argv) > 1 and pathlib.Path(sys.argv[1]).name == '
         self.assertFalse(any(row[0] in ("ditto", "lsregister") for row in self.commands()))
         self.assertEqual(self.default_commands(), [])
         self.assertEqual(self.bundle()["CFBundleIdentifier"], "dev.codex.md2.development")
+        self.assertEqual(self.bundle()["LSMinimumSystemVersion"], "26.0")
         self.assert_document_types(self.bundle(), "Alternate")
 
     def test_release_build_preserves_distributed_identity_and_has_no_install_side_effects(self):
@@ -140,7 +141,7 @@ if name == 'swift' and len(sys.argv) > 1 and pathlib.Path(sys.argv[1]).name == '
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.bundle()["CFBundleIdentifier"], "dev.codex.md2")
         self.assertEqual(self.bundle()["CFBundleShortVersionString"], "1.2.3")
-        self.assertEqual(self.bundle()["LSMinimumSystemVersion"], "15.0")
+        self.assertEqual(self.bundle()["LSMinimumSystemVersion"], "26.0")
         self.assert_document_types(self.bundle(), "Owner")
         self.assertTrue((self.install / "original").exists())
         self.assertFalse(any(row[0] in ("ditto", "lsregister") for row in self.commands()))
