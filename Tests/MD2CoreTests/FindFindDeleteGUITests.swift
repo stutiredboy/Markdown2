@@ -16,6 +16,57 @@ import MD2Core
 /// benchmark times the real highlight repaint, which needs layout.
 final class FindFindDeleteGUITests: XCTestCase {
     @MainActor
+    func testClosingFindRestoresSyntaxAndHiddenNavigationKeepsItsPlace() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MD2_RUN_GUI_TESTS"] == "1",
+                          "Set MD2_RUN_GUI_TESTS=1 to run this source Find test.")
+        let source = "> hit\n\n[hit](url)\n\n`hit`"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).md")
+        try source.write(to: url, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let harness = InteractionTestWindow()
+        defer { harness.close() }
+        harness.store.open(url)
+        harness.host(ContentView(document: harness.store, settings: harness.settings, onOpen: {}))
+        let editor = try XCTUnwrap(harness.store.editorSession.textView)
+        let layout = try XCTUnwrap(editor.layoutManager)
+        let matches = TextSearch.matches(of: "hit", in: source)
+        guard matches.count == 3 else { return XCTFail("The fixture must have three hits") }
+        func hasColor(at index: Int) -> Bool {
+            let attrs = layout.temporaryAttributes(atCharacterIndex: index, effectiveRange: nil)
+            return attrs[.foregroundColor] != nil || attrs[.backgroundColor] != nil
+        }
+
+        harness.store.requestFind(.show)
+        harness.spin(until: { harness.queryField != nil })
+        try harness.enterQuery("hit")
+        harness.spin(until: { editor.selectedRange().location == matches[0].upperBound })
+        harness.store.requestFind(.next)
+        harness.spin(until: { editor.selectedRange().location == matches[1].upperBound })
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: matches[1].upperBound, length: 0))
+        XCTAssertTrue(matches.allSatisfy { hasColor(at: $0.location) })
+        try harness.press(.closeFind)
+        XCTAssertFalse((0..<source.utf16.count).contains(where: hasColor))
+        XCTAssertTrue(editor.performKeyEquivalent(with: harness.findKey()))
+        harness.spin(until: { editor.selectedRange().location == matches[2].upperBound })
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: matches[2].upperBound, length: 0))
+        XCTAssertTrue(hasColor(at: matches[2].location))
+        XCTAssertNil(harness.queryField)
+
+        harness.store.requestMode(.read)
+        harness.spin(until: { editor.window == nil })
+        XCTAssertNil(editor.window)
+        harness.store.requestMode(.write)
+        harness.spin(until: { editor.window === harness.window })
+        XCTAssertIdentical(editor.window, harness.window)
+        // Watch past the 150 ms debounce so a restored query cannot repaint
+        // the source immediately after the new host cleared it.
+        harness.spin(until: { hasColor(at: matches[0].location) }, timeout: 0.4)
+        XCTAssertFalse((0..<source.utf16.count).contains(where: hasColor))
+        XCTAssertFalse(harness.store.isDirty)
+        XCTAssertFalse(harness.store.undoManager.canUndo)
+    }
+
+    @MainActor
     func testBackspaceAfterRevealDeletesOneCharacterInKeyWindow() throws {
         try XCTSkipUnless(
             ProcessInfo.processInfo.environment["MD2_RUN_GUI_TESTS"] == "1",
@@ -104,8 +155,8 @@ final class FindFindDeleteGUITests: XCTestCase {
             "the search should paint all \(matchCount) matches through the counted layout manager"
         )
 
-        // Navigation must swap only the two affected highlight colors: demote
-        // the previous current match (remove + add) and paint the new one. That
+        // Navigation swaps two pairs of colors in two range edits, one to
+        // demote the previous current match and one to promote the new one. That
         // edit count is the incremental property itself, so it holds on any
         // machine; a full repaint makes tens of thousands of edits per step.
         layoutManager.highlightEdits = 0
@@ -343,6 +394,14 @@ final class FindFindDeleteGUITests: XCTestCase {
 /// assert how much a step repaints without timing it.
 private final class HighlightEditCountingLayoutManager: NSLayoutManager {
     var highlightEdits = 0
+
+    override func addTemporaryAttributes(
+        _ attrs: [NSAttributedString.Key: Any],
+        forCharacterRange charRange: NSRange
+    ) {
+        highlightEdits += 1
+        super.addTemporaryAttributes(attrs, forCharacterRange: charRange)
+    }
 
     override func addTemporaryAttribute(
         _ attrName: NSAttributedString.Key,

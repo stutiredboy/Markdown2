@@ -202,6 +202,8 @@ struct ContentView: View {
     @State private var isCapturingPreviewAnchor = false
     /// Edit-mode find/replace bar state (write mode).
     @State private var editorFindVisible = false
+    /// Closing Find hides its paint but keeps the index for Cmd-G.
+    @State private var showsEditorFindHighlights = false
     @State private var editorFindShowsReplace = false
     /// Last user query belongs to the document, independent of bar visibility.
     @State private var lastFindQuery = ""
@@ -372,6 +374,7 @@ struct ContentView: View {
             previewSelection = nil
             selectionStats = nil
             document.editorSession.find.reset()
+            showsEditorFindHighlights = false
             lastFindQuery = ""
             editorFindQuery = ""
             previewFindQuery = ""
@@ -405,6 +408,7 @@ struct ContentView: View {
                 formulaSheet.dismiss()
                 formulaFocus = nil
             }
+            if mode == .read { showsEditorFindHighlights = false }
             setEditorFindQuery(lastFindQuery)
             previewFindQuery = lastFindQuery
             clickedOutlineHeadingID = nil
@@ -810,6 +814,7 @@ struct ContentView: View {
 
     private func handleEditorFindAction(_ action: FindCommand.Action) {
         document.editorSession.revealSelectionOnNextHost = false
+        showsEditorFindHighlights = true
         focusedPane = .editor
         document.showsFormattingTargetNotice = false
         switch action {
@@ -856,6 +861,7 @@ struct ContentView: View {
         document.editorSession.find.isSourceFindVisible = false
         if focusedFindPane == .editor { focusedFindPane = nil }
         if editorFindVisible {
+            showsEditorFindHighlights = false
             withAnimation(findDialogExitAnimation) {
                 editorFindVisible = false
             }
@@ -870,6 +876,9 @@ struct ContentView: View {
 
     private func handlePreviewFindAction(_ action: FindCommand.Action) {
         focusedPane = .preview
+        // Transfer an explicit Read search to the incoming editor. A passive
+        // Write → Read → Write round trip must leave the source unhighlighted.
+        if mode == .read { showsEditorFindHighlights = true }
         switch action {
         case .show, .showReplace:
             // Replace is unavailable in preview; both just open the find bar.
@@ -1321,6 +1330,7 @@ struct ContentView: View {
                 findUsesRegex: document.editorSession.find.usesRegex,
                 findRegexResultsEpoch: document.editorSession.find.regexResultsEpoch,
                 validatesRegexReplacement: editorFindVisible && editorFindShowsReplace,
+                showsFindHighlights: showsEditorFindHighlights,
                 findMayRevealMatches: editorFindVisible && !document.showsFormattingTargetNotice
                     && (!document.editorSession.find.usesRegex || !inSplit || focusedPane == .editor),
                 findNavigation: $editorFindNavigation,

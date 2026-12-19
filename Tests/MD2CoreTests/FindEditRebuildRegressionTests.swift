@@ -1,7 +1,169 @@
 import AppKit
+import MD2Core
 import SwiftUI
 import Testing
 @testable import MD2App
+
+@MainActor
+struct EditorFindHighlightTests {
+    @Test func opaqueFindColorsMeetWCAGContrastInBothAppearances() throws {
+        func luminance(_ color: NSColor, in appearance: NSAppearance) throws -> CGFloat {
+            var resolved: NSColor?
+            appearance.performAsCurrentDrawingAppearance { resolved = color.usingColorSpace(.sRGB) }
+            let rgb = try #require(resolved)
+            #expect(rgb.alphaComponent == 1)
+            func linear(_ c: CGFloat) -> CGFloat {
+                c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent)
+                + 0.0722 * linear(rgb.blueComponent)
+        }
+
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            let appearance = try #require(NSAppearance(named: name))
+            for (style, foreground, background) in [
+                ("normal", EditorFindHighlightStyle.normalForeground, EditorFindHighlightStyle.normalBackground),
+                ("current", EditorFindHighlightStyle.currentForeground, EditorFindHighlightStyle.currentBackground)
+            ] {
+                let fg = try luminance(foreground, in: appearance)
+                let bg = try luminance(background, in: appearance)
+                let ratio = (max(fg, bg) + 0.05) / (min(fg, bg) + 0.05)
+                #expect(ratio >= 4.5, "\(name.rawValue) \(style)")
+                #expect((fg > bg) == (name == .darkAqua && style == "normal"))
+            }
+        }
+    }
+
+    private func expectNoHighlights(in layout: NSLayoutManager, length: Int) {
+        for index in 0..<length {
+            let attributes = layout.temporaryAttributes(atCharacterIndex: index, effectiveRange: nil)
+            #expect(attributes[.foregroundColor] == nil, "stray foreground at \(index)")
+            #expect(attributes[.backgroundColor] == nil, "stray background at \(index)")
+        }
+    }
+
+    @Test func navigationAndClearingPreserveMarkdownStyles() throws {
+        let source = "hit\n\n> hit\n\n[hit](url)\n\n`hit`"
+        let session = MarkdownEditorSession()
+        let view = session.loadTextView(text: source)
+        let coordinator = MarkdownEditorView.Coordinator(text: .constant(source), session: session)
+        MarkdownTextStyler.apply(to: view)
+        let storage = try #require(view.textStorage)
+        let layout = try #require(view.layoutManager)
+        let original = NSAttributedString(attributedString: storage)
+        let matches = TextSearch.matches(of: "hit", in: source)
+        try #require(matches.count == 4)
+        let quote = storage.attributes(at: matches[1].location, effectiveRange: nil)
+        let link = storage.attributes(at: matches[2].location, effectiveRange: nil)
+        let code = storage.attributes(at: matches[3].location, effectiveRange: nil)
+        #expect(quote[.foregroundColor] as? NSColor == .secondaryLabelColor)
+        #expect(link[.foregroundColor] as? NSColor == .linkColor)
+        #expect(code[.backgroundColor] != nil)
+        layout.addTemporaryAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, forCharacterRange: matches[2])
+
+        coordinator.updateFind(query: "hit", in: view)
+        coordinator.flushPendingFindRebuild(in: view)
+        for current in matches.indices {
+            if current > 0 { coordinator.navigateFind(forward: true, in: view) }
+            for (index, match) in matches.enumerated() {
+                let expected = index == current
+                    ? (EditorFindHighlightStyle.currentForeground, EditorFindHighlightStyle.currentBackground)
+                    : (EditorFindHighlightStyle.normalForeground, EditorFindHighlightStyle.normalBackground)
+                for offset in match.location..<match.upperBound {
+                    let attrs = layout.temporaryAttributes(atCharacterIndex: offset, effectiveRange: nil)
+                    #expect(attrs[.foregroundColor] as? NSColor == expected.0)
+                    #expect(attrs[.backgroundColor] as? NSColor == expected.1)
+                }
+            }
+            #expect(storage.isEqual(to: original))
+        }
+        coordinator.setFindHighlightsVisible(false, in: view)
+        expectNoHighlights(in: layout, length: storage.length)
+        coordinator.setFindHighlightsVisible(true, in: view)
+        #expect(layout.temporaryAttribute(.foregroundColor, atCharacterIndex: matches[3].location,
+                                          effectiveRange: nil) as? NSColor == EditorFindHighlightStyle.currentForeground)
+        coordinator.updateFind(query: "", in: view)
+        coordinator.flushPendingFindRebuild(in: view)
+        expectNoHighlights(in: layout, length: storage.length)
+        #expect(layout.temporaryAttribute(.underlineStyle, atCharacterIndex: matches[2].location, effectiveRange: nil) != nil)
+        #expect(storage.isEqual(to: original))
+        #expect(!session.undoManager.canUndo)
+    }
+
+    @Test(arguments: [false, true])
+    func closingAfterEditsInsideAMatchClearsFragments(rebuildFirst: Bool) throws {
+        let source = "hit [hit](url)"
+        let session = MarkdownEditorSession()
+        let view = session.loadTextView(text: source)
+        let layout = try #require(view.layoutManager)
+        let coordinator = MarkdownEditorView.Coordinator(text: .constant(source), session: session)
+        let host = NSScrollView()
+        session.host(in: host, coordinator: coordinator)
+        coordinator.updateFind(query: "hit", in: view)
+        coordinator.flushPendingFindRebuild(in: view)
+        view.insertText("X", replacementRange: NSRange(location: 1, length: 0))
+        view.insertText("🙂", replacementRange: NSRange(location: 2, length: 0))
+        coordinator.updateFind(query: "hit", in: view)
+        if rebuildFirst { coordinator.flushPendingFindRebuild(in: view) }
+        coordinator.setFindHighlightsVisible(false, in: view)
+        coordinator.flushPendingFindRebuild(in: view)
+        expectNoHighlights(in: layout, length: view.string.utf16.count)
+    }
+
+    @Test func reopeningFindDuringCompositionWaitsForCommittedText() throws {
+        let source = "hit hit"
+        let session = MarkdownEditorSession()
+        let view = session.loadTextView(text: source)
+        let layout = try #require(view.layoutManager)
+        let coordinator = MarkdownEditorView.Coordinator(text: .constant(source), session: session)
+        let host = NSScrollView()
+        session.host(in: host, coordinator: coordinator)
+        coordinator.updateFind(query: "hit", in: view)
+        coordinator.flushPendingFindRebuild(in: view)
+        coordinator.setFindHighlightsVisible(false, in: view)
+
+        view.setMarkedText("abc", selectedRange: NSRange(location: 3, length: 0),
+                           replacementRange: NSRange(location: 0, length: 3))
+        try #require(view.hasMarkedText())
+        coordinator.updateFind(query: "hit", in: view)
+        coordinator.setFindHighlightsVisible(true, in: view)
+        expectNoHighlights(in: layout, length: view.string.utf16.count)
+
+        view.insertText("字", replacementRange: view.markedRange())
+        coordinator.updateFind(query: "hit", in: view)
+        coordinator.setFindHighlightsVisible(true, in: view)
+        coordinator.flushPendingFindRebuild(in: view)
+        #expect(view.string == "字 hit")
+        #expect(layout.temporaryAttribute(.foregroundColor, atCharacterIndex: 2,
+                                          effectiveRange: nil) as? NSColor == EditorFindHighlightStyle.currentForeground)
+    }
+
+    @Test func rehostingAfterReadClearsBothTemporaryColors() throws {
+        let source = "hit hit"
+        let session = MarkdownEditorSession()
+        let view = session.loadTextView(text: source)
+        let layout = try #require(view.layoutManager)
+        let first = MarkdownEditorView.Coordinator(text: .constant(source), session: session)
+        let write = NSScrollView()
+        session.host(in: write, coordinator: first)
+        first.updateFind(query: "hit", in: view)
+        first.flushPendingFindRebuild(in: view)
+        for index in [0, 4] {
+            let attrs = layout.temporaryAttributes(atCharacterIndex: index, effectiveRange: nil)
+            #expect(attrs[.foregroundColor] != nil && attrs[.backgroundColor] != nil)
+        }
+        // An outgoing host's debounced request must not repaint the retained view.
+        first.updateFind(query: "it", in: view)
+        MarkdownEditorView.dismantleNSView(write, coordinator: first)
+        let next = MarkdownEditorView.Coordinator(text: .constant(source), session: session)
+        let returned = NSScrollView()
+        session.host(in: returned, coordinator: next)
+        first.flushPendingFindRebuild(in: view)
+        #expect(returned.documentView === view)
+        expectNoHighlights(in: layout, length: source.utf16.count)
+        #expect(!session.undoManager.canUndo)
+    }
+}
 
 /// Regression guards for rebuilding find highlights after the *document* text
 /// changes while the find bar is open. A text edit shifts or removes match
@@ -101,10 +263,6 @@ struct FindEditRebuildRegressionTests {
             .temporaryAttribute(.backgroundColor, atCharacterIndex: index, effectiveRange: nil) as? NSColor
     }
 
-    private func currentMatchColor() -> NSColor {
-        NSColor.systemOrange.withAlphaComponent(0.6)
-    }
-
     @Test func editingUnderAnOpenFindBarDoesNotJumpTheCaretToTheNextMatch() {
         var modelText = "abc abc abc"
         let coordinator = MarkdownEditorView.Coordinator(
@@ -180,8 +338,8 @@ struct FindEditRebuildRegressionTests {
                 "promotion must not move the caret")
         // The new match at 4..<7 is promoted to current (orange); the original
         // match at 0..<3 falls back to the normal highlight.
-        #expect(background(textView, at: 4) == currentMatchColor())
-        #expect(background(textView, at: 0) != currentMatchColor())
+        #expect(background(textView, at: 4) == EditorFindHighlightStyle.currentBackground)
+        #expect(background(textView, at: 0) == EditorFindHighlightStyle.normalBackground)
     }
 
     @Test func anEditAwayFromAnyMatchKeepsPositionSemanticsWithoutMovingTheCaret() {
@@ -204,7 +362,7 @@ struct FindEditRebuildRegressionTests {
 
         #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
         // The surviving match (5..<8) keeps position-based current semantics.
-        #expect(background(textView, at: 5) == currentMatchColor())
+        #expect(background(textView, at: 5) == EditorFindHighlightStyle.currentBackground)
     }
 
     @Test func replaceStillRevealsTheNextMatch() {

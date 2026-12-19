@@ -45,6 +45,8 @@
 
 ### Fixed
 
+- Keep Find matches readable in the source editor in light and dark appearances, including in Focus Mode. Closing Find restores the original syntax colors.
+
 - Keep heading sizes and weights when applying emphasis or inline code in the editor. Bold and italic can overlap, inline code keeps Markdown punctuation literal, and unfinished emphasis stops at blank lines.
 
 - See that autosave is paused in the status bar after choosing **Later**, and reopen the conflict comparison from there. Selection statistics and export interruption messages remain readable in a 720 pt window.

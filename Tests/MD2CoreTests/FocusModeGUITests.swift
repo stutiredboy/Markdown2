@@ -61,6 +61,45 @@ final class FocusModeGUITests: XCTestCase {
     }
 
     @MainActor
+    func testHiddenFindKeepsOnlyMatchedTextOpaqueOnInactiveLines() throws {
+        let harness = InteractionTestWindow()
+        defer { harness.close() }
+        harness.window.appearance = NSAppearance(named: .darkAqua)
+        harness.settings.usesFocusMode = true
+        let source = "Letter nearby\n\nLetter here"
+        harness.store.text = source
+        harness.host(ContentView(document: harness.store, settings: harness.settings, onOpen: {}))
+        let editor = try XCTUnwrap(harness.store.editorSession.textView as? MarkdownSourceTextView)
+        let first = (source as NSString).range(of: "Letter")
+        let last = (source as NSString).range(of: "Letter", options: .backwards)
+        let neighbor = (source as NSString).range(of: "nearby")
+
+        harness.store.requestFind(.show)
+        harness.spin(until: { harness.queryField != nil })
+        try harness.enterQuery("Letter")
+        harness.spin(until: { editor.selectedRange().location == first.upperBound })
+        try harness.press(.closeFind)
+        XCTAssertTrue(editor.performKeyEquivalent(with: harness.findKey()))
+        harness.spin(until: { editor.usesFocusMode && editor.selectedRange().location == last.upperBound })
+        XCTAssertEqual(editor.selectedRange().location, last.upperBound)
+        XCTAssertNil(harness.queryField)
+        let layout = try XCTUnwrap(editor.layoutManager as? CodeBlockLayoutManager)
+        XCTAssertEqual(layout.focusedCharacters?.location, last.location)
+        XCTAssertEqual(layout.temporaryAttribute(.foregroundColor, atCharacterIndex: first.location,
+                                                  effectiveRange: nil) as? NSColor, EditorFindHighlightStyle.normalForeground)
+
+        let hitRect = harness.targetRect(first, in: editor)
+        let neighborRect = harness.targetRect(neighbor, in: editor)
+        let hit = try ink(in: hitRect, editor: editor)
+        let dimmed = try ink(in: neighborRect, editor: editor)
+        harness.settings.usesFocusMode = false
+        harness.spin(until: { !editor.usesFocusMode })
+        XCTAssertGreaterThan(hit, 0.4)
+        XCTAssertEqual(hit, try ink(in: hitRect, editor: editor), accuracy: 0.02)
+        XCTAssertEqual(dimmed, 0.62 * (try ink(in: neighborRect, editor: editor)), accuracy: 0.08)
+    }
+
+    @MainActor
     func testSelectionFindAndMarkedTextInSplitWithTypewriterScrolling() throws {
         let harness = InteractionTestWindow()
         defer { harness.close() }

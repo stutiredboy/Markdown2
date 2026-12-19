@@ -3,6 +3,39 @@ import MD2Core
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Opaque sRGB pairs from PreviewTextSearch. TextKit resolves the appearance
+/// at draw time, even when an existing search doesn't need to be rebuilt.
+enum EditorFindHighlightStyle {
+    static let normalBackground = adaptive(light: 0xFFE066, dark: 0x655117)
+    static let normalForeground = adaptive(light: 0x342700, dark: 0xFFF5CF)
+    static let currentBackground = adaptive(light: 0xFFAC42, dark: 0xFFBD5C)
+    static let currentForeground = color(0x241800)
+
+    @MainActor static let normal: [NSAttributedString.Key: Any] = [
+        .backgroundColor: normalBackground, .foregroundColor: normalForeground
+    ]
+    @MainActor static let current: [NSAttributedString.Key: Any] = [
+        .backgroundColor: currentBackground, .foregroundColor: currentForeground
+    ]
+
+    static func remove(from layout: NSLayoutManager, in range: NSRange) {
+        layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: range)
+        layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
+    }
+
+    private static func adaptive(light: Int, dark: Int) -> NSColor {
+        let aqua = color(light), darkAqua = color(dark)
+        return NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? darkAqua : aqua
+        }
+    }
+
+    private static func color(_ rgb: Int) -> NSColor {
+        NSColor(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
+                blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
+    }
+}
+
 /// Fresh SwiftUI hosts can attach and acquire their size on different turns.
 /// Notify the pending selection reveal when either prerequisite changes.
 final class MarkdownEditorScrollView: NSScrollView {
@@ -101,6 +134,7 @@ struct MarkdownEditorView: NSViewRepresentable {
     var findUsesRegex = false
     var findRegexResultsEpoch: UInt64 = 0
     var validatesRegexReplacement = false
+    var showsFindHighlights = true
     /// Formatting reveal takes precedence over an automatic restored-query jump.
     var findMayRevealMatches = true
     /// A next/previous navigation request; consumed once applied.
@@ -259,6 +293,7 @@ struct MarkdownEditorView: NSViewRepresentable {
             mayReveal: findMayRevealMatches, showsReplacement: validatesRegexReplacement
         )
         context.coordinator.updateFind(query: findQuery, in: textView, revealMatches: findMayRevealMatches)
+        context.coordinator.setFindHighlightsVisible(showsFindHighlights, in: textView)
         context.coordinator.updateRegexReplacementValidation()
 
         if let formatCommand, context.coordinator.session.lastFormatToken != formatCommand.token {
@@ -421,7 +456,6 @@ struct MarkdownEditorView: NSViewRepresentable {
     /// this scroll view: the undo actions it registered target it, and the next
     /// editor re-hosts it.
     static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
-        coordinator.cancelHostedRegexWork()
         coordinator.cancelAnchorRestore()
         coordinator.session.unhost(from: scrollView, coordinator: coordinator)
     }
@@ -686,7 +720,9 @@ struct MarkdownEditorView: NSViewRepresentable {
         private var resumeAfterRegexEdit: (generation: Int, inserted: NSRange, zeroWidth: Bool)?
         private var matches: [NSRange] = []
         private var currentMatchIndex = -1
+        private var showsFindHighlights = true
         private var highlightedRanges: [NSRange] = []
+        private var pendingHighlightEdit: (original: NSRange, delta: Int)?
         /// The match currently painted in the "current match" color, so the
         /// highlight can be demoted to the normal color when the current match
         /// moves.
@@ -773,7 +809,7 @@ struct MarkdownEditorView: NSViewRepresentable {
             findGeneration += 1
             lastFindMutationWasQueryChange = false
             if session.find.usesRegex {
-                cancelRegexWork()
+                cancelFindWork()
                 session.find.invalidateRegexResults()
                 lastObservedRegexEpoch = session.find.regexResultsEpoch
             }
@@ -796,7 +832,7 @@ struct MarkdownEditorView: NSViewRepresentable {
                 lastObservedRegex = regex
                 lastObservedRegexEpoch = find.regexResultsEpoch
                 lastObservedFindIdentity = find.identity
-                if regex || wasRegex { cancelRegexWork() }
+                if regex || wasRegex { cancelFindWork() }
                 if wasRegex && !regex {
                     lastFindQuery = ""
                     matches = []
@@ -859,11 +895,9 @@ struct MarkdownEditorView: NSViewRepresentable {
             }
         }
 
-        @MainActor func cancelHostedRegexWork() {
-            if lastObservedRegex { cancelRegexWork() }
-        }
-
-        @MainActor private func cancelRegexWork() {
+        /// A delayed literal rebuild can repaint a re-hosted text view just
+        /// like a late regex result, so cancel both when the host changes.
+        @MainActor func cancelFindWork() {
             regexSearchTask?.cancel()
             regexSearchTask = nil
             regexValidationTask?.cancel()
@@ -1294,67 +1328,101 @@ struct MarkdownEditorView: NSViewRepresentable {
             pendingRegexNavigationSelection = nil
             resumeAfterRegexEdit = nil
             applyFindHighlights(in: textView)
-            if reveal { revealCurrentMatch(in: textView) }
+            if reveal && showsFindHighlights { revealCurrentMatch(in: textView) }
             appliedFindGeneration = findGeneration
             reportFindResult(immediately: immediately)
         }
 
+        /// TextKit shifts temporary attributes with the text. Coalesce edits
+        /// in the last painted coordinate space, in constant time per keystroke.
+        @MainActor func noteFindHighlightEdit(_ range: NSRange, changeInLength delta: Int) {
+            guard let last = highlightedRanges.last else { return }
+            let previous = pendingHighlightEdit
+            guard previous != nil || range.location < last.upperBound else { return }
+            let shift = (previous?.delta ?? 0) + delta
+            let start = min(previous?.original.location ?? range.location, range.location)
+            let end = max(previous?.original.upperBound ?? 0, range.upperBound - shift)
+            pendingHighlightEdit = (NSRange(start..<end), shift)
+        }
+
+        @MainActor private func rebaseFindHighlights(in layout: NSLayoutManager) {
+            guard let edit = pendingHighlightEdit else { return }
+            pendingHighlightEdit = nil
+            // An insertion inside a hit can leave two colored fragments. Clear
+            // touched hits through their new ends, retaining the prefix and
+            // shifted suffix so the diff need not repaint unchanged matches.
+            var damaged = edit.original
+            func shifted(_ range: NSRange) -> NSRange? {
+                if range.upperBound <= edit.original.location { return range }
+                if range.location >= edit.original.upperBound {
+                    return NSRange(location: range.location + edit.delta, length: range.length)
+                }
+                damaged = NSUnionRange(damaged, range)
+                return nil
+            }
+            let count = highlightedRanges.count
+            highlightedRanges = highlightedRanges.compactMap(shifted)
+            paintedCurrentRange = paintedCurrentRange.flatMap(shifted)
+            damaged.length += edit.delta
+            if count != highlightedRanges.count, damaged.length > 0 {
+                EditorFindHighlightStyle.remove(from: layout, in: damaged)
+            }
+        }
+
+        @MainActor func setFindHighlightsVisible(_ visible: Bool, in textView: NSTextView) {
+            guard showsFindHighlights != visible else { return }
+            // Marked text may already have shifted the hits without advancing
+            // the document generation. Retry showing them after composition.
+            guard !visible || !textView.hasMarkedText() else { return }
+            showsFindHighlights = visible
+            // A pending rebuild will paint its own results. Never reapply the
+            // old coordinates when reopening Find after a source edit.
+            if !visible || appliedFindGeneration == findGeneration {
+                applyFindHighlights(in: textView)
+            }
+        }
+
         @MainActor private func applyFindHighlights(in textView: NSTextView) {
             guard let layoutManager = textView.layoutManager else { return }
-            let normalColor = NSColor.systemYellow.withAlphaComponent(0.45)
-            let currentColor = NSColor.systemOrange.withAlphaComponent(0.6)
+            rebaseFindHighlights(in: layoutManager)
 
-            // Repaint only the ranges whose match membership changed. When the set
-            // is identical (navigation, or a rebuild that produced the same
-            // matches), no temporary attribute churn happens at all — only the
-            // current-match color below is touched. This keeps layout invalidation
-            // proportional to the change instead of to the whole match set.
             // Zero-width hits have no glyph range. Dense regex results keep the
             // exact index but paint only the current hit to bound TextKit work.
-            let currentRange = currentFindRange.flatMap { $0.length > 0 ? $0 : nil }
-            let painted = session.find.usesRegex
-                ? (matches.count <= 1_000 ? matches.filter { $0.length > 0 } : [currentRange].compactMap { $0 })
-                : matches
+            let currentRange = showsFindHighlights ? currentFindRange.flatMap { $0.length > 0 ? $0 : nil } : nil
+            let painted: [NSRange]
+            if !showsFindHighlights {
+                painted = []
+            } else if session.find.usesRegex {
+                painted = matches.count <= 1_000 ? matches.filter { $0.length > 0 } : [currentRange].compactMap { $0 }
+            } else {
+                painted = matches
+            }
             if highlightedRanges != painted {
                 let diff = FindHighlightDiff.diff(from: highlightedRanges, to: painted)
+                let bounds = NSRange(location: 0, length: textView.textStorage?.length ?? 0)
                 for range in diff.removed {
-                    let length = (textView.textStorage?.length ?? 0) - range.location
-                    if length > 0 {
-                        layoutManager.removeTemporaryAttribute(.backgroundColor,
-                            forCharacterRange: NSRange(location: range.location, length: min(length, range.length)))
-                    }
+                    if range == paintedCurrentRange { paintedCurrentRange = nil }
+                    let clipped = NSIntersectionRange(range, bounds)
+                    if clipped.length > 0 { EditorFindHighlightStyle.remove(from: layoutManager, in: clipped) }
                 }
+                // For bulk additions, avoid bridging a Swift dictionary for
+                // every hit. Navigation below updates just two ranges.
                 for range in diff.added {
-                    layoutManager.addTemporaryAttribute(
-                        .backgroundColor,
-                        value: normalColor,
-                        forCharacterRange: range
-                    )
+                    layoutManager.addTemporaryAttribute(.backgroundColor, value: EditorFindHighlightStyle.normalBackground,
+                                                        forCharacterRange: range)
+                    layoutManager.addTemporaryAttribute(.foregroundColor, value: EditorFindHighlightStyle.normalForeground,
+                                                        forCharacterRange: range)
                 }
-                highlightedRanges = painted
             }
+            highlightedRanges = painted
 
-            if let oldCurrent = paintedCurrentRange,
-               oldCurrent != currentRange,
-               let index = painted.firstIndex(of: oldCurrent) {
-                // Demote only while the range is still a match in the CURRENT
-                // coordinate space. A range that is no longer a match was already
-                // removed by the membership diff above; removing it again here
-                // would operate on a stale (pre-edit) range and could wipe a
-                // freshly-painted neighboring match.
-                layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: oldCurrent)
-                layoutManager.addTemporaryAttribute(
-                    .backgroundColor,
-                    value: normalColor,
-                    forCharacterRange: painted[index]
-                )
+            // Only a surviving hit can be demoted. A wholesale text replacement
+            // may have dropped the current pair even at unchanged coordinates.
+            if let oldCurrent = paintedCurrentRange, oldCurrent != currentRange {
+                layoutManager.addTemporaryAttributes(EditorFindHighlightStyle.normal, forCharacterRange: oldCurrent)
             }
             if let currentRange {
-                layoutManager.addTemporaryAttribute(
-                    .backgroundColor,
-                    value: currentColor,
-                    forCharacterRange: currentRange
-                )
+                layoutManager.addTemporaryAttributes(EditorFindHighlightStyle.current, forCharacterRange: currentRange)
             }
             paintedCurrentRange = currentRange
         }
