@@ -11,7 +11,9 @@ struct MarkdownStylePlan: Sendable {
     private let passes: [Range<Int>]
 
     private static let marker = try! NSRegularExpression(pattern: #"^\s*(?:[-*+][ \t]+(?:\[[ xX]\](?:[ \t]+|$))?|[0-9]{1,9}[.)][ \t]+)"#)
-    private static let strike = try! NSRegularExpression(pattern: #"(?<![\\~])~~(?!~)[^\r\n~]+~~(?!~)"#)
+    // A pair after a space and before a word opens the next strike. Keep
+    // padded selections and the editor's empty "~~ ~~" placeholder valid.
+    private static let strike = try! NSRegularExpression(pattern: #"(?<![\\~])~~(?!~)[^\v~]+(?:(?<!\s)~~(?!~)|~~(?!\S))"#)
     private static let link = try! NSRegularExpression(pattern: MarkdownLinkSyntax.inlineLinkPattern(input: .rawSource))
 
     init(_ text: String) {
@@ -31,7 +33,7 @@ struct MarkdownStylePlan: Sendable {
             let line = range.length == 0 ? "" : source.substring(with: range)
             let first = line.unicodeScalars.first { !CharacterSet.whitespaces.contains($0) }
             if activeFence == nil && first == nil {
-                inline.finishParagraph()
+                inline.finishParagraph(at: start)
                 continue
             }
             if activeFence != nil || first == "`" || first == "~" {
@@ -40,7 +42,7 @@ struct MarkdownStylePlan: Sendable {
                     if let fence = activeFence {
                         if first == fence.marker.unicodeScalars.first, fence.isClosed(by: line) { activeFence = nil }
                     } else {
-                        inline.finishParagraph()
+                        inline.finishParagraph(at: start)
                         activeFence = opening
                     }
                     // Shorter first keeps both starts and ends monotone.
@@ -63,36 +65,26 @@ struct MarkdownStylePlan: Sendable {
                 spans.append(Span(range: NSRange(location: start, length: marker.range.length), kind: .marker))
             }
         }
-        inline.finishParagraph()
+        inline.finishParagraph(at: source.length)
         let codeRanges = spans.compactMap { $0.kind == .code ? $0.range : nil }
         var passes = [spans.indices]
 
-        // Each pass advances through both lists once. A candidate that starts
-        // in prose but ends in (or surrounds) literal code is also discarded.
+        // No inline style may cross a fenced block.
         func appendPass(_ kind: Kind, _ ranges: [NSRange]) {
             let first = spans.count
             var blocks = codeRanges[...]
-            var literals = kind == .inlineCode ? [] : inline.code[...]
             for range in ranges {
                 while let block = blocks.first, NSMaxRange(block) <= range.location { blocks.removeFirst() }
-                while let code = literals.first, NSMaxRange(code) <= range.location { literals.removeFirst() }
                 if let block = blocks.first, NSIntersectionRange(block, range).length > 0 { continue }
-                if let code = literals.first, NSIntersectionRange(code, range).length > 0 { continue }
                 spans.append(Span(range: range, kind: kind))
             }
             passes.append(first..<spans.count)
         }
-        appendPass(.inlineCode, inline.code)
         appendPass(.bold, inline.bold)
         appendPass(.italic, inline.italic)
-        if inline.hasTilde {
-            appendPass(.strike, Self.strike.matches(in: text, range: NSRange(location: 0, length: source.length)).map(\.range))
-        }
-        if inline.hasBracket {
-            appendPass(.link, MarkdownLinkSyntax.candidateRanges(in: text).compactMap {
-                Self.link.firstMatch(in: text, options: .anchored, range: $0)?.range
-            })
-        }
+        appendPass(.inlineCode, inline.code)
+        appendPass(.strike, inline.strikes)
+        appendPass(.link, inline.links)
         self.spans = spans
         self.passes = passes
     }
@@ -100,15 +92,18 @@ struct MarkdownStylePlan: Sendable {
     /// Hold delimiter runs only until the next blank line or fence. Soft line
     /// breaks remain part of the source ranges, including both units of CRLF.
     private struct InlineStyles {
-        private let units: [UInt16]
+        private var units: [UInt16]
         var code: [NSRange] = [], bold: [NSRange] = [], italic: [NSRange] = []
-        private(set) var hasTilde = false, hasBracket = false
+        var strikes: [NSRange] = [], links: [NSRange] = []
+        private var hasTilde = false, hasBracket = false
+        private var paragraphStart: Int?
         private var runs: [(range: NSRange, closer: Int?)] = []
         private var lastTickByWidth: [Int: Int] = [:]
 
         init(_ text: String) { units = Array(text.utf16) }
 
         mutating func scanLine(_ line: NSRange) {
+            if paragraphStart == nil { paragraphStart = line.location }
             var cursor = line.location
             while cursor < NSMaxRange(line) {
                 let marker = units[cursor]
@@ -133,20 +128,20 @@ struct MarkdownStylePlan: Sendable {
             }
         }
 
-        mutating func finishParagraph() {
-            guard !runs.isEmpty else { return }
-            var openers: [NSRange] = []
+        mutating func finishParagraph(at end: Int) {
+            guard let start = paragraphStart else { return }
+            paragraphStart = nil
+            guard !runs.isEmpty || hasTilde || hasBracket else { return }
+            let firstCode = code.count
+            var openers = EmphasisOpeners()
             var index = 0
             while index < runs.count {
                 let (run, closer) = runs[index]
                 index += 1
-                var start = run.location
-                while start > 0, units[start - 1] == 92 { start -= 1 }
-                guard (run.location - start).isMultiple(of: 2) else { continue }
+                guard !isEscaped(at: run.location) else { continue }
                 if let closer {
                     code.append(NSUnionRange(run, runs[closer].range))
-                    // Literal markers cannot steal a delimiter in later prose.
-                    openers.removeAll(keepingCapacity: true)
+                    // Only delimiters inside the code span are literal.
                     index = closer + 1
                 } else if units[run.location] != 96 {
                     matchEmphasis(run, openers: &openers)
@@ -154,35 +149,118 @@ struct MarkdownStylePlan: Sendable {
             }
             runs.removeAll(keepingCapacity: true)
             lastTickByWidth.removeAll()
+            if hasTilde || hasBracket {
+                matchStrikesAndLinks(in: start..<end, firstCode: firstCode)
+                hasTilde = false
+                hasBracket = false
+            }
         }
 
-        private mutating func matchEmphasis(_ run: NSRange, openers: inout [NSRange]) {
+        private mutating func matchStrikesAndLinks(in paragraph: Range<Int>, firstCode: Int) {
+            // Hide only syntax characters in the scratch buffer, preserving UTF-16
+            // offsets. A literal ']' or '~' must not end a real label or strike.
+            for literal in code[firstCode...] {
+                for offset in literal.location..<NSMaxRange(literal) {
+                    switch units[offset] {
+                    case 40, 41, 91, 93, 126: units[offset] = 96 // ( ) [ ] ~
+                    default: break
+                    }
+                }
+            }
+            let text = String(decoding: units[paragraph], as: UTF16.self)
+            let base = paragraph.lowerBound
+            if hasTilde {
+                for match in MarkdownStylePlan.strike.matches(in: text, range: NSRange(location: 0, length: paragraph.count)) {
+                    strikes.append(NSRange(location: base + match.range.location, length: match.range.length))
+                }
+            }
+            guard hasBracket else { return }
+            for candidate in MarkdownLinkSyntax.candidateRanges(in: text) {
+                guard let match = MarkdownStylePlan.link.firstMatch(in: text, options: .anchored, range: candidate) else { continue }
+                // An unfinished '[' before code must not steal the next link.
+                let label = (base + candidate.location)..<(base + NSMaxRange(match.range(at: 1)))
+                guard let opening = label.last(where: { units[$0] == 91 && !isEscaped(at: $0) }),
+                      opening + 1 < label.upperBound else { continue }
+                links.append(NSRange(opening..<(base + NSMaxRange(match.range))))
+            }
+        }
+
+        private func isEscaped(at index: Int) -> Bool {
+            var start = index
+            while start > 0, units[start - 1] == 92 { start -= 1 }
+            return !(index - start).isMultiple(of: 2)
+        }
+
+        private func scalar(at index: Int) -> Unicode.Scalar? {
+            guard units.indices.contains(index) else { return nil }
+            if let scalar = Unicode.Scalar(units[index]) { return scalar }
+            // String.utf16 is well formed. Either adjacent unit can be the
+            // one we encounter first when looking around an ASCII delimiter.
+            let lead = UTF16.isTrailSurrogate(units[index]) ? index - 1 : index
+            return Unicode.Scalar(CFStringGetLongCharacterForSurrogatePair(units[lead], units[lead + 1]))
+        }
+
+        private struct EmphasisOpeners {
+            private struct Search: Hashable {
+                let marker: UInt16
+                let remainder: Int
+                let canOpen: Bool
+            }
+            private var lowerBounds: [Search: Int] = [:]
+            private var runs: [(range: NSRange, marker: UInt16, canClose: Bool)] = []
+
+            mutating func push(_ range: NSRange, marker: UInt16, canClose: Bool) {
+                runs.append((range, marker, canClose))
+            }
+
+            mutating func consume(marker: UInt16, length: Int, canOpen: Bool) -> NSRange? {
+                guard !runs.isEmpty else { return nil }
+                // Equivalent closers need not rescan a prefix that already failed.
+                let search = Search(marker: marker, remainder: length % 3, canOpen: canOpen)
+                let lower = lowerBounds[search] ?? 0
+                guard let index = runs[lower...].lastIndex(where: { opener in
+                    guard opener.marker == marker else { return false }
+                    // Rule of three when either run can both open and close.
+                    return !(canOpen || opener.canClose) || opener.range.length.isMultiple(of: 3)
+                        || !(opener.range.length + length).isMultiple(of: 3)
+                }) else {
+                    lowerBounds[search] = runs.count
+                    return nil
+                }
+                // Discard unmatched inner runs. A partially consumed opener
+                // may return at this index with a different length.
+                runs.removeSubrange((index + 1)...)
+                let width = min(runs[index].range.length, length)
+                runs[index].range.length -= width
+                let consumed = NSRange(location: NSMaxRange(runs[index].range), length: width)
+                if runs[index].range.length == 0 { runs.removeLast() }
+                for (key, bound) in lowerBounds where bound > index { lowerBounds[key] = index }
+                return consumed
+            }
+        }
+
+        private mutating func matchEmphasis(_ run: NSRange, openers: inout EmphasisOpeners) {
             let marker = units[run.location]
-            let before = run.location > 0 ? Unicode.Scalar(units[run.location - 1]) : nil
-            let after = NSMaxRange(run) < units.count ? Unicode.Scalar(units[NSMaxRange(run)]) : nil
+            let before = scalar(at: run.location - 1)
+            let after = scalar(at: NSMaxRange(run))
             if marker == 95, let before, let after,
                CharacterSet.alphanumerics.contains(before), CharacterSet.alphanumerics.contains(after) { return }
 
             let canOpen = NSMaxRange(run) < units.count && after?.properties.isWhitespace != true
+            let canClose = run.location > 0 && before?.properties.isWhitespace != true
             var remaining = run
-            if run.location > 0, before?.properties.isWhitespace != true {
-                while remaining.length > 0, var opener = openers.last, units[opener.location] == marker {
-                    // A single star between words in **a*b*c** opens the
-                    // inner emphasis instead of consuming half the bold pair.
-                    if canOpen, (opener.length + remaining.length).isMultiple(of: 3),
-                       !opener.length.isMultiple(of: 3) { break }
-                    openers.removeLast()
-                    let width = min(opener.length, remaining.length)
-                    let range = NSRange((NSMaxRange(opener) - width)..<(remaining.location + width))
+            if canClose {
+                while remaining.length > 0,
+                      let opener = openers.consume(marker: marker, length: remaining.length, canOpen: canOpen) {
+                    let width = opener.length
+                    let range = NSRange(opener.location..<(remaining.location + width))
                     if width >= 2 { Self.append(range, to: &bold) }
                     if !width.isMultiple(of: 2) { Self.append(range, to: &italic) }
-                    opener.length -= width
-                    if opener.length > 0 { openers.append(opener) }
                     remaining.location += width
                     remaining.length -= width
                 }
             }
-            if remaining.length > 0, canOpen { openers.append(remaining) }
+            if remaining.length > 0, canOpen { openers.push(remaining, marker: marker, canClose: canClose) }
         }
 
         // Closers arrive in end order. An outer span already supplies the same

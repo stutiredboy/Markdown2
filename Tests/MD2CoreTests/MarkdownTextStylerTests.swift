@@ -30,6 +30,8 @@ struct MarkdownTextStylerTests {
         #expect(matches(.italic, in: source) == [#"*a\*b*"#, "_also_"])
         #expect(matches(.bold, in: #"**unclosed\**"#).isEmpty)
         #expect(matches(.italic, in: #"*unclosed\*"#).isEmpty)
+        let label = #"[show \[literal](url)"#
+        #expect(matches(.link, in: label) == [label])
     }
 
     @Test func codePairsOnlyEqualMaximalRunsOutsideFences() throws {
@@ -42,16 +44,96 @@ struct MarkdownTextStylerTests {
         }
     }
 
-    @Test func discardEntireMatchesThatEnterOrSurroundCode() {
+    @Test func discardMatchesWithDelimitersInsideCode() {
         for (kind, source, valid) in [
             (MarkdownStylePlan.Kind.bold, "**a `b**` **real**", "**real**"),
             (.italic, "*a `b*` *real*", "*real*"),
-            (.bold, "__a `b` c__ __real__", "__real__"),
             (.strike, "~~a `b~~` ~~real~~", "~~real~~"),
-            (.link, "[a `b`](url) [real](ok)", "[real](ok)")
+            (.strike, "`~~a` b~~ ~~real~~", "~~real~~"),
+            (.link, "`[` [real](ok)", "[real](ok)"),
+            (.link, "`[a` b](url) [real](ok)", "[real](ok)"),
+            (.link, "[a `b](url)` [real](ok)", "[real](ok)"),
+            (.link, "[`a` `b](u`rl) [real](ok)", "[real](ok)"),
+            (.link, "[a](u`rl)` [real](ok)", "[real](ok)")
         ] {
-            #expect(matches(kind, in: source) == [valid])
+            #expect(matches(kind, in: source) == [valid], "\(source)")
         }
+    }
+
+    @Test(arguments: ["\n\n", "\r\n \t\r\n", "\r\r", "\u{2028}\u{2028}", "\n```\ncode\n```\n"])
+    func strikesAndLinksStopAtParagraphBoundaries(_ gap: String) {
+        #expect(matches(.strike, in: "~~a\(gap)b~~ ~~real~~") == ["~~real~~"])
+        #expect(matches(.link, in: "[a\(gap)b](url) [real](ok)") == ["[real](ok)"])
+        #expect(matches(.link, in: "[unfinished\(gap)[real](ok)") == ["[real](ok)"])
+    }
+
+    @Test func softBreaksInLabelsAndPaddedStrikeSelectionsRemainValid() {
+        #expect(matches(.link, in: "[a\nb](url)") == ["[a\nb](url)"])
+        #expect(matches(.strike, in: "~~ ~~ ~~old ~~ ~~ text ~~") == ["~~ ~~", "~~old ~~", "~~ text ~~"])
+    }
+
+    @Test @MainActor func outerStylesComposeWithLiteralInlineCode() throws {
+        let cases: [(MarkdownStylePlan.Kind, String, String)] = [
+            (.bold, "**Call `foo()` first**", "`foo()`"),
+            (.bold, "**a `b**` c**", "`b**`"),
+            (.bold, "__a `b` c__", "`b`"),
+            (.italic, "*see `bar`*", "`bar`"),
+            (.italic, "*a `b` c*", "`b`"),
+            (.italic, "_a `b` c_", "`b`"),
+            (.strike, "~~deprecated `oldAPI`~~", "`oldAPI`"),
+            (.strike, "~~use `x~~y` first~~", "`x~~y`"),
+            (.link, "[`ExportProfile`](url)", "`ExportProfile`"),
+            (.link, "[`arr[0]`](url)", "`arr[0]`"),
+            (.link, #"[show \[literal `v`](url)"#, "`v`"),
+            (.link, "[a `b`](url)", "`b`")
+        ]
+        let view = NSTextView()
+        let storage = try #require(view.textStorage)
+        for (kind, source, code) in cases {
+            #expect(matches(kind, in: source) == [source])
+            #expect(matches(.inlineCode, in: source) == [code])
+            view.string = source
+            MarkdownTextStyler.apply(to: view)
+            let literal = (source as NSString).range(of: code)
+            for index in 0..<storage.length {
+                let inside = NSLocationInRange(index, literal)
+                let attrs = storage.attributes(at: index, effectiveRange: nil)
+                let font = try #require(attrs[.font] as? NSFont)
+                let traits = NSFontManager.shared.traits(of: font)
+                #expect(font.isFixedPitch == inside)
+                #expect((attrs[.backgroundColor] != nil) == inside)
+                #expect(traits.contains(.boldFontMask) == (kind == .bold))
+                if !inside { #expect(traits.contains(.italicFontMask) == (kind == .italic)) }
+                #expect((attrs[.strikethroughStyle] != nil) == (kind == .strike))
+                #expect(attrs[.foregroundColor] as? NSColor == (kind == .link ? .linkColor : .labelColor))
+            }
+        }
+    }
+
+    @Test func emphasisSkipsIneligibleOpenersAndDiscardsUnclosedInnerRuns() {
+        for source in ["**bold _unclosed bold**", "__bold *unclosed bold__"] {
+            #expect(matches(.bold, in: source) == [source])
+            #expect(matches(.italic, in: source + " tail_ tail*").isEmpty)
+        }
+        let italic = "*italic _unclosed italic*"
+        #expect(matches(.italic, in: italic) == [italic])
+        // The inner double star is ruled out by the rule of three.
+        #expect(matches(.italic, in: "*outer **inner*x") == ["*outer **inner*"])
+        #expect(matches(.italic, in: "*outer a**b*") == ["*outer a**b*"])
+        #expect(matches(.italic, in: "***one** two*") == ["***one** two*"])
+    }
+
+    @Test func repeatedMismatchesDoNotHideLaterEligibleOpeners() {
+        let prefix = String(repeating: "_a x* ", count: 10_000)
+        #expect(matches(.bold, in: prefix + "**new _inner end**") == ["**new _inner end**"])
+    }
+
+    @Test func intrawordUnderscoresRecognizeSupplementaryScalars() {
+        for source in ["𠀀_a_𠀀", "𠀀_a_", "_a_𐐀", "𠀀__a__𠀀"] {
+            #expect(matches(.italic, in: source).isEmpty)
+            #expect(matches(.bold, in: source).isEmpty)
+        }
+        #expect(matches(.italic, in: "🙂_a_🙂") == ["_a_"])
     }
 
     @Test @MainActor func headingsAndTypingAttributesKeepNestedStyles() throws {
@@ -142,10 +224,11 @@ struct MarkdownTextStylerTests {
         }
     }
 
-    @Test @MainActor func chunkedHeadingMatchesFullStylingInsideEmphasisAndCode() async throws {
+    @Test(arguments: [("# ", ""), ("**Call [", "](url) first**")]) @MainActor
+    func chunkedStylingMatchesFullStylingInsideEmphasisAndCode(_ prefix: String, _ suffix: String) async throws {
         let view = NSTextView()
-        view.string = "# " + String(repeating: "a", count: 8_184) + " ***粗斜体*** `` `x` "
-            + String(repeating: "b", count: 8_200) + " ``\n正文"
+        view.string = prefix + String(repeating: "a", count: 8_184) + " ***粗斜体*** `` `x` "
+            + String(repeating: "b", count: 8_200) + " ``" + suffix + "\n正文"
         let controller = MarkdownStylingController()
         var applications = 0
         controller.schedule(in: view, didApply: { applications += 1 })
@@ -156,15 +239,23 @@ struct MarkdownTextStylerTests {
         MarkdownTextStyler.apply(to: reference)
         let storage = try #require(view.textStorage)
         #expect(storage.isEqual(to: try #require(reference.textStorage)))
+        let attrs = storage.attributes(at: 16_384, effectiveRange: nil)
+        let font = try #require(attrs[.font] as? NSFont)
+        #expect(font.isFixedPitch && NSFontManager.shared.traits(of: font).contains(.boldFontMask))
+        #expect(attrs[.backgroundColor] != nil)
+        #expect(attrs[.foregroundColor] as? NSColor == (prefix == "# " ? .labelColor : .linkColor))
     }
 
     @Test @MainActor func changedRangeMatchesFreshStylingAcrossDelimiterEdits() throws {
         let view = NSTextView()
-        view.string = "# **a *b* c** `code`\r\n\r\n**one\r\ntwo**\r\n\r\n`` `x` `` [ok](url)\n\nend"
+        view.string = "# **a *b* c** `code`\r\n\r\n**one\r\ntwo**\r\n\r\n`` `x` `` [ok](url)\n\n"
+            + "**Call\r\n[`foo()`](url) first**\n~~deprecated `oldAPI`~~\n\nend"
         let storage = try #require(view.textStorage)
         MarkdownTextStyler.apply(to: view)
         for (before, after) in [("# ", "###### "), ("*b*", "🙂"), ("one\r\n", "one\r\n \t\r\n"),
-                                ("`` `x` ``", "`` `x` `"), ("two**", "two\\**"), ("`code`", "***both***")] {
+                                ("`` `x` ``", "`` `x` `"), ("two**", "two\\**"), ("`code`", "***both***"),
+                                ("first**", "first"), ("first", "first**"), ("foo()", "🙂"),
+                                ("`🙂`](url)", "`🙂](url)`"), ("oldAPI`~~", "oldAPI~~`")] {
             let old = MarkdownStylePlan(view.string)
             let edit = (view.string as NSString).range(of: before)
             try #require(edit.location != NSNotFound)
@@ -173,6 +264,12 @@ struct MarkdownTextStylerTests {
             let changed = plan.changedRange(from: old)
             #expect(changed.length < storage.length)
             MarkdownTextStyler.apply(plan, range: changed, to: view)
+            if before == "first**" || before == "first" {
+                let position = (view.string as NSString).range(of: "foo()").location
+                let font = try #require(storage.attribute(.font, at: position, effectiveRange: nil) as? NSFont)
+                #expect(font.isFixedPitch)
+                #expect(NSFontManager.shared.traits(of: font).contains(.boldFontMask) == (after == "first**"))
+            }
             let reference = NSTextView()
             reference.string = view.string
             MarkdownTextStyler.apply(to: reference)
