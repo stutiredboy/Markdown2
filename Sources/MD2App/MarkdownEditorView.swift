@@ -2281,8 +2281,8 @@ final class MarkdownSourceTextView: NSTextView {
                   autoClosingPositions: trackedCloser(at: selectedRange().location)) else {
             let notice: L10nKey
             switch action {
-            case .paragraph: notice = .formatParagraphUnavailable
-            case .inlineCode, .strikethrough: notice = .formatInlineUnavailable
+            case .paragraph, .heading: notice = .formatParagraphUnavailable
+            case .bold, .italic, .inlineCode, .strikethrough: notice = .formatInlineUnavailable
             case .mathBlock: notice = .formatMathUnavailable
             default: return false
             }

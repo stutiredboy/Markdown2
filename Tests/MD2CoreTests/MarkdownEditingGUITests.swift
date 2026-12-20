@@ -247,13 +247,51 @@ final class MarkdownEditingGUITests: XCTestCase {
     }
 
     @MainActor
-    func testInlineCodeStrikeAndMathShortcutsKeepSelectionAndSeparateUndo() throws {
+    func testEmphasisAndHeadingShortcutsRejectUnsafeSelectionsWithoutUndo() throws {
+        let original = "**foo** and **bar**\n*foo* and *bar*\n\\**foo**\n~~~\n# comment\n~~~\n一🙂\n\n二"
+        let harness = try EditingWindow(original)
+        defer { harness.close() }
+        let editor = harness.editor
+        for (target, key, code, flags, notice) in [
+            ("**foo** and **bar**", "b", UInt16(11), NSEvent.ModifierFlags.command, L10nKey.formatInlineUnavailable),
+            ("*foo* and *bar*", "i", 34, .command, .formatInlineUnavailable),
+            ("\\**foo**", "b", 11, .command, .formatInlineUnavailable),
+            ("一🙂\n\n二", "i", 34, .command, .formatInlineUnavailable),
+            ("# comment", "0", 29, .command, .formatParagraphUnavailable),
+            ("# comment", "2", 19, [.command, .option], .formatParagraphUnavailable)
+        ] {
+            harness.store.formatRejection = nil
+            let selection = (original as NSString).range(of: target)
+            editor.setSelectedRange(selection)
+            XCTAssertTrue(editor.performKeyEquivalent(with: harness.key(key, code: code, flags: flags)))
+            XCTAssertEqual(harness.store.formatRejection, notice)
+            XCTAssertEqual(editor.selectedRange(), selection)
+            XCTAssertTrue(editor.string.utf16.elementsEqual(original.utf16))
+            XCTAssertTrue(harness.store.text.utf16.elementsEqual(original.utf16))
+            XCTAssertFalse(harness.store.undoManager.canUndo)
+        }
+
+        editor.setSelectedRange((original as NSString).range(of: "一🙂\n\n二"))
+        XCTAssertTrue(editor.performKeyEquivalent(with: harness.key("2", code: 19, flags: [.command, .option])))
+        harness.spin()
+        XCTAssertNil(harness.store.formatRejection)
+        XCTAssertEqual(harness.store.text, original.replacingOccurrences(of: "一🙂\n\n二", with: "## 一🙂\n\n## 二"))
+        harness.store.undoManager.undo()
+        harness.spin()
+        XCTAssertEqual(harness.store.text, original)
+        XCTAssertFalse(harness.store.undoManager.canUndo)
+    }
+
+    @MainActor
+    func testInlineAndMathShortcutsKeepSelectionAndSeparateUndo() throws {
         let original = "中文🙂"
         let harness = try EditingWindow(original)
         defer { harness.close() }
         let editor = harness.editor
         for (key, code, flags, expected) in [
-            ("k", UInt16(40), NSEvent.ModifierFlags([.command, .option]), "`中文🙂`"),
+            ("b", UInt16(11), NSEvent.ModifierFlags.command, "**中文🙂**"),
+            ("i", 34, .command, "*中文🙂*"),
+            ("k", 40, [.command, .option], "`中文🙂`"),
             ("x", 7, [.command, .shift], "~~中文🙂~~"),
             ("b", 11, [.command, .option], "$$中文🙂$$")
         ] {
@@ -265,6 +303,7 @@ final class MarkdownEditingGUITests: XCTestCase {
             harness.store.undoManager.undo()
             harness.spin()
             XCTAssertEqual(harness.store.text, original)
+            XCTAssertFalse(harness.store.undoManager.canUndo)
         }
     }
 
@@ -375,6 +414,7 @@ final class MarkdownEditingGUITests: XCTestCase {
             XCTAssertFalse(harness.store.editorSession.textView(editor, doCommandBy: selector), "\(selector) must reach the input method")
         }
         XCTAssertFalse(editor.performMarkdownAction(.bold))
+        XCTAssertFalse(editor.performMarkdownAction(.heading(2)))
         harness.store.requestFormat(.italic)
         XCTAssertNil(harness.store.formatCommand)
         XCTAssertEqual(editor.markedRange(), markedRange)

@@ -98,6 +98,16 @@ struct MarkdownEditingTests {
         Example("**«word»**", .italic, "***«word»***"),
         Example("***«word»***", .italic, "**«word»**"),
         Example("«**word**»", .italic, "*«**word**»*"),
+        Example("*«**word**»*", .italic, "«**word**»"),
+        Example("«***word***»", .italic, "«**word**»"),
+        Example("«***word***»", .bold, "«*word*»"),
+        Example("***«word»***", .bold, "*«word»*"),
+        Example("«**有 *斜体* 🙂**»", .bold, "«有 *斜体* 🙂»"),
+        Example("«*有 **粗体** 🙂*»", .italic, "«有 **粗体** 🙂»"),
+        Example("«*2 * 3*»", .italic, "«2 * 3»"),
+        Example(#"«*a \* b*»"#, .italic, #"«a \* b»"#),
+        Example(#"«**a \** b**»"#, .bold, #"«a \** b»"#),
+        Example(#"\\**«字🙂»**"#, .bold, #"\\«字🙂»"#),
         Example("«label»", .link, "[label](¦)"),
         Example("«label»", .link, "[«label»](https://example.com)", clipboard: "https://example.com"),
         Example("«label»", .link, "[«label»](https://example.com/a%28b%29)", clipboard: "https://example.com/a(b)"),
@@ -111,6 +121,13 @@ struct MarkdownEditingTests {
         Example("## 正文¦", .heading(4), "#### 正文¦"),
         Example("> - 标题¦", .heading(2), "> - ## 标题¦"),
         Example("«one\ntwo\n»three", .heading(1), "# «one\n# two\n»three"),
+        Example("¦", .heading(2), "## ¦"),
+        Example("«a\n\nb»", .heading(2), "## «a\n\n## b»"),
+        Example("«\t\n标题\n    »", .heading(2), "«\t\n## 标题\n    »"),
+        Example("前🙂\r\n«一🙂\r\n \t\r\n二\r»三", .heading(2), "前🙂\r\n## «一🙂\r\n \t\r\n## 二\r»三"),
+        Example("«## 一\r\r## 二»", .heading(0), "«一\r\r二»"),
+        Example("100. 父项\n     子项¦", .heading(2), "100. 父项\n     ## 子项¦"),
+        Example("```\n# code\n```\n正文¦", .heading(2), "```\n# code\n```\n## 正文¦"),
         Example("¦", .codeBlock, "```\n¦\n```"),
         Example("«let x = 1»", .codeBlock, "```\n«let x = 1»\n```"),
         Example("«```»", .codeBlock, "````\n«```»\n````"),
@@ -157,6 +174,43 @@ struct MarkdownEditingTests {
     func nativeFallback(_ example: (String, MarkdownEditing.Action)) {
         let input = fixture(example.0)
         #expect(MarkdownEditing.edit(input.text, selection: input.selection, action: example.1) == nil)
+    }
+
+    @Test(arguments: [
+        ("«**foo** and **bar**»", MarkdownEditing.Action.bold),
+        ("**«foo** and **bar»**", .bold),
+        ("**foo**« and »**bar**", .bold),
+        ("«*foo* and *bar*»", .italic),
+        ("*«foo* and *bar»*", .italic),
+        ("*foo«* and *»bar*", .italic),
+        ("前🙂«***一*** 和 ***二***»", .italic),
+        (#"«\**foo**»"#, .bold),
+        (#"\«**foo**»"#, .bold),
+        (#"\**«foo»**"#, .bold),
+        (#"\*«foo»*"#, .italic),
+        (#"«**foo\**»"#, .bold),
+        (#"*«foo\»*"#, .italic)
+    ])
+    func rejectsAmbiguousEmphasis(_ marked: String, _ action: MarkdownEditing.Action) {
+        let input = fixture(marked)
+        #expect(MarkdownEditing.edit(input.text, selection: input.selection, action: action) == nil)
+    }
+
+    @Test(arguments: [
+        "```python\n# comment¦\n```", "```swift\nlet x¦ = 1\n```",
+        "~~~python\r\n# comment¦\r\n~~~", "~~~js\rconst x¦ = 1\r~~~",
+        "    # comment¦", "\tlet x¦ = 1", "-     # comment¦",
+        "- parent\n\n      # comment¦", "> ```\n> # comment¦\n> ```",
+        "- ~~~\n«  \n正文»",
+        "```python¦\n# comment\n```", "```\ncode\n```¦", "~~~\ncode\n~~~~¦",
+        "«before\n> ~~~\n> code»\n> ~~~", "«before\r\n\r\n    # comment\r\nafter»",
+        "« \n\t\n»after"
+    ])
+    func headingsRejectCodeAndAllBlankSelections(_ marked: String) {
+        let input = fixture(marked)
+        for level in [0, 2] {
+            #expect(MarkdownEditing.edit(input.text, selection: input.selection, action: .heading(level)) == nil)
+        }
     }
 
     @Test func malformedAndSurrogateSplittingRangesAreRejected() {

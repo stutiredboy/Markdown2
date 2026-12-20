@@ -43,10 +43,32 @@ struct WritingWorkflowTests {
             #expect(edit.replacement == expected)
             #expect(edit.selection == NSRange(location: 0, length: expected.utf16.count))
         }
-        for action in [MarkdownEditing.Action.strikethrough, .inlineCode] {
-            #expect(MarkdownEditing.edit("a\nb", selection: NSRange(location: 0, length: 3), action: action) == nil)
-        }
         #expect(MarkdownEditing.edit("$$x$$", selection: NSRange(location: 0, length: 5), action: .mathBlock) == nil)
+    }
+
+    @Test(arguments: ["\n", "\n\n", "\r\n", "\r", "\u{2028}"])
+    func inlineCommandsRejectLineBreaks(_ ending: String) {
+        let source = "中🙂" + ending + "文"
+        let selection = NSRange(location: 0, length: source.utf16.count)
+        for action in [MarkdownEditing.Action.bold, .italic, .strikethrough, .inlineCode] {
+            #expect(MarkdownEditing.edit(source, selection: selection, action: action) == nil)
+        }
+    }
+
+    @Test(arguments: [(MarkdownEditing.Action.bold, "**"), (.italic, "*")])
+    func emphasisRoundTripsUTF16Selections(_ action: MarkdownEditing.Action, _ marker: String) throws {
+        let prefix = "前🙂\r\n"
+        let value = "中文🙂e\u{301}"
+        let source = prefix + value + "后"
+        let selection = NSRange(location: prefix.utf16.count, length: value.utf16.count)
+        let edit = try #require(MarkdownEditing.edit(source, selection: selection, action: action))
+        let result = (source as NSString).replacingCharacters(in: edit.range, with: edit.replacement)
+        #expect(result.utf16.elementsEqual((prefix + marker + value + marker + "后").utf16))
+        #expect((result as NSString).substring(with: edit.selection).utf16.elementsEqual(value.utf16))
+        let toggle = try #require(MarkdownEditing.edit(result, selection: edit.selection, action: action))
+        let restored = (result as NSString).replacingCharacters(in: toggle.range, with: toggle.replacement)
+        #expect(restored.utf16.elementsEqual(source.utf16))
+        #expect(toggle.selection == selection)
     }
 
     @Test func mathBlockUsesDocumentLineEndingsAndSelectsOnlyTeX() throws {
