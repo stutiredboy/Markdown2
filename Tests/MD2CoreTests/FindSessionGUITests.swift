@@ -291,6 +291,12 @@ final class FindSessionGUITests: XCTestCase {
         XCTAssertEqual(harness.queryField?.stringValue, "needle")
         try harness.press(.closeFind)
 
+        // Closing Read Find cancels the transfer of highlights. A new hidden
+        // search must still carry the saved query into the source pane.
+        XCTAssertTrue(web.performKeyEquivalent(with: harness.findKey()))
+        try harness.waitForPage("\(PreviewFindRanges.currentIndex) === 1",
+                                in: web, context: "Cmd-G resumes the closed Read search")
+        XCTAssertNil(harness.queryField)
         harness.store.requestMode(.split)
         try waitForSourceMatch(endingAt: 6, in: harness)
         harness.store.requestFind(.next)

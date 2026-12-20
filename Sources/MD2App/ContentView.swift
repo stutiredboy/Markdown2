@@ -122,20 +122,22 @@ enum OutlineMoveDirection {
     case down
 }
 
-/// What Esc does in a document surface: a visible find bar is always dismissed
-/// first — the mode gesture never fires while one is shown — and only a
-/// subsequent Esc (no bar visible) switches single-pane write mode to preview.
-/// Read mode and Side by Side have no Esc mode gesture.
+/// Esc dismisses an open Find bar first. With the bar closed, source
+/// highlights from Cmd-G take precedence over the Write → Read gesture.
 enum EscAction: Equatable {
     case dismissFind
+    case clearFindHighlights
     case switchToPreview
     case none
 }
 
 enum EscRouting {
-    static func action(findBarVisible: Bool, mode: EditorMode) -> EscAction {
+    static func action(findBarVisible: Bool, hasFindHighlights: Bool, mode: EditorMode) -> EscAction {
         if findBarVisible {
             return .dismissFind
+        }
+        if hasFindHighlights && mode != .read {
+            return .clearFindHighlights
         }
         return mode == .write ? .switchToPreview : .none
     }
@@ -408,7 +410,6 @@ struct ContentView: View {
                 formulaSheet.dismiss()
                 formulaFocus = nil
             }
-            if mode == .read { showsEditorFindHighlights = false }
             setEditorFindQuery(lastFindQuery)
             previewFindQuery = lastFindQuery
             clickedOutlineHeadingID = nil
@@ -764,13 +765,16 @@ struct ContentView: View {
         document.previewJumpAnchor = previewAnchor
     }
 
-    /// Esc pressed in the editor text: a visible find bar closes (keeping the
-    /// document in its mode, focus back in the editor); only a subsequent Esc
-    /// performs the single-pane write→preview gesture. Split never switches.
-    private func handleEditorEscape() {
-        switch EscRouting.action(findBarVisible: editorFindVisible, mode: mode) {
+    private func handleEditorEscape(hasFindHighlights: Bool) {
+        switch EscRouting.action(
+            findBarVisible: editorFindVisible,
+            hasFindHighlights: showsEditorFindHighlights && hasFindHighlights,
+            mode: mode
+        ) {
         case .dismissFind:
             dismissEditorFind(refocusEditor: true)
+        case .clearFindHighlights:
+            showsEditorFindHighlights = false
         case .switchToPreview:
             requestMode(.read)
         case .none:
@@ -782,7 +786,9 @@ struct ContentView: View {
     /// reports whether the key was consumed (an unconsumed Esc stays available
     /// to the system, e.g. exiting full screen).
     private func handlePreviewEscape() -> Bool {
-        guard EscRouting.action(findBarVisible: previewFindVisible, mode: mode) == .dismissFind else {
+        guard EscRouting.action(
+            findBarVisible: previewFindVisible, hasFindHighlights: false, mode: mode
+        ) == .dismissFind else {
             return false
         }
         dismissPreviewFind(refocusPreview: true)
@@ -904,6 +910,10 @@ struct ContentView: View {
     }
 
     private func dismissPreviewFind(refocusPreview: Bool = false) {
+        // Mode changes call this with the destination mode already set. Entering
+        // Read or closing Find there clears the flag. Leaving Read with an
+        // active search carries it into the editor.
+        if mode == .read { showsEditorFindHighlights = false }
         if focusedFindPane == .preview { focusedFindPane = nil }
         previewFindVisible = false
         previewFindNavigation = nil
@@ -1323,7 +1333,7 @@ struct ContentView: View {
                     clickedOutlineHeadingID = nil
                     if inSplit { markEditorEditInSplit(caretLine: caretLine) }
                 },
-                onEnterPreview: { handleEditorEscape() },
+                onEscape: handleEditorEscape,
                 findQuery: $editorFindQuery,
                 findOptions: document.editorSession.find.options,
                 findScope: document.editorSession.find.scope,

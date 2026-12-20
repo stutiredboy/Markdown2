@@ -121,10 +121,9 @@ struct MarkdownEditorView: NSViewRepresentable {
     /// triggers markdown rendering. Reports the 1-based source line of the caret
     /// after the edit so Side by Side can follow the editing position.
     var onTextEdit: (_ caretLine: Int) -> Void = { _ in }
-    /// Called when the user presses Esc in the editor text. The owner decides
-    /// what it means (dismiss a visible find bar first, else the single-pane
-    /// switch-to-preview gesture).
-    var onEnterPreview: () -> Void = {}
+    /// Report what Find has painted when Esc is pressed. A search can be
+    /// active with no visible hits, including zero-width regex matches.
+    var onEscape: (_ hasFindHighlights: Bool) -> Void = { _ in }
     /// The current edit-mode find query.
     @Binding var findQuery: String
     // Value inputs make option/scope mutations observable to SwiftUI even when
@@ -246,7 +245,7 @@ struct MarkdownEditorView: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.onSelectionChange = onSelectionChange
-        context.coordinator.onEnterPreview = onEnterPreview
+        context.coordinator.onEscape = onEscape
         context.coordinator.onAnchorLineChange = onAnchorLineChange
         context.coordinator.onTextEdit = onTextEdit
         context.coordinator.onFindShortcut = onFindShortcut
@@ -442,7 +441,7 @@ struct MarkdownEditorView: NSViewRepresentable {
     func makeCoordinator() -> Coordinator {
         let coordinator = Coordinator(text: $text, session: session ?? MarkdownEditorSession())
         coordinator.onSelectionChange = onSelectionChange
-        coordinator.onEnterPreview = onEnterPreview
+        coordinator.onEscape = onEscape
         coordinator.onAnchorLineChange = onAnchorLineChange
         coordinator.onTextEdit = onTextEdit
         coordinator.onFindShortcut = onFindShortcut
@@ -554,7 +553,7 @@ struct MarkdownEditorView: NSViewRepresentable {
         var isApplyingStyle = false
         var usesTypewriterScrolling = false
         var initializesCaretFromAnchor = false
-        var onEnterPreview: () -> Void = {}
+        var onEscape: (_ hasFindHighlights: Bool) -> Void = { _ in }
         var onAnchorLineChange: (_ line: Int, _ drivesPreviewSync: Bool) -> Void = { _, _ in }
         var onTextEdit: (_ caretLine: Int) -> Void = { _ in }
         var onSelectionChange: (EditorSelection) -> Void = { _ in }
@@ -1922,11 +1921,10 @@ struct MarkdownEditorView: NSViewRepresentable {
             if let sourceView = textView as? MarkdownSourceTextView,
                sourceView.handleMarkdownCommand(commandSelector) { return true }
             // Esc maps to cancelOperation: in the standard key bindings.
-            // Intercept it here so the owner can route it (dismiss find /
-            // switch to preview) instead of triggering the text view's
-            // default completion behaviour.
+            // Let the owner handle Find and the Write → Read gesture before
+            // the text view's default completion behaviour.
             if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-                onEnterPreview()
+                onEscape(!highlightedRanges.isEmpty)
                 return true
             }
             return false

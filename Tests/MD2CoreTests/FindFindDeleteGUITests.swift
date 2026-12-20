@@ -31,10 +31,6 @@ final class FindFindDeleteGUITests: XCTestCase {
         let layout = try XCTUnwrap(editor.layoutManager)
         let matches = TextSearch.matches(of: "hit", in: source)
         guard matches.count == 3 else { return XCTFail("The fixture must have three hits") }
-        func hasColor(at index: Int) -> Bool {
-            let attrs = layout.temporaryAttributes(atCharacterIndex: index, effectiveRange: nil)
-            return attrs[.foregroundColor] != nil || attrs[.backgroundColor] != nil
-        }
 
         harness.store.requestFind(.show)
         harness.spin(until: { harness.queryField != nil })
@@ -43,13 +39,13 @@ final class FindFindDeleteGUITests: XCTestCase {
         harness.store.requestFind(.next)
         harness.spin(until: { editor.selectedRange().location == matches[1].upperBound })
         XCTAssertEqual(editor.selectedRange(), NSRange(location: matches[1].upperBound, length: 0))
-        XCTAssertTrue(matches.allSatisfy { hasColor(at: $0.location) })
+        XCTAssertTrue(matches.allSatisfy { layout.hasTemporaryColor(at: $0.location) })
         try harness.press(.closeFind)
-        XCTAssertFalse((0..<source.utf16.count).contains(where: hasColor))
+        XCTAssertFalse((0..<source.utf16.count).contains(where: layout.hasTemporaryColor))
         XCTAssertTrue(editor.performKeyEquivalent(with: harness.findKey()))
         harness.spin(until: { editor.selectedRange().location == matches[2].upperBound })
         XCTAssertEqual(editor.selectedRange(), NSRange(location: matches[2].upperBound, length: 0))
-        XCTAssertTrue(hasColor(at: matches[2].location))
+        XCTAssertTrue(layout.hasTemporaryColor(at: matches[2].location))
         XCTAssertNil(harness.queryField)
 
         harness.store.requestMode(.read)
@@ -60,10 +56,157 @@ final class FindFindDeleteGUITests: XCTestCase {
         XCTAssertIdentical(editor.window, harness.window)
         // Watch past the 150 ms debounce so a restored query cannot repaint
         // the source immediately after the new host cleared it.
-        harness.spin(until: { hasColor(at: matches[0].location) }, timeout: 0.4)
-        XCTAssertFalse((0..<source.utf16.count).contains(where: hasColor))
+        harness.spin(until: { layout.hasTemporaryColor(at: matches[0].location) }, timeout: 0.4)
+        XCTAssertFalse((0..<source.utf16.count).contains(where: layout.hasTemporaryColor))
         XCTAssertFalse(harness.store.isDirty)
         XCTAssertFalse(harness.store.undoManager.canUndo)
+    }
+
+    @MainActor
+    func testEscapeClearsHiddenFindHighlightsInWriteAndSplit() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MD2_RUN_GUI_TESTS"] == "1",
+                          "Set MD2_RUN_GUI_TESTS=1 to run this source Find test.")
+        let source = "hit one\n\nhit two\n\nhit three"
+        let matches = TextSearch.matches(of: "hit", in: source)
+        guard matches.count == 3 else { return XCTFail("The fixture must have three hits") }
+        let offsets = 0..<source.utf16.count
+        for mode in [EditorMode.split, .write] {
+            let harness = InteractionTestWindow()
+            defer { harness.close() }
+            harness.settings.newDocumentMode = mode
+            harness.store.text = source
+            harness.host(ContentView(document: harness.store, settings: harness.settings, onOpen: {}))
+            let editor = try XCTUnwrap(harness.store.editorSession.textView)
+            let layout = try XCTUnwrap(editor.layoutManager)
+            let escape = try escapeKey(in: harness.window)
+            XCTAssertTrue(harness.window.makeFirstResponder(editor))
+            harness.store.requestFind(.show)
+            harness.spin(until: { harness.queryField != nil })
+            try harness.enterQuery("hit")
+            harness.spin(until: { editor.selectedRange().location == matches[0].upperBound })
+            XCTAssertTrue(matches.allSatisfy { layout.hasTemporaryColor(at: $0.location) })
+            XCTAssertTrue(harness.window.makeFirstResponder(editor))
+            editor.keyDown(with: escape)
+            harness.spin(until: { harness.queryField == nil })
+            XCTAssertNil(harness.queryField)
+            XCTAssertFalse(offsets.contains(where: layout.hasTemporaryColor))
+
+            // Each new shortcut must resume at the match left by the last Escape.
+            for (previous, index) in [(false, 1), (false, 2), (true, 1)] {
+                XCTAssertTrue(editor.performKeyEquivalent(with: harness.findKey(previous: previous)))
+                let caret = NSRange(location: matches[index].upperBound, length: 0)
+                harness.spin(until: { editor.selectedRange() == caret })
+                XCTAssertEqual(editor.selectedRange(), caret)
+                XCTAssertTrue(matches.allSatisfy { layout.hasTemporaryColor(at: $0.location) })
+                XCTAssertNil(harness.queryField)
+                editor.keyDown(with: escape)
+                harness.spin(until: { editor.window == nil || !offsets.contains(where: layout.hasTemporaryColor) })
+                XCTAssertFalse(offsets.contains(where: layout.hasTemporaryColor), mode.rawValue)
+                XCTAssertEqual(editor.selectedRange(), caret)
+                let window = try XCTUnwrap(editor.window, mode.rawValue)
+                XCTAssertIdentical(window, harness.window)
+                XCTAssertIdentical(window.firstResponder, editor)
+                XCTAssertEqual(harness.descendants(WKWebView.self).isEmpty, mode == .write)
+                XCTAssertNil(harness.queryField)
+            }
+
+            editor.keyDown(with: escape)
+            if mode == .write {
+                harness.spin(until: { editor.window == nil && !harness.descendants(WKWebView.self).isEmpty })
+                XCTAssertNil(editor.window)
+                XCTAssertFalse(harness.descendants(WKWebView.self).isEmpty)
+            } else {
+                harness.spin()
+                XCTAssertIdentical(editor.window, harness.window)
+                XCTAssertFalse(harness.descendants(WKWebView.self).isEmpty)
+            }
+        }
+    }
+
+    @MainActor
+    func testEscapeAfterHiddenNavigationWithoutPaintGoesStraightToRead() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MD2_RUN_GUI_TESTS"] == "1",
+                          "Set MD2_RUN_GUI_TESTS=1 to run this source Find test.")
+        for query in ["missing", "(?=hit)"] {
+            let harness = InteractionTestWindow()
+            defer { harness.close() }
+            harness.store.text = "hit hit"
+            let find = harness.store.editorSession.find
+            find.usesRegex = true
+            harness.host(ContentView(document: harness.store, settings: harness.settings, onOpen: {}))
+            let editor = try XCTUnwrap(harness.store.editorSession.textView)
+            harness.store.requestFind(.show)
+            harness.spin(until: { harness.queryField != nil })
+            try harness.enterQuery(query)
+            harness.spin(until: { find.regexStatus == .ready })
+            XCTAssertEqual(find.regexStatus, .ready)
+            try harness.press(.closeFind)
+            XCTAssertTrue(editor.performKeyEquivalent(with: harness.findKey()))
+            if query == "(?=hit)" {
+                harness.spin(until: { editor.selectedRange().location == 4 })
+                XCTAssertEqual(editor.selectedRange(), NSRange(location: 4, length: 0))
+            }
+            let layout = try XCTUnwrap(editor.layoutManager)
+            XCTAssertFalse((0..<editor.string.utf16.count).contains(where: layout.hasTemporaryColor))
+            XCTAssertNil(harness.queryField)
+            editor.keyDown(with: try escapeKey(in: harness.window))
+            harness.spin(until: { editor.window == nil && !harness.descendants(WKWebView.self).isEmpty })
+            XCTAssertNil(editor.window, query)
+            XCTAssertFalse(harness.descendants(WKWebView.self).isEmpty, query)
+        }
+    }
+
+    @MainActor
+    func testClosingReadFindPreventsHighlightsWhenSwitchingToWrite() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MD2_RUN_GUI_TESTS"] == "1",
+                          "Set MD2_RUN_GUI_TESTS=1 to run this preview Find test.")
+        let source = "hit one\n\nhit two\n\nhit three"
+        for useEscape in [true, false] {
+            let harness = InteractionTestWindow()
+            defer { harness.close() }
+            harness.settings.newDocumentMode = .read
+            harness.store.text = source
+            harness.host(ContentView(document: harness.store, settings: harness.settings, onOpen: {}))
+            harness.spin(until: { !harness.descendants(WKWebView.self).isEmpty })
+            let web = try XCTUnwrap(harness.descendants(WKWebView.self).first)
+            harness.store.requestFind(.show)
+            harness.spin(until: { harness.queryField != nil })
+            try harness.enterQuery("hit")
+            try harness.waitForPage("\(PreviewFindRanges.count) === 3", in: web, context: "Read found all three hits")
+            if useEscape {
+                XCTAssertTrue(web.performKeyEquivalent(with: try escapeKey(in: harness.window)))
+                harness.spin(until: { harness.queryField == nil })
+                XCTAssertNil(harness.queryField)
+            } else {
+                try harness.press(.closeFind)
+            }
+
+            harness.store.requestMode(.write)
+            harness.spin(until: { harness.store.editorSession.textView?.window === harness.window && web.window == nil })
+            let editor = try XCTUnwrap(harness.store.editorSession.textView)
+            XCTAssertIdentical(editor.window, harness.window)
+            XCTAssertNil(web.window)
+            XCTAssertEqual(editor.string, source)
+            let layout = try XCTUnwrap(editor.layoutManager)
+            // Watch the entire source past the 150 ms query rebuild.
+            let offsets = 0..<source.utf16.count
+            harness.spin(until: { offsets.contains(where: layout.hasTemporaryColor) }, timeout: 0.4)
+            XCTAssertFalse(offsets.contains(where: layout.hasTemporaryColor), "useEscape = \(useEscape)")
+            XCTAssertNil(harness.queryField)
+
+            // Dismissal suppresses the paint but preserves the query for Cmd-G.
+            XCTAssertTrue(editor.performKeyEquivalent(with: harness.findKey()))
+            harness.spin(until: { layout.hasTemporaryColor(at: 0) })
+            XCTAssertTrue(layout.hasTemporaryColor(at: 0))
+            XCTAssertNil(harness.queryField)
+        }
+    }
+
+    @MainActor
+    private func escapeKey(in window: NSWindow) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
     }
 
     @MainActor
@@ -387,6 +530,13 @@ final class FindFindDeleteGUITests: XCTestCase {
     private static func seconds(_ duration: Duration) -> Double {
         let components = duration.components
         return Double(components.seconds) + Double(components.attoseconds) / 1e18
+    }
+}
+
+private extension NSLayoutManager {
+    func hasTemporaryColor(at index: Int) -> Bool {
+        let attrs = temporaryAttributes(atCharacterIndex: index, effectiveRange: nil)
+        return attrs[.foregroundColor] != nil || attrs[.backgroundColor] != nil
     }
 }
 

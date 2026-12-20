@@ -331,7 +331,8 @@ final class DocumentStatusBarGUITests: XCTestCase {
         try files.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? files.removeItem(at: root) }
         let source = root.appendingPathComponent("Short.md")
-        try "# Short\n\nTwo words\n".write(to: source, atomically: true, encoding: .utf8)
+        let markdown = "# Short\n\nTwo words\n"
+        try markdown.write(to: source, atomically: true, encoding: .utf8)
         let app = try await FolderTestApplication.launch(in: root, arguments: [source.path], presentationMode: .split)
         defer { app.close() }
         let window = try app.documentWindow(source, focused: true)
@@ -355,7 +356,7 @@ final class DocumentStatusBarGUITests: XCTestCase {
             }
             return nil
         }
-        func click(in surface: AXUIElement, stage: String, bounds: () throws -> CGRect) throws {
+        func click(in surface: AXUIElement, stage: String, count: Int = 1, bounds: () throws -> CGRect) throws {
             try app.activateForInput()
             _ = try app.documentWindow(source, focused: true)
             let pane = try XCTUnwrap(splitChild(containing: surface), stage)
@@ -369,45 +370,48 @@ final class DocumentStatusBarGUITests: XCTestCase {
                       let hit, let hitPane = splitChild(containing: hit), CFEqual(hitPane, pane) else { return nil }
                 return surface
             }
-            for kind: CGEventType in [.leftMouseDown, .leftMouseUp] {
-                let event = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: kind,
-                                                  mouseCursorPosition: point, mouseButton: .left))
-                event.setIntegerValueField(.mouseEventClickState, value: 1)
-                event.post(tap: .cghidEventTap)
+            for clickNumber in 1...count {
+                for kind: CGEventType in [.leftMouseDown, .leftMouseUp] {
+                    let event = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: kind,
+                                                      mouseCursorPosition: point, mouseButton: .left))
+                    event.setIntegerValueField(.mouseEventClickState, value: Int64(clickNumber))
+                    event.post(tap: .cghidEventTap)
+                }
             }
         }
 
-        // The full NSTextView frame may extend outside its clip view. Use the
-        // actual glyph bounds and wait for the mouse-delivered caret, so the
-        // initial click has reached AppKit before setting the selection by AX.
-        func clickSource(_ stage: String) throws {
-            var target = CFRange(location: 13, length: 5) // "words" in "# Short\n\nTwo words\n".
+        // A caret can appear on mouse-down while AppKit is still tracking the
+        // click. Double-click the word to select it so a late mouse-up cannot
+        // overwrite a separate accessibility selection.
+        func clickSource(_ word: String, count: Int, stage: String) throws {
+            let wordRange = (markdown as NSString).range(of: word)
+            var target = CFRange(location: wordRange.location, length: wordRange.length)
             let range = try XCTUnwrap(AXValueCreate(.cfRange, &target))
-            try click(in: editor, stage: stage) {
+            try click(in: editor, stage: stage, count: count) {
                 var value: CFTypeRef?
                 guard AXUIElementCopyParameterizedAttributeValue(editor, kAXBoundsForRangeParameterizedAttribute as CFString,
                       range, &value) == .success, let value, CFGetTypeID(value) == AXValueGetTypeID() else { return .zero }
                 var rect = CGRect.zero
                 return AXValueGetValue(value as! AXValue, .cgRect, &rect) ? rect : .zero
             }
-            _ = try app.waitFor("a focused source caret inside 'words' after \(stage)") {
+            _ = try app.waitFor("the focused source range at '\(word)' after \(stage)") {
                 guard let focused = app.focusedElement, CFEqual(focused, editor),
                       let value = app.attribute(kAXSelectedTextRangeAttribute, of: editor),
                       CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
-                var caret = CFRange()
-                guard AXValueGetValue(value as! AXValue, .cfRange, &caret), caret.length == 0,
-                      (target.location...target.location + target.length).contains(caret.location) else { return nil }
+                var selected = CFRange()
+                guard AXValueGetValue(value as! AXValue, .cfRange, &selected) else { return nil }
+                if count == 2 {
+                    guard selected.location == target.location, selected.length == target.length,
+                          app.attribute(kAXSelectedTextAttribute, of: editor) as? String == word else { return nil }
+                } else {
+                    guard selected.length == 0,
+                          (wordRange.location...wordRange.upperBound).contains(selected.location) else { return nil }
+                }
                 return editor
             }
         }
 
-        try clickSource("initial source selection setup")
-        var selection = CFRange(location: 9, length: 3)
-        let value = try XCTUnwrap(AXValueCreate(.cfRange, &selection))
-        XCTAssertEqual(AXUIElementSetAttributeValue(editor, kAXSelectedTextRangeAttribute as CFString, value), .success)
-        _ = try app.waitFor("the native source selection before the preview click") {
-            app.attribute(kAXSelectedTextAttribute, of: editor) as? String == "Two" ? editor : nil
-        }
+        try clickSource("Two", count: 2, stage: "initial source selection setup")
         _ = try app.element("document-selection-count", in: window)
         try click(in: web, stage: "preview paragraph") { try app.frame(of: paragraph) }
         _ = try app.element("document-reading-time", in: window)
@@ -427,7 +431,7 @@ final class DocumentStatusBarGUITests: XCTestCase {
         // before sending the separate click that must position the source caret.
         try click(in: web, stage: "dismiss Document Info") { try app.frame(of: paragraph) }
         _ = try app.waitFor("Document Info to dismiss before returning to source") { infoPath() == nil ? window : nil }
-        try clickSource("the return from the preview")
+        try clickSource("words", count: 1, stage: "the return from the preview")
         _ = try app.element("document-caret-position", in: window)
         XCTAssertNil(app.descendant(window) { app.identifier($0) == "document-reading-time" })
     }
