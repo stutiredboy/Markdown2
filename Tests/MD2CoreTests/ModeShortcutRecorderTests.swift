@@ -4,6 +4,31 @@ import Testing
 
 @MainActor
 struct ModeShortcutRecorderTests {
+    @Test(arguments: [
+        "\u{F700}", "\u{F701}", "\u{F702}", "\u{F703}", "\u{F704}", "\u{F70F}", "\u{F728}",
+        "\u{E000}", "\u{F8FF}", "\u{F0000}", "\u{0}", "\u{8}", "\u{1F}", "\u{85}",
+        "\u{A0}", "\u{200B}", "\u{2028}", "\u{2029}", "\u{0301}", "\u{0378}", "a\u{200D}", "a\u{FE0F}"
+    ])
+    func rejectsFunctionKeysAndNonprintingCharacters(_ key: String) throws {
+        let event = try keyDown(key, flags: .command)
+        #expect(ModeKeyboardShortcut(event: event) == nil)
+        #expect(ModeShortcutValidator.validate(.command(key), for: .write, in: .default) == .malformed)
+    }
+
+    @Test func preservesPrintableKeysAndNamedKeyMappings() throws {
+        let printable = (0x21...0x7E).map { String(Unicode.Scalar($0)!) }
+        for key in printable + ["中", "é", "e\u{301}", "🙂"] {
+            let event = try keyDown(key, flags: .command)
+            #expect(ModeKeyboardShortcut(event: event)?.key == key.lowercased())
+        }
+        for (key, name) in [(" ", "space"), ("\t", "tab"), ("\u{1B}", "escape"),
+                            ("\r", "return"), ("\n", "return"), ("\u{7F}", "delete")] {
+            let event = try keyDown(key, flags: .command)
+            #expect(ModeKeyboardShortcut(event: event) == .command(name))
+            #expect(ModeKeyboardShortcut.command(name).isWellFormed)
+        }
+    }
+
     @Test func sameButtonCancelsAndAnotherButtonSwitchesModes() {
         var recorder = ModeShortcutRecorder.invalid(.malformed)
         recorder.toggle(.write)
@@ -97,6 +122,30 @@ struct ModeShortcutRecorderTests {
         #expect(cancellations == 1)
     }
 
+    @Test func removingTheViewStopsCaptureAndAllowsRecordingInAnotherWindow() {
+        let (window, view) = makeWindow()
+        let (other, _) = makeWindow()
+        defer { window.close(); other.close() }
+        var cancellations = 0
+        view.onCancel = { cancellations += 1 }
+        view.onShortcut = { _ in Issue.record("Detaching must not submit a shortcut") }
+        view.setActive(true)
+        #expect(view.isActive)
+        #expect(view.hasClickMonitor)
+        view.removeFromSuperview()
+        #expect(!view.isActive)
+        #expect(!view.hasClickMonitor)
+        #expect(window.firstResponder !== view)
+        #expect(cancellations == 1)
+
+        other.contentView?.addSubview(view)
+        view.setActive(true)
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+        #expect(view.isActive)
+        view.removeFromSuperview()
+        #expect(cancellations == 2)
+    }
+
     private func makeWindow() -> (CaptureWindow, ShortcutCaptureNSView) {
         _ = NSApplication.shared
         let window = CaptureWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 140),
@@ -108,9 +157,13 @@ struct ModeShortcutRecorderTests {
     }
 
     private func escape(flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+        try keyDown("\u{1B}", flags: flags, keyCode: 53)
+    }
+
+    private func keyDown(_ key: String, flags: NSEvent.ModifierFlags, keyCode: UInt16 = 0) throws -> NSEvent {
         try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
-                                      timestamp: 0, windowNumber: 0, context: nil, characters: "\u{1B}",
-                                      charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53))
+                                      timestamp: 0, windowNumber: 0, context: nil, characters: key,
+                                      charactersIgnoringModifiers: key, isARepeat: false, keyCode: keyCode))
     }
 }
 

@@ -32,7 +32,7 @@ struct SettingsView: View {
             }
             Tab(settings.text(.exportSettings), systemImage: "printer", value: .exportSettings) {
                 Form { ExportSettingsSection(settings: settings) }
-                    .frame(height: 440)
+                    .frame(height: 500)
                     .navigationTitle(settings.text(.settingsTitle))
             }
         }
@@ -349,6 +349,16 @@ final class ShortcutCaptureNSView: NSView {
     var onCancel: (() -> Void)?
     private(set) var isActive = false
     private var clickMonitor: Any?
+    var hasClickMonitor: Bool { clickMonitor != nil }
+
+    isolated deinit {
+        stopCapture(releaseFocus: false)
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { cancel() }
+        super.viewWillMove(toWindow: newWindow)
+    }
 
     override var acceptsFirstResponder: Bool { isActive }
 
@@ -381,7 +391,7 @@ final class ShortcutCaptureNSView: NSView {
 
     private func stopCapture(releaseFocus: Bool = true) {
         isActive = false
-        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         if let clickMonitor {
             NSEvent.removeMonitor(clickMonitor)
             self.clickMonitor = nil
