@@ -500,12 +500,19 @@ public enum MarkdownEditing {
             return i - offset
         }
 
+        let leftRun = runBefore(start, downTo: 0)
+        let rightRun = runAfter(end, upTo: source.length)
         var span = selection, content = selection
         if selection.length >= width * 2,
            matches(runAfter(start, upTo: end)), matches(runBefore(end, downTo: start)) {
             content = NSRange(location: start + width, length: selection.length - 2 * width)
-        } else if matches(runBefore(start, downTo: 0)), matches(runAfter(end, upTo: source.length)) {
+        } else if matches(leftRun), matches(rightRun) {
             span = NSRange(location: start - width, length: selection.length + 2 * width)
+        } else if marker.hasPrefix("*"), leftRun > 0 || rightRun > 0 {
+            // Only stack emphasis on a complete complementary pair (* + **).
+            // A partial selection would fuse a new marker with just one end.
+            guard leftRun == rightRun, leftRun + width == 3,
+                  !isEscaped(source, at: start - leftRun) else { return nil }
         }
         guard !isEscaped(source, at: span.location), !isEscaped(source, at: NSMaxRange(content)) else { return nil }
 
@@ -515,9 +522,11 @@ public enum MarkdownEditing {
         }
         let limit = NSMaxRange(content)
         // In **a**« and »**b** the left marker closes and the right one opens.
-        if span != content, content.length > 0,
+        // Check the existing markers both when stacking and when unwrapping.
+        let surroundingWidth = span == content ? leftRun : width
+        if surroundingWidth > 0, content.length > 0,
            !hasText(at: content.location), !hasText(at: limit - 1),
-           hasText(at: span.location - 1), hasText(at: NSMaxRange(span)) { return nil }
+           hasText(at: content.location - surroundingWidth - 1), hasText(at: limit + surroundingWidth) { return nil }
 
         // An internal closer or opener would move the formatting onto the
         // prose between independent spans, with or without the outer markers selected.

@@ -4,6 +4,19 @@ import Testing
 
 @MainActor
 struct ModeShortcutLocalizationTests {
+    @Test func storedFunctionKeyFallsBackToDefaultModeShortcuts() throws {
+        let suite = "ModeShortcutLocalizationTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var stored = ModeShortcutConfiguration.default
+        stored[.read] = .command("\u{F700}")
+        stored[.split] = .command("9")
+        defaults.set(try JSONEncoder().encode(stored), forKey: "MD2.ModeShortcuts")
+
+        #expect(ModeShortcutValidator.restoring(stored) == .default)
+        #expect(AppSettings(defaults: defaults).modeShortcuts == .default)
+    }
+
     @Test func allCommandAndSystemConflictsUseTheSelectedLanguage() throws {
         let suite = "ModeShortcutLocalizationTests-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))

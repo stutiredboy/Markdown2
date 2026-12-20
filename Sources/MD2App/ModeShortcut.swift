@@ -135,6 +135,21 @@ struct ModeKeyboardShortcut: Codable, Hashable {
                 return lowercased
             }
             guard lowercased.count == 1 else { return nil }
+            // AppKit reports arrows, function keys and Forward Delete as private-use
+            // scalars. Check every scalar, including invisible parts of a single grapheme.
+            for (index, scalar) in lowercased.unicodeScalars.enumerated() {
+                let properties = scalar.properties
+                guard !properties.isDefaultIgnorableCodePoint else { return nil }
+                switch properties.generalCategory {
+                case .privateUse, .control, .format, .surrogate, .unassigned,
+                     .spaceSeparator, .lineSeparator, .paragraphSeparator:
+                    return nil
+                case .nonspacingMark, .spacingMark, .enclosingMark:
+                    guard index > 0 else { return nil }
+                default:
+                    break
+                }
+            }
             return lowercased
         }
     }

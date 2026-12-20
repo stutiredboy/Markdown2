@@ -79,20 +79,29 @@ final class FindBarLayoutGUITests: XCTestCase {
             split.setPosition(360, ofDividerAt: 0)
             harness.spin()
             harness.store.requestFind(.showReplace)
-            harness.spin()
+            harness.spin(until: { harness.queryField != nil })
             for query in ["", "needle", "missing"] {
                 try harness.enterQuery(query)
                 harness.spin(for: 0.4)
                 let editor = try XCTUnwrap(harness.store.editorSession.textView)
                 let pane = try XCTUnwrap(split.subviews.first)
-                let bounds = harness.window.convertToScreen(pane.convert(pane.bounds, to: nil))
                 let scroll = try XCTUnwrap(editor.enclosingScrollView)
-                let sourceBounds = harness.window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
-                XCTAssertEqual(bounds.width, 360, accuracy: 1)
                 // Document-wide controls can live above the split. Identify the
                 // native find owner, then measure every control in that bar;
                 // geometry must never decide which find controls are tested.
-                let controls = try editorFindControls(in: harness)
+                let (bar, controls) = try editorFindControls(in: harness)
+                // The fields can accept input before the entrance animation has
+                // made room for the bar above the source viewport.
+                func hasRoomForBar() -> Bool {
+                    let top = pane.convert(pane.bounds, to: nil).maxY
+                    let sourceTop = scroll.convert(scroll.bounds, to: nil).maxY
+                    return bar.bounds.height > 0 && top - sourceTop >= bar.bounds.height - 1
+                }
+                harness.spin(until: hasRoomForBar)
+                let bounds = harness.window.convertToScreen(pane.convert(pane.bounds, to: nil))
+                let sourceBounds = harness.window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
+                XCTAssertTrue(hasRoomForBar(), "\(language) query=\(query): pane \(bounds), source \(sourceBounds), bar \(bar.bounds)")
+                XCTAssertEqual(bounds.width, 360, accuracy: 1)
                 for control in harness.descendants(NSButton.self).map({ $0 as NSView }) + harness.descendants(NSTextField.self).filter({ $0.isEditable }) {
                     let frame = harness.window.convertToScreen(control.convert(control.bounds, to: nil))
                     if !bounds.insetBy(dx: -1, dy: -1).contains(frame) {
@@ -236,7 +245,7 @@ final class FindBarLayoutGUITests: XCTestCase {
     }
 
     @MainActor
-    private func editorFindControls(in harness: InteractionTestWindow) throws -> [NSView] {
+    private func editorFindControls(in harness: InteractionTestWindow) throws -> (bar: NSView, controls: [NSView]) {
         let query = try XCTUnwrap(harness.queryField)
         var owners: [NSViewController] = []
         var responder: NSResponder? = query
@@ -258,7 +267,7 @@ final class FindBarLayoutGUITests: XCTestCase {
         XCTAssertEqual(fields.count, 2, "query and replacement must both be measured")
         XCTAssertTrue(fields.contains { $0 === query })
         XCTAssertEqual(fields.filter { $0.placeholderString == harness.settings.text(.replaceWith) }.count, 1)
-        return buttons.map { $0 as NSView } + fields
+        return (root, buttons.map { $0 as NSView } + fields)
     }
 
     /// Keep unrelated whole-window outliers visible in CI evidence. This does
