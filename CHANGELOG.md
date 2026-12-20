@@ -47,6 +47,8 @@
 
 ### Fixed
 
+- Bold and Italic now leave separate spans, escaped markers and multiline selections intact. Heading and Body commands protect code blocks and skip blank lines in multiline selections.
+
 - PDF export and printing now flag margins that leave too little room for the document. Settings shows the limits for the selected paper, orientation, header and footer.
 
 - Long headers and footers in PDFs and printouts now end with an ellipsis before they overlap another column or cross a margin. The `{date}` placeholder follows the app language.

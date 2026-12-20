@@ -109,6 +109,7 @@ public enum MarkdownEditing {
         let body: String
         let ending: String
         var prefix: Prefix { Prefix(body) }
+        var isBlank: Bool { body.trimmingCharacters(in: .whitespaces).isEmpty }
     }
 
     private static func line(_ source: NSString, at location: Int) -> Line {
@@ -316,7 +317,7 @@ public enum MarkdownEditing {
     }
 
     private static func codeContext(_ source: NSString, through location: Int, current: Line,
-                                    parent: Line?) -> CodeContext? {
+                                    parent: Line?, checkIndentation: Bool = true) -> CodeContext? {
         var fence: (marker: MarkdownFence, quotes: Int, indent: Int, line: Int)?
         var position = 0
         let limit = min(source.length, NSMaxRange(current.range))
@@ -372,7 +373,7 @@ public enum MarkdownEditing {
         if let fence {
             return CodeContext(quotes: fence.quotes, isOpeningFence: fence.line == current.range.location)
         }
-        guard current.prefix.indent >= 4 else { return nil }
+        guard checkIndentation, current.prefix.indent >= 4 else { return nil }
         // Four-space code outside a list; within a list, use its content column.
         if let parent, let marker = parent.prefix.list {
             let column = parent.prefix.indent + marker.continuation.count
@@ -478,27 +479,66 @@ public enum MarkdownEditing {
         return changedLines(source, selection, changes: changes)
     }
 
-    private static func wrap(_ source: NSString, _ selection: NSRange, marker: String) -> Edit {
+    private static func wrap(_ source: NSString, _ selection: NSRange, marker: String) -> Edit? {
         let selected = source.substring(with: selection), width = marker.utf16.count
-        let selectedLeftRun = selected.prefix { $0 == "*" }.count
-        let selectedRightRun = selected.reversed().prefix { $0 == "*" }.count
-        if selected.hasPrefix(marker), selected.hasSuffix(marker), selection.length >= width * 2,
-           width == 2 || (selectedLeftRun % 2 == 1 && selectedRightRun % 2 == 1) {
-            let content = (selected as NSString).substring(with: NSRange(location: width, length: selection.length - width * 2))
-            return replacing(selection, with: content, selection: NSRange(location: selection.location, length: content.utf16.count))
+        let start = selection.location, end = NSMaxRange(selection)
+        guard let unit = marker.utf16.first, !selected.contains(where: \.isNewline),
+              !isEscaped(source, at: start) else { return nil }
+
+        // A pair of stars belongs to bold. Only an odd run also carries italic.
+        func matches(_ count: Int) -> Bool {
+            width == 1 ? !count.isMultiple(of: 2) : count >= width
         }
-        if selection.location >= width, NSMaxRange(selection) + width <= source.length,
-           source.substring(with: NSRange(location: selection.location - width, length: width)) == marker,
-           source.substring(with: NSRange(location: NSMaxRange(selection), length: width)) == marker {
-            let leftRun = source.substring(to: selection.location).reversed().prefix { $0 == "*" }.count
-            let rightRun = source.substring(from: NSMaxRange(selection)).prefix { $0 == "*" }.count
-            if width == 2 || (leftRun % 2 == 1 && rightRun % 2 == 1) {
-                return replacing(NSRange(location: selection.location - width, length: selection.length + 2 * width),
-                                 with: selected, selection: NSRange(location: selection.location - width, length: selection.length))
-            }
+        func runBefore(_ offset: Int, downTo limit: Int) -> Int {
+            var i = offset
+            while i > limit, source.character(at: i - 1) == unit { i -= 1 }
+            return offset - i
+        }
+        func runAfter(_ offset: Int, upTo limit: Int) -> Int {
+            var i = offset
+            while i < limit, source.character(at: i) == unit { i += 1 }
+            return i - offset
+        }
+
+        var span = selection, content = selection
+        if selection.length >= width * 2,
+           matches(runAfter(start, upTo: end)), matches(runBefore(end, downTo: start)) {
+            content = NSRange(location: start + width, length: selection.length - 2 * width)
+        } else if matches(runBefore(start, downTo: 0)), matches(runAfter(end, upTo: source.length)) {
+            span = NSRange(location: start - width, length: selection.length + 2 * width)
+        }
+        guard !isEscaped(source, at: span.location), !isEscaped(source, at: NSMaxRange(content)) else { return nil }
+
+        func hasText(at offset: Int) -> Bool {
+            offset >= 0 && offset < source.length &&
+                Unicode.Scalar(source.character(at: offset))?.properties.isWhitespace != true
+        }
+        let limit = NSMaxRange(content)
+        // In **a**« and »**b** the left marker closes and the right one opens.
+        if span != content, content.length > 0,
+           !hasText(at: content.location), !hasText(at: limit - 1),
+           hasText(at: span.location - 1), hasText(at: NSMaxRange(span)) { return nil }
+
+        // An internal closer or opener would move the formatting onto the
+        // prose between independent spans, with or without the outer markers selected.
+        var cursor = content.location
+        while cursor < limit {
+            let remaining = NSRange(location: cursor, length: limit - cursor)
+            let runStart = source.range(of: marker, options: .literal, range: remaining).location
+            guard runStart != NSNotFound else { break }
+            cursor = runStart + runAfter(runStart, upTo: limit)
+            let escaped = isEscaped(source, at: runStart) ? 1 : 0
+            guard matches(cursor - runStart - escaped) else { continue }
+            let canClose = runStart > content.location && hasText(at: runStart - 1)
+            let canOpen = cursor < limit && hasText(at: cursor)
+            if canClose || canOpen { return nil }
+        }
+        if span != content {
+            return replacing(span, with: source.substring(with: content),
+                             selection: NSRange(location: span.location, length: content.length))
         }
         return replacing(selection, with: marker + selected + marker,
-                         selection: NSRange(location: selection.location + width, length: selection.length))
+                         selection: NSRange(location: start + width, length: selection.length))
     }
 
     private static func strike(_ source: NSString, _ selection: NSRange) -> Edit? {
@@ -658,13 +698,13 @@ public enum MarkdownEditing {
     }
 
     private static func heading(_ source: NSString, _ selection: NSRange, level: Int) -> Edit? {
-        guard (0...6).contains(level) else { return nil }
-        let changes = selectedLines(source, selection).map { current -> Change in
-            let offset = current.prefix.end
-            let tail = (current.body as NSString).substring(from: offset)
+        guard (0...6).contains(level),
+              let items = editableParagraphLines(source, selectedLines(source, selection)) else { return nil }
+        let marker = level == 0 ? "" : String(repeating: "#", count: level) + " "
+        let changes = items.map { item -> Change in
+            let tail = source.substring(with: item.content)
             let old = tail.range(of: #"^#{1,6}(?:[ \t]+|$)"#, options: .regularExpression).map { NSRange($0, in: tail).length } ?? 0
-            return Change(range: NSRange(location: current.range.location + offset, length: old),
-                          text: level == 0 ? "" : String(repeating: "#", count: level) + " ")
+            return Change(range: NSRange(location: item.content.location, length: old), text: marker)
         }
         return changedLines(source, selection, changes: changes)
     }
@@ -722,6 +762,7 @@ private extension MarkdownEditing {
     /// commands work inside leading quotes and leave the rest of the body alone.
     private struct ParagraphLine {
         let start: Int
+        let content: NSRange
         let quote: NSRange
         let quoteDepth: Int
         let indent: Int
@@ -734,6 +775,7 @@ private extension MarkdownEditing {
         init?(_ line: Line, prefix: Prefix) {
             let source = prefix.source
             start = line.range.location
+            content = NSRange(location: start + prefix.end, length: source.length - prefix.end)
             let quotes = prefix.markers.prefix(while: \.quote)
             quoteDepth = quotes.count
             let leading = line.body.utf16.prefix { $0 == 32 || $0 == 9 }.count
@@ -770,13 +812,14 @@ private extension MarkdownEditing {
         }
     }
 
-    static func paragraph(_ source: NSString, _ selection: NSRange, style: ParagraphStyle) -> Edit? {
-        let lines = selectedLines(source, selection)
+    private static func editableParagraphLines(_ source: NSString, _ lines: [Line]) -> [ParagraphLine]? {
         guard let first = lines.first else { return nil }
         let parent = enclosingList(source, current: first)
-        // Scan preceding fences once. Reject a selection that crosses a fence
-        // (including a closing marker) rather than editing a partial block.
-        guard codeContext(source, through: first.range.location, current: first, parent: parent) == nil else { return nil }
+        // A blank separator can have four columns of indent. Still check for
+        // a fence at the actual selection start, even if we skip that line.
+        func skip(_ line: Line) -> Bool { lines.count > 1 && line.isBlank }
+        guard codeContext(source, through: first.range.location, current: first, parent: parent,
+                          checkIndentation: !skip(first)) == nil else { return nil }
         var items: [ParagraphLine] = []
         // Track parent columns while walking the selection. Searching back
         // through previous siblings for every indented item is quadratic.
@@ -784,8 +827,7 @@ private extension MarkdownEditing {
         if let parent, let container = ParagraphLine(parent, prefix: parent.prefix) {
             containers.append(container)
         }
-        for line in lines {
-            if lines.count > 1 && line.body.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+        for line in lines where !skip(line) {
             let prefix = line.prefix
             guard MarkdownFence.opening(in: prefix.source.substring(from: prefix.end)) == nil,
                   let item = ParagraphLine(line, prefix: prefix) else { return nil }
@@ -799,7 +841,12 @@ private extension MarkdownEditing {
             if item.marker.length > 0 { containers.append(item) }
             items.append(item)
         }
+        return items.isEmpty ? nil : items
+    }
 
+    static func paragraph(_ source: NSString, _ selection: NSRange, style: ParagraphStyle) -> Edit? {
+        let lines = selectedLines(source, selection)
+        guard let items = editableParagraphLines(source, lines) else { return nil }
         let remove = items.allSatisfy { $0.matches(style) }
         let quoteOffset = items.lazy.map { $0.quote.location - $0.start }.min() ?? 0
         var changes: [Change] = []
