@@ -20,6 +20,12 @@ final class PDFRunningTextTests: XCTestCase {
         XCTAssertEqual(PDFExporter.formattedDate(date, language: .zhHans), "2026年6月24日")
     }
 
+    func testSystemDateUsesCurrentLocale() {
+        let date = Date(timeIntervalSince1970: 1_782_302_400)
+        let expected = date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: .current))
+        XCTAssertEqual(PDFExporter.formattedDate(date, language: .system), expected)
+    }
+
     func testSingleLongColumnUsesTheWholeBandAndTruncates() throws {
         let band = CGRect(x: 38, y: 40, width: 168, height: 17)
         let values = RunningTextContext(title: "", date: "", page: 2, pageCount: 12)
@@ -36,14 +42,15 @@ final class PDFRunningTextTests: XCTestCase {
         XCTAssertLessThanOrEqual(CTLineGetTypographicBounds(line, nil, nil, nil), band.width)
     }
 
-    func testTwoColumnsShareSpaceAndGiveUnusedWidthToLongText() throws {
+    func testTwoEdgesShareSpaceAndGiveUnusedWidthToLongText() throws {
         let band = CGRect(x: 36, y: 40, width: 312, height: 17)
-        for (a, b) in [(PageZone.left, PageZone.center), (.left, .right), (.center, .right)] {
-            let frames = RunningTextLayout.frames(in: band, widths: [a: 500, b: 500])
-            let leading = try XCTUnwrap(frames[a])
-            let trailing = try XCTUnwrap(frames[b])
-            XCTAssertEqual(leading.width, 150)
-            XCTAssertEqual(trailing.width, 150)
+        let cases: [(CGFloat, CGFloat, CGFloat)] = [(400, 400, 150), (400, 30, 270), (30, 400, 30)]
+        for (left, right, expectedLeft) in cases {
+            let frames = RunningTextLayout.frames(in: band, widths: [.left: left, .right: right])
+            let leading = try XCTUnwrap(frames[.left])
+            let trailing = try XCTUnwrap(frames[.right])
+            XCTAssertEqual(leading.width, expectedLeft)
+            XCTAssertEqual(trailing.width, 300 - leading.width)
             XCTAssertEqual(trailing.minX - leading.maxX, 12)
         }
         let lines = RunningTextLayout.lines(
@@ -54,6 +61,67 @@ final class PDFRunningTextTests: XCTestCase {
         let frames = RunningTextLayout.frames(in: band, widths: lines.mapValues { $0.width })
         XCTAssertGreaterThan(try XCTUnwrap(frames[.left]).width, 250)
         XCTAssertGreaterThanOrEqual(try XCTUnwrap(frames[.right]).width, try XCTUnwrap(lines[.right]).width)
+    }
+
+    func testCenterStaysOnAxisWithOneEdgeAndUsesSpareSpace() throws {
+        let band = CGRect(x: 36, y: 40, width: 312, height: 17)
+        let cases: [(CGFloat, CGFloat)] = [(400, 22), (30, 22), (30, 400), (400, 400)]
+        for edge in [PageZone.left, .right] {
+            for (edgeText, centerText) in cases {
+                let frames = RunningTextLayout.frames(in: band, widths: [edge: edgeText, .center: centerText])
+                let side = try XCTUnwrap(frames[edge])
+                let center = try XCTUnwrap(frames[.center])
+                XCTAssertEqual(center.midX, band.midX, accuracy: 0.001)
+                XCTAssertTrue(band.contains(center) && band.contains(side))
+                XCTAssertEqual(edge == .left ? side.minX : side.maxX, edge == .left ? band.minX : band.maxX)
+                XCTAssertEqual(edge == .left ? center.minX - side.maxX : side.minX - center.maxX, 12)
+                if centerText == 22 {
+                    XCTAssertGreaterThanOrEqual(center.width, 22)
+                } else if edgeText == 30 {
+                    XCTAssertGreaterThan(center.width, 150)
+                    XCTAssertGreaterThanOrEqual(side.width, 30)
+                }
+            }
+        }
+    }
+
+    func testShortFractionalWidthEdgeSurvivesLongCenter() throws {
+        let band = CGRect(x: 36, y: 40, width: ExportProfile.minimumContentWidth, height: 17)
+        let lines = RunningTextLayout.lines(
+            RunningText(left: "ｱ", center: "会议记录表"),
+            values: RunningTextContext(title: "", date: "", page: 1, pageCount: 1),
+            pageNumberZone: nil, font: .systemFont(ofSize: 9)
+        )
+        let frames = RunningTextLayout.frames(in: band, widths: lines.mapValues { $0.width })
+        let edge = try XCTUnwrap(lines[.left])
+        let frame = try XCTUnwrap(frames[.left])
+        XCTAssertGreaterThanOrEqual(frame.width, edge.width)
+        XCTAssertNotNil(edge.fitting(frame.width))
+    }
+
+    func testMinimumWidthCenterAndEdgeReservePageNumbersWithoutOverlap() throws {
+        let band = CGRect(x: 36, y: 40, width: ExportProfile.minimumContentWidth, height: 17)
+        let ellipsis: CGFloat = 9
+        let numberLimit = band.width - RunningTextLayout.gap - ellipsis
+        for edge in [PageZone.left, .right] {
+            for zone in [PageZone.center, edge] {
+                for width: CGFloat in [22, 32, 80] {
+                    let frames = RunningTextLayout.frames(
+                        in: band, widths: [edge: 400, .center: 400],
+                        pageNumber: (zone, width, ellipsis)
+                    )
+                    let side = try XCTUnwrap(frames[edge])
+                    let center = try XCTUnwrap(frames[.center])
+                    XCTAssertTrue(band.contains(center) && band.contains(side))
+                    XCTAssertEqual(edge == .left ? center.minX - side.maxX : side.minX - center.maxX, 12)
+                    XCTAssertGreaterThanOrEqual(min(side.width, center.width), ellipsis)
+                    XCTAssertGreaterThanOrEqual(try XCTUnwrap(frames[zone]).width, min(width, numberLimit))
+                    if zone == .center && width == 22 {
+                        XCTAssertEqual(center.midX, band.midX, accuracy: 0.001)
+                    }
+                }
+            }
+        }
     }
 
     func testThreeLongColumnsAreSeparatedAndSymmetricEvenAtMinimumWidth() throws {
@@ -81,15 +149,21 @@ final class PDFRunningTextTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = AppSettings(defaults: defaults)
+        let languageProvider = MD2AppDelegate.exportLanguageProvider(for: settings)
         let destination = dir.appendingPathComponent("date.pdf")
         let store = DocumentStore(
             pdfDestinationPicker: { _ in destination },
             exportProfileProvider: { ExportProfile(header: RunningText(left: "{date}")) },
-            exportLanguageProvider: { settings.effectiveLanguage }
+            exportLanguageProvider: languageProvider
         )
         store.text = "Body"
-        for setting in [AppLanguage.english, .zhHans] {
+        let locales: [(AppLanguage, Locale)] = [
+            (.english, Locale(identifier: "en_US")), (.zhHans, Locale(identifier: "zh_Hans_CN")), (.system, .current)
+        ]
+        for (setting, locale) in locales {
             settings.language = setting
+            // The system's date format can coincide with one of the explicit locales.
+            XCTAssertEqual(languageProvider(), setting)
             let start = Date()
             await store.exportPDF()
             while store.isProducingDerivedArtifact && Date().timeIntervalSince(start) < 35 {
@@ -99,10 +173,35 @@ final class PDFRunningTextTests: XCTestCase {
             XCTAssertNil(store.alert)
             // PDFKit sometimes inserts spaces between CJK and Latin font runs.
             let text = try XCTUnwrap(PDFDocument(url: destination)?.string).filter { !$0.isWhitespace }
-            let dates = [start, Date()].map { PDFExporter.formattedDate($0, language: setting) }
+            let dates = [start, Date()].map {
+                $0.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: locale))
+            }
             XCTAssertTrue(dates.contains(where: { text.contains($0.filter { !$0.isWhitespace }) }), text)
             try FileManager.default.removeItem(at: destination)
         }
+    }
+
+    @MainActor
+    func testExportCentersRunningNumbersBesideLongTitles() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MD2_RUN_GUI_TESTS"] == "1")
+        _ = NSApplication.shared
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let profile = ExportProfile(
+            pageSize: .letter, margins: .custom(top: 36, left: 40, bottom: 36, right: 80),
+            showsPageNumbers: true, pageNumberAlignment: .center,
+            header: RunningText(left: "{title}", center: "1 / 5"),
+            footer: RunningText(right: "{title}")
+        )
+        let document = try export(
+            markdown: "Body", profile: profile, title: String(repeating: "WideTitle", count: 30), into: dir
+        )
+        let page = try XCTUnwrap(document.page(at: 0))
+        for number in ["1 / 5", "1 / 1"] {
+            let bounds = try XCTUnwrap(document.findString(number, withOptions: []).first).bounds(for: page)
+            XCTAssertLessThan(abs(bounds.midX - profile.printableRect.midX), 0.5, "\(number) \(bounds)")
+        }
+        XCTAssertEqual(try XCTUnwrap(page.string).filter { $0 == "…" }.count, 2)
     }
 
     @MainActor

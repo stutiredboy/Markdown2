@@ -189,10 +189,12 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
                 diagnose("after leaf-or-submenu press " + title, menu: currentMenu(ancestors))
             }
         }
-        try press("Mode", ["Edit"])
+        // This fixture opens in Edit. Selecting it again can leave Mode
+        // tracking while the first paste tries to open the Edit menu.
         let window = try waitForWindow(pid: pid) {
             Self.title(of: $0).contains(document.deletingPathExtension().lastPathComponent)
                 && Self.firstElement(ofRole: kAXTextAreaRole as String, in: $0) != nil
+                && Self.firstElement(ofRole: "AXWebArea", in: $0) == nil
         }
         NSRunningApplication(processIdentifier: pid)?.activate()
         XCTAssertEqual(AXUIElementPerformAction(window, kAXRaiseAction as CFString), .success)

@@ -263,6 +263,11 @@ final class MD2AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         documentWindows.first(where: { $0.window == window })?.store
     }
 
+    /// Preserve .system so each export can use the current regional date format.
+    static func exportLanguageProvider(for settings: AppSettings) -> @MainActor () -> AppLanguage {
+        { [settings] in settings.language }
+    }
+
     /// Creates a document store wired to read the live export profile and
     /// citation/equation preferences from settings, so export, print, and the
     /// preview always use the user's current configuration without each store
@@ -270,7 +275,7 @@ final class MD2AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func makeDocumentStore() -> DocumentStore {
         DocumentStore(
             exportProfileProvider: { [settings] in settings.exportProfile },
-            exportLanguageProvider: { [settings] in settings.effectiveLanguage },
+            exportLanguageProvider: Self.exportLanguageProvider(for: settings),
             renderConfigProvider: { [settings] in (settings.citationStyle, settings.numberAllEquations) },
             syntaxConfigProvider: { [settings] in (settings.inlineFeatures, settings.alertLanguage) },
             alertTextProvider: { [settings] in settings.text($0) },
