@@ -579,7 +579,8 @@ private struct ExportSettingsSection: View {
             case .right: return Double(insets.right)
             }
         }
-        return Binding(get: value) { input in
+        // Swift 6.3 crashes compiling this Binding with a direct function reference.
+        return Binding(get: { value() }) { input in
             settings.exportProfile.setCustomMargin(side, to: CGFloat(input))
             // A numeric field keeps showing the typed value until editing ends.
             let applied = value()
