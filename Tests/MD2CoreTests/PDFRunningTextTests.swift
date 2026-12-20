@@ -20,6 +20,12 @@ final class PDFRunningTextTests: XCTestCase {
         XCTAssertEqual(PDFExporter.formattedDate(date, language: .zhHans), "2026年6月24日")
     }
 
+    func testSystemDateUsesCurrentLocale() {
+        let date = Date(timeIntervalSince1970: 1_782_302_400)
+        let expected = date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: .current))
+        XCTAssertEqual(PDFExporter.formattedDate(date, language: .system), expected)
+    }
+
     func testSingleLongColumnUsesTheWholeBandAndTruncates() throws {
         let band = CGRect(x: 38, y: 40, width: 168, height: 17)
         let values = RunningTextContext(title: "", date: "", page: 2, pageCount: 12)
@@ -143,15 +149,21 @@ final class PDFRunningTextTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = AppSettings(defaults: defaults)
+        let languageProvider = MD2AppDelegate.exportLanguageProvider(for: settings)
         let destination = dir.appendingPathComponent("date.pdf")
         let store = DocumentStore(
             pdfDestinationPicker: { _ in destination },
             exportProfileProvider: { ExportProfile(header: RunningText(left: "{date}")) },
-            exportLanguageProvider: { settings.effectiveLanguage }
+            exportLanguageProvider: languageProvider
         )
         store.text = "Body"
-        for setting in [AppLanguage.english, .zhHans] {
+        let locales: [(AppLanguage, Locale)] = [
+            (.english, Locale(identifier: "en_US")), (.zhHans, Locale(identifier: "zh_Hans_CN")), (.system, .current)
+        ]
+        for (setting, locale) in locales {
             settings.language = setting
+            // The system's date format can coincide with one of the explicit locales.
+            XCTAssertEqual(languageProvider(), setting)
             let start = Date()
             await store.exportPDF()
             while store.isProducingDerivedArtifact && Date().timeIntervalSince(start) < 35 {
@@ -161,7 +173,9 @@ final class PDFRunningTextTests: XCTestCase {
             XCTAssertNil(store.alert)
             // PDFKit sometimes inserts spaces between CJK and Latin font runs.
             let text = try XCTUnwrap(PDFDocument(url: destination)?.string).filter { !$0.isWhitespace }
-            let dates = [start, Date()].map { PDFExporter.formattedDate($0, language: setting) }
+            let dates = [start, Date()].map {
+                $0.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: locale))
+            }
             XCTAssertTrue(dates.contains(where: { text.contains($0.filter { !$0.isWhitespace }) }), text)
             try FileManager.default.removeItem(at: destination)
         }
