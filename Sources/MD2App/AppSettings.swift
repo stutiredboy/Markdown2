@@ -543,7 +543,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case alertPandocRequired
     case alertPandocRequiredDetail
     case conversionDestinationTitle, conversionDestinationNotice, exportConversionProgress
-    case alertExportSourceDestination, alertConversionSourceChanged
+    case alertExportSourceDestination, alertInvalidMargins, alertConversionSourceChanged
     case conversionPreparationFailed, conversionFailed, conversionFailedWithDetail
     case conversionDestinationChanged, conversionConfinementUnavailable, conversionCanceled, conversionTimedOut
     case alertHTMLExportInvalidImage, alertHTMLExportImageLimit
@@ -647,7 +647,7 @@ enum L10nKey: String, CaseIterable, Sendable {
     case marginLeft
     case marginBottom
     case marginRight
-    case marginFieldLabel
+    case marginFieldLabel, marginLimits, marginAdjusted, reduceMargins
     case pageNumbers
     case pageNumberPosition
     case pageHeader
@@ -946,6 +946,7 @@ enum L10n {
         .conversionDestinationNotice: "Pandoc converts Markdown with its own layout and syntax support. Preview diagrams, styles and some Markdown extensions may look different or be omitted. Remote images cannot be downloaded during conversion.",
         .exportConversionProgress: "Exporting %@…",
         .alertExportSourceDestination: "Choose a destination separate from the source document.",
+        .alertInvalidMargins: "The custom margins leave too little room on this page. Reduce them in Settings → Export & Print.",
         .alertConversionSourceChanged: "The document changed during export. Try exporting again to use the latest version.",
         .conversionPreparationFailed: "Could not prepare the document or write the export file. Check that the destination folder is writable.",
         .conversionFailed: "Pandoc could not convert the document.",
@@ -1134,6 +1135,9 @@ enum L10n {
         .marginBottom: "Bottom",
         .marginRight: "Right",
         .marginFieldLabel: "%@ margin (pt)",
+        .marginLimits: "Left + right ≤ %@ pt    Top + bottom ≤ %@ pt",
+        .marginAdjusted: "This margin has been limited to %@ pt.",
+        .reduceMargins: "Reduce the margins to fit this page.",
         .pageNumbers: "Page Numbers",
         .pageNumberPosition: "Page Number Position",
         .pageHeader: "Header",
@@ -1408,6 +1412,7 @@ enum L10n {
         .conversionDestinationNotice: "Pandoc 使用自己的排版和语法规则转换 Markdown。预览中的图表、样式和部分 Markdown 扩展语法可能显示不同或被省略。转换期间无法下载远程图片。",
         .exportConversionProgress: "正在导出 %@…",
         .alertExportSourceDestination: "请选择与源文档不同的目标文件。",
+        .alertInvalidMargins: "自定义页边距超出当前纸张的可用范围。请前往“设置”→“导出与打印”减小页边距。",
         .alertConversionSourceChanged: "导出期间文档发生了变化。请重新导出以使用最新版本。",
         .conversionPreparationFailed: "无法准备文档或写入导出文件。请检查目标文件夹是否可写。",
         .conversionFailed: "Pandoc 无法转换文档。",
@@ -1596,6 +1601,9 @@ enum L10n {
         .marginBottom: "下",
         .marginRight: "右",
         .marginFieldLabel: "%@页边距（pt）",
+        .marginLimits: "左右合计 ≤ %@ pt    上下合计 ≤ %@ pt",
+        .marginAdjusted: "此页边距已自动调整为 %@ pt。",
+        .reduceMargins: "请减小页边距以适应当前纸张。",
         .pageNumbers: "页码",
         .pageNumberPosition: "页码位置",
         .pageHeader: "页眉",

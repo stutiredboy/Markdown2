@@ -555,6 +555,47 @@ final class MenuLanguageGUITests: XCTestCase {
         try waitForModeShortcuts(["1", "2", "3"], pid: pid)
     }
 
+    func testCustomMarginEditingReportsClampingAndPageNumberSpace() throws {
+        // This page leaves 77.89 pt for content until the footer is enabled.
+        let profile = ExportProfile(margins: .custom(top: 375, left: 320, bottom: 375, right: 10))
+        let pid = try launch(values: ["MD2.ExportProfile": try JSONEncoder().encode(profile)])
+        let window = try settingsWindow(pid: pid)
+        func text(_ key: L10nKey) -> String { L10n.text(key, language: .english) }
+        try pressButton(text(.exportSettings), in: window)
+        let label = String(format: text(.marginFieldLabel), text(.marginRight))
+        func field(in window: AXUIElement) -> AXUIElement? {
+            Self.firstElement(in: window) {
+                Self.role(of: $0) == "AXTextField" && Self.stringValue(kAXDescriptionAttribute, of: $0) == label
+            }
+        }
+        try waitForWindow(pid: pid) { field(in: $0) != nil }
+        let checkbox = try XCTUnwrap(Self.firstElement(in: window) { Self.role(of: $0) == "AXCheckBox" })
+        XCTAssertEqual(AXUIElementPerformAction(checkbox, kAXPressAction as CFString), .success)
+        let warning = text(.reduceMargins)
+        try waitForWindow(pid: pid) { Self.showsStaticText(warning, in: $0) }
+        XCTAssertEqual(AXUIElementPerformAction(checkbox, kAXPressAction as CFString), .success)
+        try waitForWindow(pid: pid) { field(in: $0) != nil && !Self.showsStaticText(warning, in: $0) }
+        let right = try XCTUnwrap(field(in: window))
+        XCTAssertEqual(AXUIElementSetAttributeValue(right, kAXFocusedAttribute as CFString, kCFBooleanTrue), .success)
+        func key(_ code: Int, flags: CGEventFlags = []) throws {
+            for down in [true, false] {
+                let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: down))
+                event.flags = flags
+                event.postToPid(pid)
+            }
+        }
+        try key(kVK_ANSI_A, flags: .maskCommand)
+        for code in [kVK_ANSI_3, kVK_ANSI_2, kVK_ANSI_0] { try key(code) }
+        let applied = 203.28.formatted()
+        let notice = String(format: text(.marginAdjusted), applied)
+        try waitForWindow(pid: pid, description: notice) { Self.showsStaticText(notice, in: $0) }
+        try key(kVK_Tab)
+        try waitForWindow(pid: pid, description: "the adjusted right margin") {
+            field(in: $0).flatMap { Self.stringValue(kAXValueAttribute, of: $0) } == applied
+                && !Self.showsStaticText(notice, in: $0)
+        }
+    }
+
     func testSettingsTabsCancelRecordingAndLabelCustomMarginsInChinese() throws {
         let profile = ExportProfile(margins: .custom(top: 12, left: 18, bottom: 24, right: 30),
                                     showsPageNumbers: true)

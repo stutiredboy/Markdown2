@@ -434,6 +434,8 @@ final class ShortcutCaptureNSView: NSView {
 /// and Print.
 private struct ExportSettingsSection: View {
     @ObservedObject var settings: AppSettings
+    @FocusState private var focusedMargin: ExportProfile.MarginSide?
+    @State private var adjustedMargin: Double?
 
     /// Picker selection that unifies the margin presets with a synthetic "custom"
     /// entry (the model's `.custom` case has associated values a picker can't tag).
@@ -441,8 +443,6 @@ private struct ExportSettingsSection: View {
         case preset(PageMargins.MarginPreset)
         case custom
     }
-
-    private enum Side { case top, left, bottom, right }
 
     var body: some View {
         Section {
@@ -521,23 +521,42 @@ private struct ExportSettingsSection: View {
     }
 
     private var customMarginFields: some View {
-        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
-            GridRow {
-                marginField(settings.text(.marginTop), side: .top)
-                marginField(settings.text(.marginLeft), side: .left)
+        let limits = settings.exportProfile.maximumMarginTotals
+        return VStack(alignment: .leading, spacing: 6) {
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+                GridRow {
+                    marginField(settings.text(.marginTop), side: .top)
+                    marginField(settings.text(.marginLeft), side: .left)
+                }
+                GridRow {
+                    marginField(settings.text(.marginBottom), side: .bottom)
+                    marginField(settings.text(.marginRight), side: .right)
+                }
             }
-            GridRow {
-                marginField(settings.text(.marginBottom), side: .bottom)
-                marginField(settings.text(.marginRight), side: .right)
+            if let adjustedMargin {
+                Text(String(format: settings.text(.marginAdjusted), adjustedMargin.formatted()))
+                    .font(.caption)
+            } else {
+                Text(String(format: settings.text(.marginLimits), limits.width.formatted(), limits.height.formatted()))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if !settings.exportProfile.isGeometryValid {
+                Label(settings.text(.reduceMargins), systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
         }
+        .onChange(of: focusedMargin) { adjustedMargin = nil }
+        .onChange(of: limits) { adjustedMargin = nil }
     }
 
-    private func marginField(_ label: String, side: Side) -> some View {
+    private func marginField(_ label: String, side: ExportProfile.MarginSide) -> some View {
         Group {
             Text(label).accessibilityHidden(true)
             HStack(spacing: 6) {
                 TextField(value: marginBinding(side), format: .number) { EmptyView() }
+                    .focused($focusedMargin, equals: side)
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
                     .multilineTextAlignment(.trailing)
@@ -550,32 +569,22 @@ private struct ExportSettingsSection: View {
         }
     }
 
-    private func marginBinding(_ side: Side) -> Binding<Double> {
-        Binding(
-            get: {
-                let insets = settings.exportProfile.margins.insets
-                switch side {
-                case .top: return Double(insets.top)
-                case .left: return Double(insets.left)
-                case .bottom: return Double(insets.bottom)
-                case .right: return Double(insets.right)
-                }
-            },
-            set: { newValue in
-                var insets = settings.exportProfile.margins.insets
-                let clamped = CGFloat(max(0, newValue))
-                switch side {
-                case .top: insets.top = clamped
-                case .left: insets.left = clamped
-                case .bottom: insets.bottom = clamped
-                case .right: insets.right = clamped
-                }
-                settings.exportProfile.margins = .custom(
-                    top: insets.top, left: insets.left,
-                    bottom: insets.bottom, right: insets.right
-                )
+    private func marginBinding(_ side: ExportProfile.MarginSide) -> Binding<Double> {
+        func value() -> Double {
+            let insets = settings.exportProfile.marginInsets
+            switch side {
+            case .top: return Double(insets.top)
+            case .left: return Double(insets.left)
+            case .bottom: return Double(insets.bottom)
+            case .right: return Double(insets.right)
             }
-        )
+        }
+        return Binding(get: value) { input in
+            settings.exportProfile.setCustomMargin(side, to: CGFloat(input))
+            // A numeric field keeps showing the typed value until editing ends.
+            let applied = value()
+            adjustedMargin = applied.formatted() == input.formatted() ? nil : applied
+        }
     }
 
     private func runningTextRow(_ label: L10nKey, text: Binding<RunningText>) -> some View {

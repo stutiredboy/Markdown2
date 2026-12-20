@@ -46,6 +46,11 @@ struct ExportProfile: Codable, Equatable, Sendable {
     /// text. Used as the first-launch default so output is unchanged by default.
     static let `default` = ExportProfile()
 
+    static let minimumContentWidth: CGFloat = 72
+    static let minimumContentHeight: CGFloat = 72
+    /// Keep the last line's descenders clear of WebKit's PDF capture rounding.
+    static let boundaryCushion: CGFloat = 14
+
     /// Page rectangle size in points (PDF user space), accounting for orientation.
     var pageSizePoints: CGSize {
         let portrait = pageSize.portraitPoints
@@ -66,6 +71,60 @@ struct ExportProfile: Codable, Equatable, Sendable {
     /// active, i.e. whether the exporter must reserve a margin band for it.
     var hasRunningText: Bool {
         showsPageNumbers || !header.isEmpty || !footer.isEmpty
+    }
+
+    private var runningTextBandHeight: CGFloat { ceil(runningTextFontSize * 1.8) }
+    var headerHeight: CGFloat { header.isEmpty ? 0 : runningTextBandHeight }
+    var footerHeight: CGFloat { showsPageNumbers || !footer.isEmpty ? runningTextBandHeight : 0 }
+
+    /// The page numbers share the footer band. Even with zero margins, reserve
+    /// the bands and the capture cushion before allowing any space for margins.
+    var maximumMarginTotals: CGSize {
+        CGSize(
+            width: pageSizePoints.width - Self.minimumContentWidth,
+            height: pageSizePoints.height - headerHeight - footerHeight
+                - Self.boundaryCushion - Self.minimumContentHeight
+        )
+    }
+
+    var isGeometryValid: Bool { !printableRect.isEmpty }
+
+    /// PDF coordinates, excluding margins and running text. The cushion is
+    /// available when composing the page but excluded from the pagination cap.
+    var printableRect: CGRect {
+        guard margins.hasValidValues,
+              !hasRunningText || (runningTextFontSize > 0 && runningTextBandHeight.isFinite) else { return .zero }
+        let insets = marginInsets
+        let limits = maximumMarginTotals
+        let horizontal = insets.left + insets.right
+        let vertical = insets.top + insets.bottom
+        // A clamped pair can sum to one ULP above its limit (32.19 + 723.70
+        // on A4). Accept that rounding error without shrinking the minimum.
+        guard horizontal <= limits.width.nextUp, vertical <= limits.height.nextUp else { return .zero }
+        return CGRect(
+            x: insets.left, y: insets.bottom + footerHeight,
+            width: Self.minimumContentWidth + max(0, limits.width - horizontal),
+            height: Self.minimumContentHeight + Self.boundaryCushion + max(0, limits.height - vertical)
+        )
+    }
+
+    var pageContentHeight: CGFloat { max(0, printableRect.height - Self.boundaryCushion) }
+
+    enum MarginSide { case top, left, bottom, right }
+
+    /// Only change the edited side. Switching paper or enabling a header may
+    /// invalidate a saved combination, but must not silently rewrite it.
+    mutating func setCustomMargin(_ side: MarginSide, to value: CGFloat) {
+        var insets = marginInsets
+        let limits = maximumMarginTotals
+        let points = value.isFinite ? max(0, value) : 0
+        switch side {
+        case .top: insets.top = min(points, max(0, limits.height - insets.bottom))
+        case .left: insets.left = min(points, max(0, limits.width - insets.right))
+        case .bottom: insets.bottom = min(points, max(0, limits.height - insets.top))
+        case .right: insets.right = min(points, max(0, limits.width - insets.left))
+        }
+        margins = .custom(top: insets.top, left: insets.left, bottom: insets.bottom, right: insets.right)
     }
 }
 
@@ -134,8 +193,12 @@ enum PageMargins: Codable, Equatable, Sendable {
         }
     }
 
-    /// Resolved per-side insets in points. Custom values are clamped to be
-    /// non-negative so a malformed profile can never produce inverted geometry.
+    /// Check the original values before using the safe insets for display.
+    var hasValidValues: Bool {
+        guard case let .custom(top, left, bottom, right) = self else { return true }
+        return [top, left, bottom, right].allSatisfy { $0.isFinite && $0 >= 0 }
+    }
+
     var insets: EdgeInsetsPoints {
         switch self {
         case let .preset(preset):
@@ -143,10 +206,10 @@ enum PageMargins: Codable, Equatable, Sendable {
             return EdgeInsetsPoints(top: p, left: p, bottom: p, right: p)
         case let .custom(top, left, bottom, right):
             return EdgeInsetsPoints(
-                top: max(0, top),
-                left: max(0, left),
-                bottom: max(0, bottom),
-                right: max(0, right)
+                top: top.isFinite ? max(0, top) : 0,
+                left: left.isFinite ? max(0, left) : 0,
+                bottom: bottom.isFinite ? max(0, bottom) : 0,
+                right: right.isFinite ? max(0, right) : 0
             )
         }
     }
