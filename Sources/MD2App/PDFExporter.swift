@@ -897,8 +897,8 @@ enum RunningTextLayout {
         return result
     }
 
-    /// Share space between occupied columns, letting a long entry use space
-    /// its neighbor doesn't need. With three entries keep the center symmetric.
+    /// Opposite edges can borrow space across the midpoint. A center entry
+    /// needs the same clearance on both sides, even with only one neighbor.
     static func frames(
         in band: CGRect, widths: [PageZone: CGFloat],
         pageNumber: (zone: PageZone, width: CGFloat, ellipsisWidth: CGFloat)? = nil
@@ -914,6 +914,34 @@ enum RunningTextLayout {
         let share = available / CGFloat(columns.count)
         func frame(_ x: CGFloat, _ width: CGFloat) -> CGRect {
             CGRect(x: x, y: band.minY, width: width, height: band.height)
+        }
+
+        if columns.count == 2, first.zone == .center || last.zone == .center {
+            let (edge, center) = first.zone == .left ? (first, last) : (last, first)
+            // Mirror the occupied edge and gap when budgeting for the center.
+            // Only the real gap counts against a mandatory page number.
+            let symmetric = band.width - 2 * gap
+            guard symmetric > 0 else { return [:] }
+            var minEdge: CGFloat = 0
+            var minCenter: CGFloat = 0
+            if let pageNumber {
+                let centered = pageNumber.zone == .center
+                let neighbor = min(share, pageNumber.ellipsisWidth, centered ? edge.width : center.width)
+                let number = min(pageNumber.width, available - neighbor)
+                (minEdge, minCenter) = centered ? (neighbor, number) : (number, neighbor)
+            }
+
+            let edgeBudget = max(minEdge, min(edge.width, symmetric / 3))
+            let centerLimit = symmetric - 2 * edgeBudget
+            let centerWidth = max(minCenter, min(center.width, centerLimit))
+            // Keep the original measurement when it sets the limit. Rounding
+            // down even one ulp can make Core Text drop a single-glyph edge.
+            let edgeWidth = centerWidth == centerLimit ? edgeBudget : max(minEdge, (symmetric - centerWidth) / 2)
+            // Shift off axis only if the number and its neighbor can't fit symmetrically.
+            let left = edge.zone == .left
+            let side = frame(left ? band.minX : band.maxX - edgeWidth, edgeWidth)
+            let centerX = left ? side.maxX + gap : side.minX - gap - centerWidth
+            return [edge.zone: side, .center: frame(centerX, centerWidth)]
         }
 
         // On a narrow page an equal share can truncate even "1 / 1". Reserve
@@ -932,12 +960,8 @@ enum RunningTextLayout {
             return frames
         }
 
-        if columns.count == 2 {
-            // Give any unused space to the center, so short centered text can
-            // stay on the page axis even when only one other zone is occupied.
-            let (edge, other) = first.zone == .left ? (first, last) : (last, first)
-            let edgeWidth = min(edge.width, available - min(share, other.width))
-            let leftWidth = edge.zone == .left ? edgeWidth : available - edgeWidth
+        if columns.count == 2, first.zone == .left, last.zone == .right {
+            let leftWidth = min(first.width, available - min(share, last.width))
             return [
                 first.zone: frame(band.minX, leftWidth),
                 last.zone: frame(band.minX + leftWidth + gap, available - leftWidth)
