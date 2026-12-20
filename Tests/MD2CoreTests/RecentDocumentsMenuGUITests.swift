@@ -1146,7 +1146,7 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
         func sourceEditor(inSplit: Bool = false) throws -> AXUIElement {
             let window = try waitForWindow(pid: pid) {
                 isTargetWindow($0) && Self.firstElement(ofRole: kAXTextAreaRole as String, in: $0) != nil
-                    && (!inSplit || Self.firstElement(ofRole: "AXWebArea", in: $0) != nil)
+                    && (Self.firstElement(ofRole: "AXWebArea", in: $0) != nil) == inSplit
             }
             let targets = Self.windows(pid: pid).filter(isTargetWindow)
             guard targets.count == 1, CFEqual(targets[0], window) else {
@@ -1186,11 +1186,13 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
                 return source
             }
         }
-        func waitText(_ expected: String, source: AXUIElement) throws {
+        func waitText(_ expected: String, source: AXUIElement, line: UInt = #line) throws {
             let deadline = Date().addingTimeInterval(5)
             while try sourceText(source) != expected, Date() < deadline { usleep(50_000) }
             let actual = try sourceText(source)
-            guard actual == expected else { throw GuardFailure("expected editor text \(expected.debugDescription), saw \(actual.debugDescription)") }
+            guard actual == expected else {
+                throw GuardFailure("expected editor text \(expected.debugDescription) at line \(line), saw \(actual.debugDescription)")
+            }
         }
         func paste(_ title: String, plain: String, html: String? = nil, source: AXUIElement) throws {
             board.clearContents()
@@ -1200,7 +1202,9 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
             try select(source)
             try pressPasteCommand(title, pid: pid)
         }
-        try useMenu("Mode", "Edit", pid: pid)
+        // The isolated app opens this document in Edit. Pressing the already
+        // active mode leaves a menu action in flight while the first paste
+        // targets the editor that was visible before that press.
         var source = try sourceEditor()
         let original = try sourceText(source)
         let disk = try Data(contentsOf: document)
@@ -2064,6 +2068,15 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
             }
         }
 
+        // AXPress can return while the preceding menu still tracks. Its
+        // successor may already expose enabled items even when closed.
+        func menuIsSelected() -> Bool? {
+            var value: CFTypeRef?
+            guard let entry = menuBarItem(menuTitle, pid: pid),
+                  AXUIElementCopyAttributeValue(entry, kAXSelectedAttribute as CFString, &value) == .success else { return nil }
+            return value as? Bool
+        }
+
         func validatedItem(_ title: String, enabled: Bool) -> AXUIElement? {
             guard let entry = menuBarItem(menuTitle, pid: pid), let menu = Self.children(of: entry).first else { return nil }
             return Self.children(of: menu).first {
@@ -2090,6 +2103,7 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
                           AXUIElementPerformAction(entry, kAXPressAction as CFString) == .success else { return nil }
                     tracking = true
                 }
+                guard menuIsSelected() == true else { return nil }
                 return validatedItem(title, enabled: enabled)
             }
         }
@@ -2101,6 +2115,7 @@ final class RecentDocumentsMenuGUITests: XCTestCase {
                 throw GuardFailure("could not press \(menuTitle) > \(selection)")
             }
             dispatched = true
+            _ = try wait("\(menuTitle) to close after \(selection)") { menuIsSelected() == false ? true : nil }
         }
     }
 
