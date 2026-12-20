@@ -47,6 +47,10 @@
 
 ### Fixed
 
+- PDF export and printing now flag margins that leave too little room for the document. Settings shows the limits for the selected paper, orientation, header and footer.
+
+- Long headers and footers in PDFs and printouts now end with an ellipsis before they overlap another column or cross a margin. The `{date}` placeholder follows the app language.
+
 - Cancel shortcut recording with Esc or a second click. Recording also stops when you move to another control, tab, or window. Shortcut conflicts now name the command in the selected language.
 
 - Keep Find matches readable in the source editor in light and dark appearances, including in Focus Mode. Closing Find restores the original syntax colors.

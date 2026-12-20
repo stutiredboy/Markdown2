@@ -56,6 +56,66 @@ struct ExportConfigurationTests {
 
     // MARK: - The active profile flows into export and print
 
+    @Test func invalidMarginsFailSynchronouslyWithoutTouchingDestination() throws {
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).pdf")
+        let original = Data("existing PDF".utf8)
+        try original.write(to: destination)
+        defer { try? FileManager.default.removeItem(at: destination) }
+        for margins in [
+            PageMargins.custom(top: 0, left: 320, bottom: 0, right: 320),
+            .custom(top: 450, left: 0, bottom: 450, right: 0),
+            .custom(top: 0, left: 295, bottom: 0, right: 295),
+            .custom(top: 380, left: 0, bottom: 380, right: 0),
+            .custom(top: .nan, left: 0, bottom: 0, right: 0)
+        ] {
+            let exporter = PDFExporter(destinationURL: destination, profile: ExportProfile(margins: margins)) {
+                Issue.record("Attempted to publish a PDF with invalid margins")
+                return false
+            }
+            var calls = 0
+            exporter.export(html: "<p>Body</p>", outline: [], baseURL: nil) { result in
+                calls += 1
+                guard case let .failure(error) = result,
+                      case .invalidMargins = error as? PDFExporter.ExportError else {
+                    Issue.record("Expected invalidMargins, got \(result)")
+                    return
+                }
+            }
+            #expect(calls == 1)
+            exporter.cancel()
+            #expect(calls == 1)
+            #expect(try Data(contentsOf: destination) == original)
+        }
+    }
+
+    @Test(arguments: [AppLanguage.english, .zhHans])
+    func invalidMarginsBlockExportAndPrintBeforeRendering(language: AppLanguage) async {
+        let profile = ExportProfile(margins: .custom(top: 0, left: 320, bottom: 0, right: 320))
+        let store = DocumentStore(
+            pdfDestinationPicker: { _ in
+                Issue.record("The destination picker opened for an invalid profile")
+                return nil
+            },
+            documentPrinterFactory: {
+                Issue.record("Printing started for an invalid profile")
+                return CapturingPrinter()
+            },
+            exportProfileProvider: { profile },
+            alertTextProvider: { L10n.text($0, language: language) },
+            renderWorker: DocumentRenderWorker { Issue.record("Rendered Markdown for an invalid profile") }
+        )
+        let detail = L10n.text(.alertInvalidMargins, language: language)
+        #expect(detail.contains(language == .zhHans ? "设置" : "Settings"))
+        await store.exportPDF()
+        #expect(store.alert?.detail == detail)
+        #expect(!store.isProducingDerivedArtifact)
+        store.alert = nil
+        await store.print()
+        #expect(store.alert?.message == L10n.text(.alertCouldNotPrint, language: language))
+        #expect(store.alert?.detail == detail)
+        #expect(!store.isProducingDerivedArtifact)
+    }
+
     @Test func exportPDFAppliesProfileFromProvider() async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("md2-export-config-\(UUID().uuidString)")

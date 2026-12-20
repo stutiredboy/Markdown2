@@ -19,6 +19,7 @@ import WebKit
 @MainActor
 final class PDFExporter: NSObject, WKNavigationDelegate {
     enum ExportError: LocalizedError {
+        case invalidMargins
         case timedOut
         case renderFailed
         case writeFailed
@@ -27,6 +28,8 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
 
         var errorDescription: String? {
             switch self {
+            case .invalidMargins:
+                return L10n.text(.alertInvalidMargins, language: .english)
             case .timedOut:
                 return "The document took too long to render."
             case .renderFailed:
@@ -56,34 +59,12 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
     /// Overall guard so a page that never finishes loading cannot hang export.
     private static let overallTimeout: TimeInterval = 30
 
-    /// Output page geometry, resolved from the active export profile (default: A4
-    /// portrait with narrow margins — the previous fixed behavior). Fixing the
-    /// exporter's own print geometry — rather than the system paper size, whose
-    /// default margins are large (~1.5") and waste the page under the preview's
-    /// reading-oriented styles — keeps output consistent regardless of print locale.
-    private let pageSize: CGSize
-    private let margins: PDFPaginator.Margins
-
-    /// Clearance kept below the last line on a page (roughly one print line).
-    /// Page bands are capped at the printable height *minus* this cushion
-    /// so a band never fills the page to the pixel; otherwise `createPDF` rounding
-    /// at a maximal page could shave the bottom line's descenders.
-    static let boundaryCushion: CGFloat = 14
-
-    private let webView: WKWebView
-    private let documentLoader = WebDocumentLoader()
-    /// Hosts `webView` off-screen. A WKWebView with no window is treated as
-    /// non-visible, so WebKit throttles it: the first load can stall and
-    /// `createPDF` can capture nothing — which is why the first export of a new
-    /// window produced no file while a retry (with WebKit warm) worked. A real
-    /// window, parked far off-screen, makes WebKit lay it out and render.
-    let hostWindow: NSWindow  // internal so @testable tests can verify the forced-light appearance
+    private lazy var documentLoader = WebDocumentLoader()
     private let destinationURL: URL
     private let canWriteDestination: () -> Bool
-    /// The active export profile: page geometry plus any page-number/header/footer
-    /// configuration. Geometry is consumed in `init`; running-text settings are
-    /// consumed when composing pages.
     private let profile: ExportProfile
+    private let language: AppLanguage
+    private var printableRect: CGRect { profile.printableRect }
     /// Document headings (whose slug `id`s match the rendered heading elements),
     /// used to build the PDF outline. Empty when the document has no headings, in
     /// which case the PDF is written without an outline.
@@ -102,52 +83,21 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
     /// `export`; empty when the profile draws no running text.
     private var documentTitle: String = ""
 
-    /// The drawable area of a page, inside the margins.
-    private var printableWidth: CGFloat { pageSize.width - margins.left - margins.right }
-    /// The printable height available for *content*, after reserving header/footer
-    /// bands inside the margins. Running text never overlaps content because the
-    /// content area is inset past the reserved band.
-    private var printableHeight: CGFloat { pageSize.height - contentTopInset - contentBottomInset }
-    /// The maximum height of page *content*: the printable height minus the
-    /// boundary cushion. Used for both the break-probe's "atomic block fits a
-    /// page" threshold and the band height cap, so the two stay consistent.
-    private var pageContentHeight: CGFloat { max(72, printableHeight - Self.boundaryCushion) }
-
-    /// Reserved height for one line of running text (header or footer), sized to the
-    /// running-text font with breathing room. Enforced even when the margin preset
-    /// is `none`, so an enabled header/footer always has room and never overlaps
-    /// content.
-    private var runningTextBandHeight: CGFloat { ceil(profile.runningTextFontSize * 1.8) }
-    private var headerActive: Bool { !profile.header.isEmpty }
-    private var footerActive: Bool { profile.showsPageNumbers || !profile.footer.isEmpty }
-    /// Distance from the page top to the top of the content area: the configured top
-    /// margin plus a reserved header band when a header is drawn.
-    private var contentTopInset: CGFloat { margins.top + (headerActive ? runningTextBandHeight : 0) }
-    /// Distance from the page bottom to the bottom of the content area: the
-    /// configured bottom margin plus a reserved footer band when a footer or page
-    /// number is drawn.
-    private var contentBottomInset: CGFloat { margins.bottom + (footerActive ? runningTextBandHeight : 0) }
-
-    init(destinationURL: URL, profile: ExportProfile = .default, canWriteDestination: @escaping () -> Bool = { true }) {
+    init(
+        destinationURL: URL,
+        profile: ExportProfile = .default,
+        language: AppLanguage = .system,
+        canWriteDestination: @escaping () -> Bool = { true }
+    ) {
         self.destinationURL = destinationURL
         self.profile = profile
+        self.language = language
         self.canWriteDestination = canWriteDestination
+        super.init()
+    }
 
-        // Page geometry comes from the export profile (default: A4 portrait with
-        // narrow margins), not the system paper size, so output is consistent
-        // regardless of the print locale.
-        pageSize = profile.pageSizePoints
-        let insets = profile.marginInsets
-        margins = PDFPaginator.Margins(
-            top: insets.top,
-            left: insets.left,
-            bottom: insets.bottom,
-            right: insets.right
-        )
-        // Lay out at the printable width so text renders at its native size; the
-        // height is nominal since each band is captured from the full content.
-        let layoutWidth = max(72, pageSize.width - margins.left - margins.right)
-
+    /// Defer all WebKit setup until export has validated the profile.
+    private lazy var webView: WKWebView = {
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         documentLoader.install(on: configuration)
@@ -162,11 +112,18 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
         )
         configuration.userContentController.addUserScript(printStyle)
 
-        let frame = NSRect(x: 0, y: 0, width: layoutWidth, height: pageSize.height)
-        webView = WKWebView(frame: frame, configuration: configuration)
+        let frame = NSRect(x: 0, y: 0, width: printableRect.width, height: profile.pageSizePoints.height)
+        let webView = WKWebView(frame: frame, configuration: configuration)
+        documentLoader.onFailure = { [weak self] error in self?.finish(.failure(error)) }
+        webView.navigationDelegate = self
+        return webView
+    }()
 
-        hostWindow = NSWindow(
-            contentRect: frame,
+    /// A window keeps WebKit from throttling offscreen loads and blanking the
+    /// first capture. Exposed internally for the forced-light appearance test.
+    private(set) lazy var hostWindow: NSWindow = {
+        let hostWindow = NSWindow(
+            contentRect: webView.frame,
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -183,11 +140,8 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
         // steals key focus, while still counting as on-screen to WebKit.
         hostWindow.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
 
-        super.init()
-        documentLoader.onFailure = { [weak self] error in self?.finish(.failure(error)) }
-        webView.navigationDelegate = self
-        hostWindow.orderFrontRegardless()
-    }
+        return hostWindow
+    }()
 
     /// Loads `html` (resolving relative resources under `baseURL`) and, once it
     /// settles, writes a paginated PDF to the destination, reporting the outcome
@@ -203,6 +157,11 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
         guard !hasFinished, self.completion == nil else { return }
+        guard profile.isGeometryValid else {
+            hasFinished = true
+            completion(.failure(ExportError.invalidMargins))
+            return
+        }
         self.completion = completion
         self.remoteResourcePolicy = remoteResourcePolicy
         self.remoteImageBlockedLabel = remoteImageBlockedLabel
@@ -218,6 +177,7 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
         timeoutWorkItem = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.overallTimeout, execute: timeout)
 
+        hostWindow.orderFrontRegardless()
         documentLoader.load(html, baseURL: baseURL, remoteResourcePolicy: remoteResourcePolicy, in: webView)
     }
 
@@ -313,7 +273,7 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
         // boxes and blocks) so pagination never slices a line across two pages,
         // then capture and paginate. Probe with the cushioned content height so an
         // atomic block is "kept whole" only when a band can actually hold it.
-        webView.evaluateJavaScript(Self.breakProbeScript(maxAtomicHeight: pageContentHeight)) { [weak self] result, _ in
+        webView.evaluateJavaScript(Self.breakProbeScript(maxAtomicHeight: profile.pageContentHeight)) { [weak self] result, _ in
             Task { @MainActor in
                 guard let self else { return }
                 let payload = result as? [String: Any]
@@ -329,10 +289,9 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
         guard !hasFinished else { return }
 
         guard contentHeight > 0,
-              pageContentHeight > 0,
               let bands = PDFPaginator.bands(
                 sourceHeight: contentHeight,
-                maxBand: pageContentHeight,
+                maxBand: profile.pageContentHeight,
                 cuts: breaks
               ) else {
             finish(.failure(ExportError.renderFailed))
@@ -422,11 +381,10 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
     private func composePDF(from pages: [Data], outline: [PDFPaginator.OutlineNode]) -> Data? {
         let output = NSMutableData()
         guard let consumer = CGDataConsumer(data: output as CFMutableData) else { return nil }
-        var mediaBox = CGRect(origin: .zero, size: pageSize)
+        var mediaBox = CGRect(origin: .zero, size: profile.pageSizePoints)
         guard let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else { return nil }
 
-        guard printableWidth > 0, printableHeight > 0 else { return nil }
-        let box = CGSize(width: printableWidth, height: printableHeight)
+        let box = printableRect
 
         for (pageIndex, data) in pages.enumerated() {
             guard let provider = CGDataProvider(data: data as CFData),
@@ -441,14 +399,14 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
             // (its width already equals the printable width and, with the cushion,
             // its height is below the printable height); only a single atomic block
             // taller than a page scales down to fit height. No clamp slices content.
-            let scale = PDFPaginator.fitScale(source: sourceRect.size, into: box)
+            let scale = PDFPaginator.fitScale(source: sourceRect.size, into: box.size)
             let drawnWidth = sourceRect.width * scale
             let drawnHeight = sourceRect.height * scale
             // Top-align inside the content area (CG origin is bottom-left). The
             // content area is inset past any reserved header/footer band, so the
             // running text drawn below never overlaps content.
-            let originX = margins.left
-            let originY = contentBottomInset + printableHeight - drawnHeight
+            let originX = box.minX
+            let originY = box.maxY - drawnHeight
 
             context.beginPDFPage(nil)
             context.saveGState()
@@ -465,15 +423,13 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
         }
 
         if !outline.isEmpty {
-            // A heading sits `offsetInPage` below the top of the content area, which
-            // begins at `pageSize.height - contentTopInset` (the top margin plus any
-            // reserved header band).
+            // Heading offsets are relative to the top of the body, below the header.
             CGPDFContextSetOutline(context, PDFPaginator.outlineDictionary(
                 for: outline,
                 pageCount: pages.count,
-                pageHeight: pageSize.height,
-                contentTop: pageSize.height - contentTopInset,
-                left: margins.left
+                pageHeight: profile.pageSizePoints.height,
+                contentTop: box.maxY,
+                left: box.minX
             ))
         }
 
@@ -488,134 +444,70 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
         return document.outline != nil
     }
 
-    /// Locale-aware date for the `{date}` running-text token.
-    private static let runningTextDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .none
-        return formatter
-    }()
+    // Resolve once per job, so even an export spanning midnight uses one date.
+    private lazy var runningTextDate = Self.formattedDate(.now, language: language)
 
-    /// Draws the configured running header/footer (and page number) into the page
-    /// margins for one page, inside the reserved band so content is never
-    /// overlapped. Each zone resolves `{title}/{date}/{page}/{pageCount}` tokens;
-    /// when page numbers are enabled, the page number fills its chosen footer zone.
+    nonisolated static func formattedDate(_ date: Date, language: AppLanguage) -> String {
+        let locale: Locale = switch language {
+        case .english: Locale(identifier: "en_US")
+        case .zhHans: Locale(identifier: "zh_Hans_CN")
+        case .system: .current
+        }
+        return date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: locale))
+    }
+
     private func drawRunningText(in context: CGContext, pageNumber: Int, pageCount: Int) {
         guard profile.hasRunningText else { return }
-
-        let resolveContext = RunningTextContext(
-            title: documentTitle,
-            date: Self.runningTextDateFormatter.string(from: Date()),
-            page: pageNumber,
-            pageCount: pageCount
+        let values = RunningTextContext(
+            title: documentTitle, date: runningTextDate, page: pageNumber, pageCount: pageCount
         )
-        let contentLeft = margins.left
-        let contentWidth = max(0, pageSize.width - margins.left - margins.right)
+        let body = printableRect
         let font = NSFont.systemFont(ofSize: profile.runningTextFontSize)
-
-        if headerActive {
-            // The header band's bottom edge is the content top; it occupies the
-            // reserved band above it, inside the top margin.
-            drawRunningLine(
-                profile.header,
-                pageNumber: nil,
-                contentLeft: contentLeft,
-                contentWidth: contentWidth,
-                bandBottomY: pageSize.height - contentTopInset,
-                font: font,
-                resolveContext: resolveContext,
-                in: context
-            )
+        if profile.headerHeight > 0 {
+            let band = CGRect(x: body.minX, y: body.maxY, width: body.width, height: profile.headerHeight)
+            drawRunningLine(profile.header, values: values, pageNumberZone: nil, band: band, font: font, in: context)
         }
-
-        if footerActive {
-            // The footer band sits just below content, inside the bottom margin: its
-            // bottom edge is at the configured bottom margin.
-            let pageNumber = profile.showsPageNumbers
-                ? (text: "\(pageNumber) / \(pageCount)", zone: profile.pageNumberAlignment)
-                : nil
+        if profile.footerHeight > 0 {
+            let band = CGRect(x: body.minX, y: profile.marginInsets.bottom, width: body.width, height: profile.footerHeight)
             drawRunningLine(
-                profile.footer,
-                pageNumber: pageNumber,
-                contentLeft: contentLeft,
-                contentWidth: contentWidth,
-                bandBottomY: margins.bottom,
-                font: font,
-                resolveContext: resolveContext,
-                in: context
+                profile.footer, values: values,
+                pageNumberZone: profile.showsPageNumbers ? profile.pageNumberAlignment : nil,
+                band: band, font: font, in: context
             )
         }
     }
 
-    /// Draws the left/center/right zones of one running line. When page numbers are
-    /// enabled for a zone, the page number is appended to any footer text already in
-    /// that zone (rather than replacing it), so enabling page numbers never hides a
-    /// configured header/footer entry — even when both target the same zone.
     private func drawRunningLine(
-        _ runningText: RunningText,
-        pageNumber: (text: String, zone: PageZone)?,
-        contentLeft: CGFloat,
-        contentWidth: CGFloat,
-        bandBottomY: CGFloat,
-        font: NSFont,
-        resolveContext: RunningTextContext,
-        in context: CGContext
+        _ runningText: RunningText, values: RunningTextContext, pageNumberZone: PageZone?,
+        band: CGRect, font: NSFont, in context: CGContext
     ) {
-        for zone in PageZone.allCases {
-            var text = RunningTextToken.resolve(runningText.text(for: zone), with: resolveContext)
-            if let pageNumber, pageNumber.zone == zone {
-                text = text.isEmpty ? pageNumber.text : "\(text)  \(pageNumber.text)"
-            }
-            guard !text.isEmpty else { continue }
-            drawZoneText(
-                text,
-                zone: zone,
-                contentLeft: contentLeft,
-                contentWidth: contentWidth,
-                bandBottomY: bandBottomY,
-                font: font,
-                in: context
-            )
-        }
-    }
-
-    /// Draws a single zone's text as one Core Text line, horizontally aligned to the
-    /// zone and vertically centered in the reserved band.
-    private func drawZoneText(
-        _ text: String,
-        zone: PageZone,
-        contentLeft: CGFloat,
-        contentWidth: CGFloat,
-        bandBottomY: CGFloat,
-        font: NSFont,
-        in context: CGContext
-    ) {
-        let line = CTLineCreateWithAttributedString(
-            NSAttributedString(string: text, attributes: [.font: font])
+        let lines = RunningTextLayout.lines(runningText, values: values, pageNumberZone: pageNumberZone, font: font)
+        let frames = RunningTextLayout.frames(
+            in: band, widths: lines.mapValues { $0.width },
+            pageNumber: pageNumberZone.flatMap { lines[$0]?.numberReservation(in: $0) }
         )
-        var ascent: CGFloat = 0
-        var descent: CGFloat = 0
-        var leading: CGFloat = 0
-        let textWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        for zone in PageZone.allCases {
+            guard let frame = frames[zone], let line = lines[zone]?.fitting(frame.width) else { continue }
 
-        let x: CGFloat
-        switch zone {
-        case .left:
-            x = contentLeft
-        case .center:
-            x = contentLeft + max(0, (contentWidth - textWidth) / 2)
-        case .right:
-            x = contentLeft + max(0, contentWidth - textWidth)
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
+            let x: CGFloat = switch zone {
+            case .left: frame.minX
+            case .center: min(max(band.midX - width / 2, frame.minX), frame.maxX - width)
+            case .right: frame.maxX - width
+            }
+            let baseline = frame.midY - (ascent - descent) / 2
+
+            context.saveGState()
+            // Ink can overhang typographic bounds, including after truncation.
+            context.clip(to: frame)
+            context.setFillColor(CGColor(gray: 0.33, alpha: 1.0))
+            context.textMatrix = .identity
+            context.textPosition = CGPoint(x: x, y: baseline)
+            CTLineDraw(line, context)
+            context.restoreGState()
         }
-        // Vertically center the line within the reserved band.
-        let baselineY = bandBottomY + (runningTextBandHeight - (ascent + descent)) / 2 + descent
-
-        context.saveGState()
-        context.setFillColor(CGColor(gray: 0.33, alpha: 1.0))
-        context.textMatrix = .identity
-        context.textPosition = CGPoint(x: x, y: baselineY)
-        CTLineDraw(line, context)
-        context.restoreGState()
     }
 
     /// Parses the break-probe's `headings` payload into a map of heading `id` →
@@ -971,6 +863,8 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
     private func finish(_ result: Result<Void, Error>) {
         guard !hasFinished else { return }
         hasFinished = true
+        // Cancellation before export must not initialize the lazy render host.
+        guard let completion else { return }
         documentLoader.invalidate(in: webView)
 
         timeoutWorkItem?.cancel()
@@ -978,10 +872,145 @@ final class PDFExporter: NSObject, WKNavigationDelegate {
 
         hostWindow.orderOut(nil)
 
-        let completion = self.completion
         self.completion = nil
-        completion?(result)
+        completion(result)
     }
 }
 
 extension PDFExporter: PDFExporting {}
+
+/// A header and a footer each get one band. Resolve tokens and automatic
+/// numbering before measuring, so empty substitutions consume no column or gap.
+enum RunningTextLayout {
+    static let gap: CGFloat = 12
+
+    static func lines(
+        _ text: RunningText, values: RunningTextContext, pageNumberZone: PageZone?, font: NSFont
+    ) -> [PageZone: Line] {
+        var result: [PageZone: Line] = [:]
+        for zone in PageZone.allCases {
+            let resolved = RunningTextToken.resolve(text.text(for: zone), with: values)
+            let number = zone == pageNumberZone ? "\(values.page) / \(values.pageCount)" : nil
+            guard !resolved.isEmpty || number != nil else { continue }
+            result[zone] = Line(text: resolved, number: number, font: font)
+        }
+        return result
+    }
+
+    /// Share space between occupied columns, letting a long entry use space
+    /// its neighbor doesn't need. With three entries keep the center symmetric.
+    static func frames(
+        in band: CGRect, widths: [PageZone: CGFloat],
+        pageNumber: (zone: PageZone, width: CGFloat, ellipsisWidth: CGFloat)? = nil
+    ) -> [PageZone: CGRect] {
+        let columns = PageZone.allCases.compactMap { zone -> (zone: PageZone, width: CGFloat)? in
+            guard let width = widths[zone], width.isFinite, width > 0 else { return nil }
+            return (zone, width)
+        }
+        guard let first = columns.first, let last = columns.last, !band.isEmpty else { return [:] }
+        if columns.count == 1 { return [first.zone: band] }
+        let available = band.width - gap * CGFloat(columns.count - 1)
+        guard available > 0 else { return [:] }
+        let share = available / CGFloat(columns.count)
+        func frame(_ x: CGFloat, _ width: CGFloat) -> CGRect {
+            CGRect(x: x, y: band.minY, width: width, height: band.height)
+        }
+
+        // On a narrow page an equal share can truncate even "1 / 1". Reserve
+        // the number first, leaving at least an ellipsis for each neighbor.
+        if let pageNumber, pageNumber.width > share {
+            let neighbors = CGFloat(columns.count - 1)
+            let reserved = min(pageNumber.width, available - neighbors * min(share, pageNumber.ellipsisWidth))
+            let remaining = (available - reserved) / neighbors
+            var x = band.minX
+            var frames: [PageZone: CGRect] = [:]
+            for column in columns {
+                let width = column.zone == pageNumber.zone ? reserved : remaining
+                frames[column.zone] = frame(x, width)
+                x += width + gap
+            }
+            return frames
+        }
+
+        if columns.count == 2 {
+            // Give any unused space to the center, so short centered text can
+            // stay on the page axis even when only one other zone is occupied.
+            let (edge, other) = first.zone == .left ? (first, last) : (last, first)
+            let edgeWidth = min(edge.width, available - min(share, other.width))
+            let leftWidth = edge.zone == .left ? edgeWidth : available - edgeWidth
+            return [
+                first.zone: frame(band.minX, leftWidth),
+                last.zone: frame(band.minX + leftWidth + gap, available - leftWidth)
+            ]
+        }
+
+        let sideDemand = max(first.width, last.width)
+        let center = min(columns[1].width, available - 2 * min(share, sideDemand))
+        let side = (available - center) / 2
+        return [
+            .left: frame(band.minX, side),
+            .center: frame(band.midX - center / 2, center),
+            .right: frame(band.maxX - side, side)
+        ]
+    }
+
+    struct Line {
+        private let text: String
+        private let line: CTLine
+        private let number: String?
+        private let font: NSFont
+
+        init(text: String, number: String?, font: NSFont) {
+            self.font = font
+            self.number = number
+            self.text = [text, number].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "  ")
+            line = Self.makeLine(self.text, font: font)
+        }
+
+        private static func makeLine(_ text: String, font: NSFont) -> CTLine {
+            CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
+        }
+
+        var width: CGFloat { CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) }
+
+        func numberReservation(in zone: PageZone) -> (zone: PageZone, width: CGFloat, ellipsisWidth: CGFloat)? {
+            guard let number else { return nil }
+            func measure(_ text: String) -> CGFloat {
+                CGFloat(CTLineGetTypographicBounds(Self.makeLine(text, font: font), nil, nil, nil))
+            }
+            return (zone, measure(number), measure("…"))
+        }
+
+        func fitting(_ limit: CGFloat) -> CTLine? {
+            guard width > limit else { return line }
+            // Keep an appended page number visible when truncating a long title.
+            let suffix = number.map { "…  " + $0 } ?? "…"
+            let marker = NSAttributedString.Key("MD2TruncationToken")
+            let token = CTLineCreateWithAttributedString(
+                NSAttributedString(string: suffix, attributes: [.font: font, marker: true])
+            )
+            guard let truncated = CTLineCreateTruncatedLine(line, limit, .end, token) else {
+                // The token alone doesn't fit. Give the number the whole column.
+                guard let number else { return nil }
+                return Line(text: number, number: nil, font: font).fitting(limit)
+            }
+
+            // Core Text draws the token but maps its glyphs to the original
+            // string in the PDF. Rebuild at its chosen break so PDF search and
+            // copy see the same ellipsis and page number as the printed page.
+            guard let runs = CTLineGetGlyphRuns(truncated) as? [CTRun],
+                  let tokenRun = runs.first(where: { (CTRunGetAttributes($0) as NSDictionary)[marker] != nil })
+            else { return truncated }
+            let end = CTRunGetStringRange(tokenRun).location
+            guard let range = Range(NSRange(location: 0, length: end), in: text) else { return truncated }
+            var prefix = String(text[range])
+            var result = Self.makeLine(prefix + suffix, font: font)
+            // Reshaping at the new end can change kerning or a joining glyph.
+            while !prefix.isEmpty && CTLineGetTypographicBounds(result, nil, nil, nil) > limit {
+                prefix.removeLast()
+                result = Self.makeLine(prefix + suffix, font: font)
+            }
+            return result
+        }
+    }
+}

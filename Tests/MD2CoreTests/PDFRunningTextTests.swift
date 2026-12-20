@@ -1,10 +1,11 @@
 import AppKit
+import CoreText
 import PDFKit
 import XCTest
 import MD2Core
 @testable import MD2App
 
-/// GUI-gated verification that the export profile's page numbers, header, and
+/// Layout tests plus GUI-gated verification that the profile's page numbers, header, and
 /// footer are drawn into the PDF, on every page, without overlapping or clipping
 /// content — including the `none` margin preset, where a minimum band is still
 /// reserved. Running text is real text (Core Text glyphs), so PDFKit can extract
@@ -12,6 +13,146 @@ import MD2Core
 ///
 /// `MD2_RUN_GUI_TESTS=1 swift test --filter PDFRunningTextTests`.
 final class PDFRunningTextTests: XCTestCase {
+    func testDateUsesTheRequestedLanguage() throws {
+        let calendar = Calendar(identifier: .gregorian)
+        let date = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 6, day: 24, hour: 12)))
+        XCTAssertEqual(PDFExporter.formattedDate(date, language: .english), "Jun 24, 2026")
+        XCTAssertEqual(PDFExporter.formattedDate(date, language: .zhHans), "2026年6月24日")
+    }
+
+    func testSingleLongColumnUsesTheWholeBandAndTruncates() throws {
+        let band = CGRect(x: 38, y: 40, width: 168, height: 17)
+        let values = RunningTextContext(title: "", date: "", page: 2, pageCount: 12)
+        let lines = RunningTextLayout.lines(
+            RunningText(left: "{title}", center: String(repeating: "会议记录", count: 40), right: "{date}"),
+            values: values, pageNumberZone: nil, font: .systemFont(ofSize: 9)
+        )
+        let frames = RunningTextLayout.frames(in: band, widths: lines.mapValues { $0.width })
+        XCTAssertEqual(frames, [.center: band])
+        let original = try XCTUnwrap(lines[.center])
+        XCTAssertGreaterThan(original.width, band.width)
+        let line = try XCTUnwrap(original.fitting(band.width))
+        XCTAssertGreaterThan(CTLineGetGlyphCount(line), 1)
+        XCTAssertLessThanOrEqual(CTLineGetTypographicBounds(line, nil, nil, nil), band.width)
+    }
+
+    func testTwoColumnsShareSpaceAndGiveUnusedWidthToLongText() throws {
+        let band = CGRect(x: 36, y: 40, width: 312, height: 17)
+        for (a, b) in [(PageZone.left, PageZone.center), (.left, .right), (.center, .right)] {
+            let frames = RunningTextLayout.frames(in: band, widths: [a: 500, b: 500])
+            let leading = try XCTUnwrap(frames[a])
+            let trailing = try XCTUnwrap(frames[b])
+            XCTAssertEqual(leading.width, 150)
+            XCTAssertEqual(trailing.width, 150)
+            XCTAssertEqual(trailing.minX - leading.maxX, 12)
+        }
+        let lines = RunningTextLayout.lines(
+            RunningText(left: "{title}"),
+            values: RunningTextContext(title: String(repeating: "W", count: 100), date: "", page: 1, pageCount: 9),
+            pageNumberZone: .right, font: .systemFont(ofSize: 9)
+        )
+        let frames = RunningTextLayout.frames(in: band, widths: lines.mapValues { $0.width })
+        XCTAssertGreaterThan(try XCTUnwrap(frames[.left]).width, 250)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(frames[.right]).width, try XCTUnwrap(lines[.right]).width)
+    }
+
+    func testThreeLongColumnsAreSeparatedAndSymmetricEvenAtMinimumWidth() throws {
+        for width in [ExportProfile.minimumContentWidth, 451.28] {
+            let band = CGRect(x: 36, y: 40, width: width, height: 17)
+            let frames = RunningTextLayout.frames(in: band, widths: [.left: 900, .center: 700, .right: 800])
+            let left = try XCTUnwrap(frames[.left])
+            let center = try XCTUnwrap(frames[.center])
+            let right = try XCTUnwrap(frames[.right])
+            XCTAssertEqual(left.minX, band.minX)
+            XCTAssertEqual(center.midX, band.midX, accuracy: 0.001)
+            XCTAssertEqual(right.maxX, band.maxX, accuracy: 0.001)
+            XCTAssertEqual(center.minX - left.maxX, 12, accuracy: 0.001)
+            XCTAssertEqual(right.minX - center.maxX, 12, accuracy: 0.001)
+        }
+    }
+
+    @MainActor
+    func testStoreExportsDateInCurrentAppLanguageWithoutRelaunch() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MD2_RUN_GUI_TESTS"] == "1")
+        _ = NSApplication.shared
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "PDFRunningText-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults)
+        let destination = dir.appendingPathComponent("date.pdf")
+        let store = DocumentStore(
+            pdfDestinationPicker: { _ in destination },
+            exportProfileProvider: { ExportProfile(header: RunningText(left: "{date}")) },
+            exportLanguageProvider: { settings.effectiveLanguage }
+        )
+        store.text = "Body"
+        for setting in [AppLanguage.english, .zhHans] {
+            settings.language = setting
+            let start = Date()
+            await store.exportPDF()
+            while store.isProducingDerivedArtifact && Date().timeIntervalSince(start) < 35 {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertFalse(store.isProducingDerivedArtifact)
+            XCTAssertNil(store.alert)
+            // PDFKit sometimes inserts spaces between CJK and Latin font runs.
+            let text = try XCTUnwrap(PDFDocument(url: destination)?.string).filter { !$0.isWhitespace }
+            let dates = [start, Date()].map { PDFExporter.formattedDate($0, language: setting) }
+            XCTAssertTrue(dates.contains(where: { text.contains($0.filter { !$0.isWhitespace }) }), text)
+            try FileManager.default.removeItem(at: destination)
+        }
+    }
+
+    @MainActor
+    func testMinimumWidthFooterKeepsAutomaticNumberAtEveryAlignment() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MD2_RUN_GUI_TESTS"] == "1")
+        _ = NSApplication.shared
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = (1...60).map { "Line \($0)" }.joined(separator: "\n\n")
+        for zone in PageZone.allCases {
+            let profile = ExportProfile(
+                pageSize: .letter, margins: .custom(top: 325, left: 270, bottom: 325, right: 270),
+                showsPageNumbers: true, pageNumberAlignment: zone,
+                footer: RunningText(left: "{title}", center: "{title}", right: "{title}")
+            )
+            let document = try export(markdown: source, profile: profile, title: "Quarterly Report",
+                                      into: dir, fileName: "\(zone).pdf")
+            XCTAssertGreaterThanOrEqual(document.pageCount, 10)
+            let text = try XCTUnwrap(document.page(at: 9)?.string)
+            XCTAssertTrue(text.contains("10 / \(document.pageCount)"), "\(zone) \(text)")
+            XCTAssertGreaterThanOrEqual(text.filter { $0 == "…" }.count, 2, "\(zone) \(text)")
+        }
+    }
+
+    @MainActor
+    func testLongRunningTextIsTruncatedInsideEachColumn() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MD2_RUN_GUI_TESTS"] == "1")
+        _ = NSApplication.shared
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let profile = ExportProfile(
+            margins: .preset(.normal),
+            showsPageNumbers: true, pageNumberAlignment: .right,
+            header: RunningText(left: "{title}", center: "{title}", right: "{title}"),
+            footer: RunningText(right: "{title}")
+        )
+        let document = try export(
+            markdown: "Body", profile: profile, title: String(repeating: "WideTitle", count: 30), into: dir
+        )
+        let page = try XCTUnwrap(document.page(at: 0))
+        let text = try XCTUnwrap(page.string)
+        XCTAssertEqual(text.filter { $0 == "…" }.count, 4, text)
+        XCTAssertTrue(text.contains("1 / 1"), text)
+        let bounds = try XCTUnwrap(page.selection(for: NSRange(location: 0, length: page.numberOfCharacters)))
+            .bounds(for: page)
+        XCTAssertGreaterThanOrEqual(bounds.minX, 71)
+        XCTAssertLessThanOrEqual(bounds.maxX, page.bounds(for: .mediaBox).maxX - 71)
+    }
+
     @MainActor
     func testExportDrawsPageNumbersHeaderAndFooterOnEveryPage() throws {
         try XCTSkipUnless(
@@ -183,9 +324,7 @@ final class PDFRunningTextTests: XCTestCase {
         }
         wait(for: [done], timeout: 35)
 
-        guard case .success = outcome else {
-            throw XCTSkip("export failed: \(String(describing: outcome))")
-        }
+        try XCTUnwrap(outcome).get()
         return try XCTUnwrap(PDFDocument(url: destination))
     }
 }

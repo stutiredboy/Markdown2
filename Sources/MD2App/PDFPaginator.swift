@@ -14,25 +14,6 @@ import MD2Core
 /// offscreen web view, which produced structurally invalid, multi-gigabyte output
 /// (millions of empty pages with no page-tree root).
 enum PDFPaginator {
-    /// Per-side page margins, in points.
-    struct Margins: Equatable {
-        var top: CGFloat
-        var left: CGFloat
-        var bottom: CGFloat
-        var right: CGFloat
-
-        init(top: CGFloat, left: CGFloat, bottom: CGFloat, right: CGFloat) {
-            self.top = top
-            self.left = left
-            self.bottom = bottom
-            self.right = right
-        }
-
-        init(uniform: CGFloat) {
-            self.init(top: uniform, left: uniform, bottom: uniform, right: uniform)
-        }
-    }
-
     /// Hard ceiling so a degenerate source can never produce a runaway document.
     static let maxPages = 5000
 
