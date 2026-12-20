@@ -270,6 +270,7 @@ final class MD2AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func makeDocumentStore() -> DocumentStore {
         DocumentStore(
             exportProfileProvider: { [settings] in settings.exportProfile },
+            exportLanguageProvider: { [settings] in settings.effectiveLanguage },
             renderConfigProvider: { [settings] in (settings.citationStyle, settings.numberAllEquations) },
             syntaxConfigProvider: { [settings] in (settings.inlineFeatures, settings.alertLanguage) },
             alertTextProvider: { [settings] in settings.text($0) },

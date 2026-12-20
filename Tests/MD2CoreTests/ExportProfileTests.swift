@@ -67,6 +67,75 @@ struct ExportProfileTests {
         #expect(insets == EdgeInsetsPoints(top: 10, left: 20, bottom: 0, right: 40))
     }
 
+    @Test func invalidMarginsAreSafeToDisplayButCannotBeExported() {
+        var profile = ExportProfile(margins: .custom(top: -.infinity, left: .nan, bottom: -5, right: .infinity))
+        #expect(profile.marginInsets == EdgeInsetsPoints(top: 0, left: 0, bottom: 0, right: 0))
+        for value in [CGFloat.nan, .infinity, -.infinity, -1, .greatestFiniteMagnitude] {
+            profile.margins = .custom(top: 10, left: value, bottom: 10, right: 10)
+            #expect(!profile.isGeometryValid)
+            #expect(profile.printableRect == .zero)
+            profile.setCustomMargin(.left, to: value)
+            #expect(profile.isGeometryValid)
+            #expect(profile.marginInsets.left.isFinite)
+        }
+    }
+
+    @Test func checksBothAxesAgainstPaperAndOrientation() {
+        var profile = ExportProfile(pageSize: .letter)
+        profile.margins = .custom(top: 0, left: 306, bottom: 0, right: 306)
+        #expect(!profile.isGeometryValid)
+        profile.margins = .custom(top: 396, left: 0, bottom: 396, right: 0)
+        #expect(!profile.isGeometryValid)
+        profile.margins = .custom(top: 0, left: 265, bottom: 0, right: 265)
+        #expect(profile.isGeometryValid)
+        profile.pageSize = .a4
+        #expect(!profile.isGeometryValid)
+        profile.orientation = .landscape
+        #expect(profile.isGeometryValid)
+        profile.margins = .custom(top: 260, left: 0, bottom: 260, right: 0)
+        #expect(!profile.isGeometryValid)
+        profile.orientation = .portrait
+        #expect(profile.isGeometryValid)
+    }
+
+    @Test func contentMinimumIncludesBothBandsAndCaptureCushion() {
+        // Letter, with 17 pt per band at 9 pt and a further 14 pt capture cushion.
+        var profile = ExportProfile(pageSize: .letter,
+            margins: .custom(top: 336, left: 270, bottom: 336, right: 270),
+            showsPageNumbers: true, header: RunningText(left: "{title}"), footer: RunningText(right: "Draft"))
+        #expect(profile.isGeometryValid)
+        #expect(profile.printableRect == CGRect(x: 270, y: 353, width: 72, height: 86))
+        #expect(profile.pageContentHeight == 72)
+        profile.margins = .custom(top: 336, left: 270.01, bottom: 336, right: 270)
+        #expect(!profile.isGeometryValid)
+        profile.margins = .custom(top: 336.01, left: 270, bottom: 336, right: 270)
+        #expect(!profile.isGeometryValid)
+        profile.footer = RunningText()
+        #expect(!profile.isGeometryValid, "page numbers alone still need the footer")
+        profile.showsPageNumbers = false
+        #expect(profile.isGeometryValid)
+        profile.runningTextFontSize = 20
+        #expect(!profile.isGeometryValid)
+    }
+
+    @Test func marginEditsUseCurrentLimitsAndPreserveOppositeSide() {
+        var profile = ExportProfile(margins: .custom(top: 32.19, left: 320, bottom: 0, right: 0))
+        profile.setCustomMargin(.right, to: 320)
+        profile.setCustomMargin(.bottom, to: 900)
+        #expect(profile.marginInsets.top == 32.19)
+        #expect(profile.marginInsets.left == 320)
+        #expect(abs(profile.marginInsets.bottom - 723.70) < 0.0001)
+        #expect(abs(profile.marginInsets.right - 203.28) < 0.0001)
+        #expect(profile.printableRect.width == 72)
+        #expect(profile.pageContentHeight == 72)
+        profile.showsPageNumbers = true
+        #expect(!profile.isGeometryValid)
+        profile.setCustomMargin(.top, to: 100)
+        #expect(profile.isGeometryValid)
+        #expect(profile.pageContentHeight == 72)
+        #expect(profile.marginInsets.bottom == 723.70)
+    }
+
     // MARK: - Running text & tokens
 
     @Test func hasRunningTextReflectsAnyActiveContent() {

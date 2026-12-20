@@ -328,6 +328,7 @@ final class DocumentStore: ObservableObject {
     /// applied to PDF export and Print. Injected so tests can pin a profile; the
     /// app wires it to the live `AppSettings` value.
     private let exportProfileProvider: @MainActor () -> ExportProfile
+    private let exportLanguageProvider: @MainActor () -> AppLanguage
     /// Supplies the citation/equation-numbering preferences that feed the render
     /// config. Injected so tests can pin them; the app wires it to live settings.
     private let renderConfigProvider: @MainActor () -> (citationStyle: CitationStyle, numberAllEquations: Bool)
@@ -356,7 +357,7 @@ final class DocumentStore: ObservableObject {
     /// when printing completes. Like PDF export, printing is a derived artifact —
     /// it never touches `fileURL`, `isDirty`, or autosave.
     private var documentPrinter: DocumentPrinting?
-    private let documentPrinterFactory: @MainActor () -> DocumentPrinting
+    private let documentPrinterFactory: (@MainActor () -> DocumentPrinting)?
     private enum ConversionState {
         case choosingDestination(UUID)
         case running(UUID, DocumentExportFormat, DocumentConverting)
@@ -451,13 +452,14 @@ final class DocumentStore: ObservableObject {
         pdfDestinationPicker: @escaping @MainActor (String) -> URL? = DocumentStore.presentPDFDestination,
         htmlDestinationPicker: @escaping @MainActor (String) -> URL? = DocumentStore.presentHTMLDestination,
         pdfExporterFactory: (@MainActor (URL, ExportProfile) -> PDFExporting)? = nil,
-        documentPrinterFactory: @escaping @MainActor () -> DocumentPrinting = { DocumentPrinter() },
+        documentPrinterFactory: (@MainActor () -> DocumentPrinting)? = nil,
         documentConverterFactory: @escaping @MainActor () -> DocumentConverting = { PandocConverter() },
         pandocAvailabilityProvider: @escaping @MainActor () -> Bool = { PandocConverter.isAvailable() },
         conversionDestinationPicker: (@MainActor (DocumentExportFormat, String) -> URL?)? = nil,
         saveLocationPicker: @escaping @MainActor (String) -> URL? = DocumentStore.presentSaveLocation,
         confirmExternalAttachmentDirectory: (@MainActor (URL) -> Bool)? = nil,
         exportProfileProvider: @escaping @MainActor () -> ExportProfile = { .default },
+        exportLanguageProvider: @escaping @MainActor () -> AppLanguage = { .system },
         renderConfigProvider: @escaping @MainActor () -> (citationStyle: CitationStyle, numberAllEquations: Bool) = { (.authorYear, false) },
         syntaxConfigProvider: @escaping @MainActor () -> (InlineFeatures, AlertLanguage) = { (.init(), .english) },
         alertTextProvider: @escaping @MainActor (L10nKey) -> String = { L10n.text($0, language: .english) },
@@ -481,6 +483,7 @@ final class DocumentStore: ObservableObject {
         self.saveLocationPicker = saveLocationPicker
         self.confirmExternalAttachmentDirectory = confirmExternalAttachmentDirectory
         self.exportProfileProvider = exportProfileProvider
+        self.exportLanguageProvider = exportLanguageProvider
         self.renderConfigProvider = renderConfigProvider
         self.syntaxConfigProvider = syntaxConfigProvider
         self.alertTextProvider = alertTextProvider
@@ -692,6 +695,27 @@ final class DocumentStore: ObservableObject {
         return prompt.runModal() == .alertSecondButtonReturn
     }
 
+    /// Reject invalid settings before opening the save panel or rendering Markdown.
+    private func validatedProfile(forPrinting: Bool) -> ExportProfile? {
+        let profile = exportProfileProvider()
+        guard profile.isGeometryValid else {
+            alert = DocumentAlert(
+                message: forPrinting ? alertText(.alertCouldNotPrint) : alertText(.alertCouldNotExport, pdfFileName),
+                detail: alertText(.alertInvalidMargins)
+            )
+            return nil
+        }
+        return profile
+    }
+
+    private func pdfErrorDetail(_ error: Error) -> String {
+        switch error as? PDFExporter.ExportError {
+        case .invalidMargins: alertText(.alertInvalidMargins)
+        case .sourceDestination: alertText(.alertExportSourceDestination)
+        default: error.localizedDescription
+        }
+    }
+
     /// Exports the rendered preview to a paginated PDF chosen by the user. This
     /// is a derived artifact, not the document's on-disk form: it does NOT change
     /// `fileURL` or `isDirty`, and Save As… still writes Markdown source. The
@@ -702,7 +726,7 @@ final class DocumentStore: ObservableObject {
         // Ignore a second request while an export or print is still in flight;
         // otherwise the new exporter would replace the retained one and abandon
         // the first. Print and Export are mutually exclusive.
-        guard !isClosed, !isProducingDerivedArtifact else { return }
+        guard !isClosed, !isProducingDerivedArtifact, let profile = validatedProfile(forPrinting: false) else { return }
 
         onRemoteImageBackingChanged?()
         let contextToken = remoteResourceContextToken
@@ -717,14 +741,15 @@ final class DocumentStore: ObservableObject {
         defer { if preparingDerivedArtifact == preparationID { preparingDerivedArtifact = nil } }
         let baseURL = self.baseURL
         let exportDocumentTitle = self.exportDocumentTitle
-        let profile = exportProfileProvider()
+        let language = exportLanguageProvider()
         let snapshot = makeRenderSnapshot()
         let remoteImageBlockedLabel = alertText(.remoteImageBlocked)
         let rendered = await renderWorker.render(snapshot)
         refreshInheritedRemoteImages()
         guard resourceContextIsCurrent(contextToken), allowsExport(to: url) else { return }
 
-        let exporter = pdfExporterFactory?(url, profile) ?? PDFExporter(destinationURL: url, profile: profile,
+        let exporter = pdfExporterFactory?(url, profile) ?? PDFExporter(
+            destinationURL: url, profile: profile, language: language,
             canWriteDestination: { [weak self] in
                 guard let self else { return false }
                 return !self.exportDestinationIsSource(url)
@@ -741,12 +766,9 @@ final class DocumentStore: ObservableObject {
             guard let self, self.resourceContextIsCurrent(contextToken) else { return }
             self.pdfExporter = nil
             if case let .failure(error) = result {
-                let detail = if case .sourceDestination = error as? PDFExporter.ExportError {
-                    self.alertText(.alertExportSourceDestination)
-                } else { error.localizedDescription }
                 self.alert = DocumentAlert(
                     message: self.alertText(.alertCouldNotExport, url.lastPathComponent),
-                    detail: detail
+                    detail: self.pdfErrorDetail(error)
                 )
             }
         }
@@ -759,7 +781,7 @@ final class DocumentStore: ObservableObject {
     /// `isProducingDerivedArtifact` guard, so they are mutually exclusive.
     /// Failures surface through the normal `alert` path.
     func print() async {
-        guard !isClosed, !isProducingDerivedArtifact else { return }
+        guard !isClosed, !isProducingDerivedArtifact, let profile = validatedProfile(forPrinting: true) else { return }
         onRemoteImageBackingChanged?()
         let contextToken = remoteResourceContextToken
 
@@ -768,14 +790,16 @@ final class DocumentStore: ObservableObject {
         defer { if preparingDerivedArtifact == preparationID { preparingDerivedArtifact = nil } }
         let baseURL = self.baseURL
         let exportDocumentTitle = self.exportDocumentTitle
-        let profile = exportProfileProvider()
+        let language = exportLanguageProvider()
         let snapshot = makeRenderSnapshot()
         let remoteImageBlockedLabel = alertText(.remoteImageBlocked)
         let rendered = await renderWorker.render(snapshot)
         refreshInheritedRemoteImages()
         guard resourceContextIsCurrent(contextToken) else { return }
 
-        let printer = documentPrinterFactory()
+        let printer = documentPrinterFactory?() ?? DocumentPrinter(exporterFactory: {
+            PDFExporter(destinationURL: $0, profile: $1, language: language)
+        })
         documentPrinter = printer
         printer.print(
             html: rendered.html,
@@ -791,7 +815,7 @@ final class DocumentStore: ObservableObject {
             if case let .failure(error) = result {
                 self.alert = DocumentAlert(
                     message: self.alertText(.alertCouldNotPrint),
-                    detail: error.localizedDescription
+                    detail: self.pdfErrorDetail(error)
                 )
             }
         }
